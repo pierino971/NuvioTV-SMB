@@ -165,6 +165,7 @@ jobs:
           gradle_cmd=(
             ./gradlew :app:assembleFullRelease
             --no-configuration-cache
+            -Dkotlin.daemon.jvmargs=-Xmx4096m
             --stacktrace
           )
           if ! "${gradle_cmd[@]}" 2>&1 | tee "${log}"; then
