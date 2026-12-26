@@ -12,6 +12,8 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.nuvio.tv.BuildConfig
 import com.nuvio.tv.R
+import com.nuvio.tv.core.branding.AppBrandingRepository
+import com.nuvio.tv.core.branding.applyAppBranding
 
 /**
  * Foreground service that prevents the system from killing Nuvio while an
@@ -101,12 +103,13 @@ class ExternalPlaybackKeepAliveService : Service() {
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val brandName = AppBrandingRepository.effectiveAppName()
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                getString(R.string.app_name),
+                getString(R.string.app_name).applyAppBranding(brandName),
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = getString(R.string.external_playback_channel_description)
+                description = getString(R.string.external_playback_channel_description).applyAppBranding(brandName)
                 setShowBadge(false)
                 setSound(null, null)
             }
@@ -116,9 +119,10 @@ class ExternalPlaybackKeepAliveService : Service() {
     }
 
     private fun buildNotification(): Notification {
+        val brandName = AppBrandingRepository.effectiveAppName()
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle(getString(R.string.app_name))
-            .setContentText(getString(R.string.external_playback_notification_text))
+            .setContentTitle(getString(R.string.app_name).applyAppBranding(brandName))
+            .setContentText(getString(R.string.external_playback_notification_text).applyAppBranding(brandName))
             .setSmallIcon(R.drawable.ic_launcher)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOngoing(true)

@@ -930,7 +930,7 @@ private fun ProfileSelectionMainContent(
     ) {
         MemberBrandWordmark(
             height = ProfileSelectionSpacing.LogoHeight,
-            contentDescription = stringResource(R.string.cd_nuvio_logo),
+            contentDescription = com.nuvio.tv.core.branding.brandedStringResource(R.string.cd_nuvio_logo),
             drawableOverride = brandWordmarkRes
         )
 

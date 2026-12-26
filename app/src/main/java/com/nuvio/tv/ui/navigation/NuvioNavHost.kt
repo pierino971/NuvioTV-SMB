@@ -1406,6 +1406,9 @@ private fun PlaybackNavHost(
                 onNavigateToCatalogSeeAll = { catalogId, addonId, type ->
                     navController.navigate(Screen.CatalogSeeAll.createRoute(catalogId, addonId, type))
                 },
+                onBrowseSmbFolder = { connectionId, path, title ->
+                    navController.navigate(Screen.SmbFolderBrowser.createRoute(connectionId, path, title))
+                },
                 onCloudPlaybackResolved = { info ->
                     val filename = info.filename ?: info.file.name
                     navController.navigate(
@@ -1437,6 +1440,10 @@ private fun PlaybackNavHost(
                 onNavigateToPlugins = { navController.navigate(Screen.Plugins.route) },
                 onNavigateToCatalogOrder = { navController.navigate(Screen.CatalogOrder.route) },
                 onNavigateToCollections = { navController.navigate(Screen.Collections.route) },
+                onNavigateToTailscale = { navController.navigate(Screen.TailscaleSettings.route) },
+                onBrowseSmbFolder = { connectionId, path, title ->
+                    navController.navigate(Screen.SmbFolderBrowser.createRoute(connectionId, path, title))
+                },
                 onNavigateToAuthQrSignIn = { navController.navigate(Screen.AuthQrSignIn.route) },
                 onNavigateToManageProfiles = { navController.navigate(Screen.ManageProfiles.route) },
                 onNavigateToSupportersContributors = {
@@ -1481,6 +1488,47 @@ private fun PlaybackNavHost(
 
         composable(Screen.TmdbSettings.route) {
             TmdbSettingsScreen(
+                onBackPress = { navController.popBackStack() }
+            )
+        }
+
+        composable(Screen.TailscaleSettings.route) {
+            com.nuvio.tv.ui.screens.settings.TailscaleSettingsScreen(
+                onBackPress = { navController.popBackStack() }
+            )
+        }
+
+        composable(
+            route = Screen.SmbFolderBrowser.route,
+            arguments = listOf(
+                navArgument("connectionId") { type = NavType.StringType },
+                navArgument("path") { type = NavType.StringType; defaultValue = "" },
+                navArgument("title") { type = NavType.StringType; defaultValue = "" }
+            )
+        ) { backStackEntry ->
+            val ctx = androidx.compose.ui.platform.LocalContext.current
+            val entryPoint = androidx.compose.runtime.remember(ctx) { com.nuvio.tv.core.di.AppExtrasEntryPoint.from(ctx) }
+            val connectionId = backStackEntry.arguments?.getString("connectionId").orEmpty()
+            val path = backStackEntry.arguments?.getString("path").orEmpty()
+            val title = backStackEntry.arguments?.getString("title").orEmpty()
+            com.nuvio.tv.ui.screens.servers.SmbFolderBrowserScreen(
+                connectionId = connectionId,
+                initialPath = path,
+                title = title,
+                serverRepository = entryPoint.serverRepository(),
+                onPlayStream = { url, streamTitle, filename, headers ->
+                    navController.navigate(
+                        Screen.Player.createRoute(
+                            streamUrl = url,
+                            title = streamTitle,
+                            streamName = filename,
+                            filename = filename,
+                            headers = headers.ifEmpty { null },
+                            contentType = "movie",
+                            addonName = "SMB"
+                        )
+                    )
+                },
                 onBackPress = { navController.popBackStack() }
             )
         }

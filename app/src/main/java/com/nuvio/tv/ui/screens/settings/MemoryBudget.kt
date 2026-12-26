@@ -119,9 +119,14 @@ object MemoryBudget {
         val rawBudgetMb = (heapMb * (if (lowRamTier) LOW_HEAP_RATIO else HIGH_HEAP_RATIO)).toInt()
         // The flat reserve collapses the budget on small heaps, so hold a floor that still leaves
         // the smallest devices half their heap.
-        val minPlaybackBudgetMb = MIN_PLAYBACK_BUDGET_MB.coerceAtMost((heapMb / 2).toInt()).coerceAtLeast(MIN_BUFFER_MB)
         val budgetMb = if (lowRamTier) {
-            rawBudgetMb.coerceAtMost((heapMb - LOW_HEAP_RESERVE_MB).toInt()).coerceAtLeast(minPlaybackBudgetMb)
+            com.nuvio.tv.core.player.Tx3MiniPlaybackPolicy.lowHeapPlaybackBudgetMb(
+                heapMb = heapMb,
+                rawBudgetMb = rawBudgetMb,
+                reserveMb = LOW_HEAP_RESERVE_MB,
+                minBufferMb = MIN_BUFFER_MB,
+                defaultMinPlaybackBudgetMb = MIN_PLAYBACK_BUDGET_MB
+            )
         } else {
             rawBudgetMb
         }

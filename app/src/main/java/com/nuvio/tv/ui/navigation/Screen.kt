@@ -170,6 +170,14 @@ sealed class Screen(val route: String) {
         fun createRoute(code: String = ""): String = "watch_party?code=$code"
     }
     data object TmdbSettings : Screen("tmdb_settings")
+    data object TailscaleSettings : Screen("tailscale_settings")
+    data object SmbFolderBrowser : Screen("smb_folder_browser/{connectionId}?path={path}&title={title}") {
+        private fun encode(value: String): String =
+            URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+
+        fun createRoute(connectionId: String, path: String = "", title: String = ""): String =
+            "smb_folder_browser/${encode(connectionId)}?path=${encode(path)}&title=${encode(title)}"
+    }
     data object ThemeSettings : Screen("theme_settings")
     data object PlaybackSettings : Screen("playback_settings")
     data object About : Screen("about")

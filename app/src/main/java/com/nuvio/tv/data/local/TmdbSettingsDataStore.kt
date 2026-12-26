@@ -47,14 +47,19 @@ class TmdbSettingsDataStore @Inject constructor(
     private val useTrailersKey = booleanPreferencesKey("tmdb_use_trailers")
     private val useMoreLikeThisKey = booleanPreferencesKey("tmdb_use_more_like_this")
     private val useCollectionsKey = booleanPreferencesKey("tmdb_use_collections")
+    private val customApiKeyKey = stringPreferencesKey("tmdb_custom_api_key")
 
     val settings: StateFlow<TmdbSettings> = profileManager.activeProfileId.flatMapLatest { pid ->
         factory.get(pid, FEATURE).data.map { prefs ->
+            val resolvedLanguage = prefs[languageKey] ?: "en"
+            val resolvedApiKey = prefs[customApiKeyKey].orEmpty().trim()
+            com.nuvio.tv.domain.model.TmdbApiKeyHolder.language = resolvedLanguage
+            com.nuvio.tv.domain.model.TmdbApiKeyHolder.customApiKey = resolvedApiKey
             TmdbSettings(
                 enabled = prefs[enabledKey] ?: false,
                 modernHomeEnabled = prefs[modernHomeEnabledKey] ?: false,
                 enrichContinueWatching = prefs[enrichContinueWatchingKey] ?: true,
-                language = prefs[languageKey] ?: "en",
+                language = resolvedLanguage,
                 useArtwork = prefs[useArtworkKey] ?: true,
                 useBasicInfo = prefs[useBasicInfoKey] ?: true,
                 useDetails = prefs[useDetailsKey] ?: true,
@@ -65,7 +70,8 @@ class TmdbSettingsDataStore @Inject constructor(
                 useSeasonPosters = prefs[useSeasonPostersKey] ?: false,
                 useTrailers = prefs[useTrailersKey] ?: true,
                 useMoreLikeThis = prefs[useMoreLikeThisKey] ?: true,
-                useCollections = prefs[useCollectionsKey] ?: true
+                useCollections = prefs[useCollectionsKey] ?: true,
+                customApiKey = resolvedApiKey
             )
         }
     }.stateIn(scope, SharingStarted.Eagerly, TmdbSettings())
@@ -83,7 +89,9 @@ class TmdbSettingsDataStore @Inject constructor(
     }
 
     suspend fun setLanguage(language: String) {
-        store().edit { it[languageKey] = language.ifBlank { "en" } }
+        val resolved = language.ifBlank { "en" }
+        com.nuvio.tv.domain.model.TmdbApiKeyHolder.language = resolved
+        store().edit { it[languageKey] = resolved }
     }
 
     suspend fun setUseArtwork(enabled: Boolean) {
@@ -128,5 +136,11 @@ class TmdbSettingsDataStore @Inject constructor(
 
     suspend fun setUseCollections(enabled: Boolean) {
         store().edit { it[useCollectionsKey] = enabled }
+    }
+
+    suspend fun setCustomApiKey(apiKey: String) {
+        val trimmed = apiKey.trim()
+        com.nuvio.tv.domain.model.TmdbApiKeyHolder.customApiKey = trimmed
+        store().edit { it[customApiKeyKey] = trimmed }
     }
 }

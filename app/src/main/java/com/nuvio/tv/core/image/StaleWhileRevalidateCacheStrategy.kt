@@ -8,6 +8,7 @@ import coil3.network.NetworkRequest
 import coil3.network.NetworkResponse
 import coil3.network.cachecontrol.CacheControlCacheStrategy
 import coil3.request.Options
+import com.nuvio.tv.data.mediaserver.smb.SmbArtworkLink
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -60,6 +61,9 @@ class StaleWhileRevalidateCacheStrategy(
     ): CacheStrategy.ReadResult {
         val delegateResult = delegate.read(cacheResponse, networkRequest, options)
         if (delegateResult.response != null) return delegateResult
+        if (SmbArtworkLink.isLoopbackArtworkUrl(networkRequest.url)) {
+            return CacheStrategy.ReadResult(cacheResponse)
+        }
 
         if (cachedResponseCanRevalidate(
                 cacheResponse.headers["etag"],

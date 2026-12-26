@@ -35,15 +35,19 @@ import com.nuvio.tv.data.mediaserver.ServerConnection
 import com.nuvio.tv.data.mediaserver.ServerFailure
 import com.nuvio.tv.data.mediaserver.plex.PlexProvider
 import com.nuvio.tv.data.mediaserver.silo.SiloProvider
+import com.nuvio.tv.data.mediaserver.smb.SmbProvider
+import com.nuvio.tv.data.mediaserver.tailscale.TailscaleRepository
 import com.nuvio.tv.ui.theme.NuvioTheme
 
 @Composable
 internal fun MediaServersSettingsContent(
     initialFocusRequester: FocusRequester?,
     onOpenServer: (String) -> Unit,
+    onOpenTailscale: () -> Unit = {},
     viewModel: MediaServersViewModel = hiltViewModel()
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val tailscaleState by TailscaleRepository.uiState.collectAsStateWithLifecycle()
     var signIn by remember { mutableStateOf<ServerSignInRequest?>(null) }
     val connections = uiState.connections
     val focusModifier = initialFocusRequester?.let { Modifier.focusRequester(it) } ?: Modifier
@@ -96,11 +100,22 @@ internal fun MediaServersSettingsContent(
                             subtitle = when (provider.id) {
                                 PlexProvider.ID -> stringResource(R.string.plex_add_description)
                                 SiloProvider.ID -> stringResource(R.string.silo_add_description)
+                                SmbProvider.ID -> "Connect to a local NAS or Tailscale SMB share"
                                 else -> stringResource(R.string.servers_add_description, provider.displayName)
                             },
                             onClick = { signIn = ServerSignInRequest(provider) },
                             leadingRawIconRes = serverLogoRes(provider.id),
                             modifier = if (connections.isEmpty() && provider == viewModel.providers.first()) focusModifier else Modifier
+                        )
+                    }
+                    item(key = "tailscale_section_label") { ServerSectionLabel("Network") }
+                    item(key = "tailscale_settings_row") {
+                        SettingsActionRow(
+                            title = "Tailscale VPN",
+                            subtitle = tailscaleState.selfIp?.let { "Connected · $it" }
+                                ?: if (!tailscaleState.isSupported) "Unavailable in this build" else "Connect to remote SMB shares (${tailscaleState.state.name})",
+                            value = tailscaleState.state.name,
+                            onClick = onOpenTailscale
                         )
                     }
                 }
@@ -133,6 +148,14 @@ internal fun ServerSignInRoute(
     when (request.provider.id) {
         PlexProvider.ID -> PlexSignInDialog(viewModel = viewModel, onConnected = onConnected, onDismiss = onDismiss)
         SiloProvider.ID -> SiloSignInDialog(request = request, viewModel = viewModel, onConnected = onConnected, onDismiss = onDismiss)
+        SmbProvider.ID -> SmbSignInDialog(
+            provider = request.provider as SmbProvider,
+            viewModel = viewModel,
+            initialAddress = request.address,
+            initialUsername = request.username,
+            onConnected = onConnected,
+            onDismiss = onDismiss
+        )
         else -> ServerSignInDialog(request = request, viewModel = viewModel, onConnected = onConnected, onDismiss = onDismiss)
     }
 }

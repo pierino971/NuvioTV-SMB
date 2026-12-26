@@ -26,5 +26,18 @@ data class TmdbSettings(
     // Group: Recommendations (more like this)
     val useMoreLikeThis: Boolean = true,
     // Group: Collections
-    val useCollections: Boolean = true
+    val useCollections: Boolean = true,
+    // Optional user-supplied TMDB v3 API key (falls back to BuildConfig.TMDB_API_KEY when blank)
+    val customApiKey: String = ""
 )
+
+object TmdbApiKeyHolder {
+    @Volatile
+    var customApiKey: String = ""
+
+    @Volatile
+    var language: String = "en"
+
+    fun effectiveApiKey(): String =
+        customApiKey.trim().ifEmpty { com.nuvio.tv.BuildConfig.TMDB_API_KEY.trim() }
+}

@@ -54,6 +54,11 @@ import com.airbnb.lottie.LottieComposition
 import com.airbnb.lottie.LottieCompositionFactory
 import com.airbnb.lottie.LottieDrawable
 import com.nuvio.tv.R
+import com.nuvio.tv.core.branding.AppBrandingRepository
+import com.nuvio.tv.core.branding.EffectiveBrandWordmarkMode
+import com.nuvio.tv.core.branding.brandedStringResource
+import com.nuvio.tv.core.branding.rememberAppBrandingState
+import com.nuvio.tv.core.branding.resolveEffectiveWordmarkMode
 import com.nuvio.tv.ui.theme.NuvioTheme
 import com.nuvio.tv.ui.theme.accentBrush
 import kotlin.math.roundToInt
@@ -84,6 +89,29 @@ internal class LaunchAnimationState(@param:RawRes val resource: Int, @param:Draw
  */
 @Composable
 internal fun LaunchAnimation(state: LaunchAnimationState, fadingOut: Boolean, modifier: Modifier = Modifier) {
+    val branding = rememberAppBrandingState()
+    val customBitmap = remember(branding.customLogoPath, branding.logoVersion) {
+        if (branding.hasCustomLogo) AppBrandingRepository.currentCustomLogoBitmap() else null
+    }
+    val mode = resolveEffectiveWordmarkMode(branding, customLogoAvailable = customBitmap != null)
+    if (mode != EffectiveBrandWordmarkMode.DEFAULT_LOGO) {
+        // Skip default Lottie wordmark when custom branding is configured.
+        LaunchedEffect(state) {
+            delay(650L)
+            state.playing = false
+        }
+        Box(
+            modifier = modifier.fillMaxSize().background(colorResource(R.color.splash_background)),
+            contentAlignment = Alignment.Center
+        ) {
+            BrandWordmark(
+                modifier = Modifier.size(OpeningSize),
+                contentDescription = brandedStringResource(R.string.cd_nuvio_logo)
+            )
+        }
+        return
+    }
+
     val appContext = LocalContext.current.applicationContext
     val surfaceSupported by produceState<Boolean?>(null) {
         value = withContext(Dispatchers.Default) { LaunchAnimationGpu.surfaceSupported(appContext) }
@@ -101,7 +129,7 @@ internal fun LaunchAnimation(state: LaunchAnimationState, fadingOut: Boolean, mo
         ) {
             Image(
                 painter = painterResource(state.icon),
-                contentDescription = stringResource(R.string.cd_nuvio_logo),
+                contentDescription = brandedStringResource(R.string.cd_nuvio_logo),
                 modifier = Modifier.size(IconSize)
             )
         }
@@ -177,7 +205,7 @@ private fun SurfaceLaunchAnimation(state: LaunchAnimationState, fadingOut: Boole
         if (composeSplash) {
             Image(
                 painter = painterResource(state.icon),
-                contentDescription = stringResource(R.string.cd_nuvio_logo),
+                contentDescription = brandedStringResource(R.string.cd_nuvio_logo),
                 modifier = Modifier.size(IconSize)
             )
         }
@@ -252,7 +280,7 @@ private fun WindowLaunchAnimation(state: LaunchAnimationState, modifier: Modifie
         if (lottie == null || !started) {
             Image(
                 painter = painterResource(state.icon),
-                contentDescription = stringResource(R.string.cd_nuvio_logo),
+                contentDescription = brandedStringResource(R.string.cd_nuvio_logo),
                 modifier = Modifier.size(IconSize)
             )
         } else {

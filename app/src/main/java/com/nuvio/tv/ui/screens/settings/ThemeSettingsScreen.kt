@@ -106,6 +106,7 @@ fun ThemeSettingsContent(
     var showFontDialog by remember { mutableStateOf(false) }
     var showLanguageDialog by remember { mutableStateOf(false) }
     var showAppIconDialog by remember { mutableStateOf(false) }
+    var showAppBrandingDialog by remember { mutableStateOf(false) }
     var showCustomThemeDialog by remember(uiState.customThemeGradientEnabled) { mutableStateOf(false) }
     var restoreCustomThemeFocus by remember { mutableStateOf(false) }
     var appIconConfirmation by remember { mutableStateOf<AppIconOption?>(null) }
@@ -306,6 +307,12 @@ fun ThemeSettingsContent(
                         showAppIconDialog = true
                     }
                 )
+                SettingsActionRow(
+                    title = "App Branding (Name & Starting Logo)",
+                    subtitle = "Customize app name, logo URL, QR web upload, or reset defaults",
+                    value = com.nuvio.tv.core.branding.rememberAppDisplayName(),
+                    onClick = { showAppBrandingDialog = true }
+                )
             }
 
             AmbientModeSettingsCard()
@@ -330,6 +337,10 @@ fun ThemeSettingsContent(
             }
         }
         SettingsVerticalScrollIndicators(state = themeScrollState)
+    }
+
+    if (showAppBrandingDialog) {
+        AppBrandingDialog(onDismiss = { showAppBrandingDialog = false })
     }
 
     if (showCustomThemeDialog && AppTheme.CUSTOM in uiState.availableThemes) {

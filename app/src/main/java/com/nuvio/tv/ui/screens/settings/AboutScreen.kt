@@ -44,6 +44,7 @@ import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import com.nuvio.tv.BuildConfig
 import com.nuvio.tv.R
+import com.nuvio.tv.core.branding.brandedStringResource
 import com.nuvio.tv.core.build.AppFeaturePolicy
 import com.nuvio.tv.ui.components.MemberBrandWordmark
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
@@ -122,18 +123,18 @@ fun AboutSettingsContent(
 
                             MemberBrandWordmark(
                                 height = 40.dp,
-                                contentDescription = stringResource(R.string.cd_nuvio_logo)
+                                contentDescription = brandedStringResource(R.string.cd_nuvio_logo)
                             )
 
                             Text(
-                                text = stringResource(R.string.about_made_with_love),
+                                text = brandedStringResource(R.string.about_made_with_love),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = NuvioTheme.colors.TextSecondary,
                                 textAlign = TextAlign.Center
                             )
 
                             Text(
-                                text = stringResource(R.string.about_version, BuildConfig.VERSION_NAME),
+                                text = brandedStringResource(R.string.about_version, BuildConfig.VERSION_NAME),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = NuvioTheme.colors.TextSecondary,
                                 textAlign = TextAlign.Center

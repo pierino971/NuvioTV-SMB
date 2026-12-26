@@ -50,6 +50,8 @@ scripts/*
 !scripts/release_beta.py
 !scripts/tests/
 !scripts/tests/*.py
+!scripts/build-tailscale-bridge.sh
+!scripts/publish-release-asset.sh
 /supabase
 /SUPPORTER_COSMETICS.md
 tv-samples
@@ -63,3 +65,4 @@ AGENTS.md
 /PR.md
 docs/
 status-page/
+app/src/full/jniLibs/*/libnuvio_tsbridge.so

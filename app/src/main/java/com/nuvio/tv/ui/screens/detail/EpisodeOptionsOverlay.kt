@@ -133,6 +133,7 @@ internal fun EpisodeOptionsOverlay(
     showWatchedActions: Boolean = true,
     isCurrentlyPlaying: Boolean = false,
     onNavigateEpisode: ((Int) -> Unit)? = null,
+    onFileDetails: (() -> Unit)? = null,
     ratingMedia: TrackingMediaReference? = null
 ) {
     val context = LocalContext.current
@@ -314,6 +315,14 @@ internal fun EpisodeOptionsOverlay(
                 EpisodeOverlayAction(
                     label = stringResource(R.string.cw_action_start_from_beginning),
                     onClick = onStartFromBeginning
+                )
+            )
+        }
+        if (onFileDetails != null) {
+            add(
+                EpisodeOverlayAction(
+                    label = "File / Folder Details",
+                    onClick = onFileDetails
                 )
             )
         }

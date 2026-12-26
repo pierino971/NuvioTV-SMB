@@ -17,12 +17,18 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.tv.material3.Button
+import androidx.tv.material3.ButtonDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -71,9 +77,23 @@ fun PauseOverlay(
     description: String?,
     cast: List<MetaCastMember>,
     modifier: Modifier = Modifier,
-    showClock: Boolean = true
+    showClock: Boolean = true,
+    showStopButton: Boolean = false,
+    stopButtonFocusRequester: FocusRequester = remember { FocusRequester() },
+    onStopPlayback: () -> Unit = {}
 ) {
     var selectedCastMember by remember { mutableStateOf<MetaCastMember?>(null) }
+
+    LaunchedEffect(visible, showStopButton) {
+        if (visible && showStopButton) {
+            repeat(12) {
+                withFrameNanos {}
+                if (runCatching { stopButtonFocusRequester.requestFocus() }.getOrDefault(false)) {
+                    return@LaunchedEffect
+                }
+            }
+        }
+    }
 
     PlayerOverlayScaffold(
         visible = visible,
@@ -100,7 +120,10 @@ fun PauseOverlay(
             if (selectedCastMember != null) {
                 CastDetailView(
                     member = selectedCastMember!!,
-                    onBack = { selectedCastMember = null }
+                    onBack = { selectedCastMember = null },
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
                 )
             } else {
                 PauseMetadataView(
@@ -113,8 +136,37 @@ fun PauseOverlay(
                     type = type,
                     description = description,
                     cast = cast,
-                    onCastSelected = { selectedCastMember = it }
+                    onCastSelected = { selectedCastMember = it },
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
                 )
+            }
+            if (showStopButton) {
+                Spacer(modifier = Modifier.height(NuvioTheme.spacing.lg))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.Start
+                ) {
+                    Button(
+                        onClick = onStopPlayback,
+                        modifier = Modifier.focusRequester(stopButtonFocusRequester),
+                        colors = ButtonDefaults.colors(
+                            containerColor = Color.White.copy(alpha = 0.16f),
+                            focusedContainerColor = Color.White,
+                            contentColor = Color.White,
+                            focusedContentColor = Color.Black
+                        )
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Stop,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(text = "Stop Playback")
+                    }
+                }
             }
         }
     }
@@ -157,10 +209,11 @@ private fun PauseMetadataView(
     type: String?,
     description: String?,
     cast: List<MetaCastMember>,
-    onCastSelected: (MetaCastMember) -> Unit
+    onCastSelected: (MetaCastMember) -> Unit,
+    modifier: Modifier = Modifier
 ) {
     Column(
-        modifier = Modifier.fillMaxSize(),
+        modifier = modifier,
         verticalArrangement = Arrangement.Bottom
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
@@ -306,10 +359,11 @@ private fun CastChip(
 @Composable
 private fun CastDetailView(
     member: MetaCastMember,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     Column(
-        modifier = Modifier.fillMaxSize(),
+        modifier = modifier,
         verticalArrangement = Arrangement.Center
     ) {
         Row(
@@ -369,7 +423,7 @@ private fun CastDetailView(
 
                 if (!member.character.isNullOrBlank()) {
                     Text(
-                        text = stringResource(R.string.pause_as_character, member.character ?: ""),
+                        text = stringResource(R.string.pause_as_character, member.character),
                         style = MaterialTheme.typography.bodyLarge,
                         color = NuvioTheme.colors.TextSecondary,
                         modifier = Modifier.padding(top = NuvioTheme.spacing.sm),

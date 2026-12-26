@@ -7,6 +7,7 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridScope
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.layout
@@ -14,6 +15,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.nuvio.tv.R
+import com.nuvio.tv.data.mediaserver.ServerLibraryRef
 import com.nuvio.tv.data.mediaserver.messageRes
 import com.nuvio.tv.domain.model.CatalogRow
 import com.nuvio.tv.domain.model.MetaPreview
@@ -21,9 +23,13 @@ import com.nuvio.tv.ui.components.CatalogRowSection
 import com.nuvio.tv.ui.components.EmptyScreenState
 import com.nuvio.tv.ui.components.LoadingIndicator
 import com.nuvio.tv.ui.components.PosterCardStyle
+import com.nuvio.tv.ui.screens.settings.ServerSectionLabel
+import com.nuvio.tv.ui.screens.settings.SettingsActionRow
 
 internal fun LazyGridScope.libraryServerContent(
     shelves: List<LibraryServerShelf>?,
+    browseFolders: List<ServerLibraryRef> = emptyList(),
+    onBrowseFolder: (connectionId: String, path: String, title: String) -> Unit = { _, _, _ -> },
     posterCardStyle: PosterCardStyle,
     rowInset: Dp,
     focusTarget: Pair<String, Int>?,
@@ -34,6 +40,21 @@ internal fun LazyGridScope.libraryServerContent(
     onSeeAll: (CatalogRow) -> Unit,
     onItemLongPress: (MetaPreview, String) -> Unit
 ) {
+    if (browseFolders.isNotEmpty()) {
+        item(key = "bookshelf_header", span = { GridItemSpan(maxLineSpan) }) {
+            ServerSectionLabel("Browse Folders / Bookshelf")
+        }
+        browseFolders.forEach { ref ->
+            item(key = "bookshelf_${ref.connection.id}_${ref.library.id}", span = { GridItemSpan(maxLineSpan) }) {
+                SettingsActionRow(
+                    title = ref.title,
+                    subtitle = "Browse-Only SMB folder (not indexed)",
+                    leadingIcon = Icons.Default.FolderOpen,
+                    onClick = { onBrowseFolder(ref.connection.id, ref.library.id, ref.library.name) }
+                )
+            }
+        }
+    }
     when {
         shelves == null -> item(span = { GridItemSpan(maxLineSpan) }) {
             Box(modifier = Modifier.fillMaxWidth().height(260.dp), contentAlignment = Alignment.Center) {
@@ -41,7 +62,7 @@ internal fun LazyGridScope.libraryServerContent(
             }
         }
 
-        shelves.isEmpty() -> item(span = { GridItemSpan(maxLineSpan) }) {
+        shelves.isEmpty() && browseFolders.isEmpty() -> item(span = { GridItemSpan(maxLineSpan) }) {
             EmptyScreenState(
                 title = stringResource(R.string.library_servers_empty_title),
                 subtitle = stringResource(R.string.library_servers_empty_message),

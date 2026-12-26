@@ -9,6 +9,8 @@ import com.nuvio.tv.core.tracking.TrackingMembershipRemovalConfirmation
 import com.nuvio.tv.core.tracking.TrackingProviderId
 import com.nuvio.tv.core.tracking.mergeTrackingMembershipWithTabs
 import com.nuvio.tv.core.tracking.toggleTrackingMembershipSelection
+import com.nuvio.tv.data.favorites.FavoriteItem
+import com.nuvio.tv.data.favorites.FavoritesRepository
 import com.nuvio.tv.data.local.WatchedSeriesStateHolder
 import com.nuvio.tv.data.repository.parseContentIds
 import com.nuvio.tv.domain.model.LibraryEntryInput
@@ -162,6 +164,7 @@ class PosterOptionsController @Inject constructor(
                     originalItemId = item.id,
                     addonBaseUrl = addonBaseUrl.orEmpty(),
                     isInLibrary = initialIsInLibrary,
+                    isFavorite = FavoritesRepository.isFavorite(canonical.id, canonical.apiType),
                     isWatched = initialIsWatched,
                     isLibraryPending = false,
                     isWatchedPending = false
@@ -197,6 +200,31 @@ class PosterOptionsController @Inject constructor(
         showJob = null
         targetFlow.value = null
         _state.update { it.copy(target = null, isWatchedPending = false) }
+    }
+
+    fun toggleFavorite() {
+        val current = _state.value.target ?: return
+        val added = FavoritesRepository.toggle(
+            FavoriteItem(
+                id = current.id,
+                type = current.apiType,
+                name = current.name,
+                poster = current.poster,
+                banner = current.background,
+                logo = current.logo,
+                releaseInfo = current.releaseInfo,
+                imdbRating = current.imdbRating?.toString(),
+                genres = current.genres,
+                posterShape = current.posterShape,
+                imdbId = current.imdbId
+            )
+        )
+        _state.update { it.copy(isFavorite = added) }
+        Toast.makeText(
+            appContext,
+            if (added) "Added to Favorites" else "Removed from Favorites",
+            Toast.LENGTH_SHORT
+        ).show()
     }
 
     fun toggleLibrary() {

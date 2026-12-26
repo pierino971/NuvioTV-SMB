@@ -13,6 +13,8 @@ import com.nuvio.tv.data.mediaserver.jellyfin.JellyfinProvider
 import com.nuvio.tv.data.mediaserver.mediabrowser.ServerClientIdentity
 import com.nuvio.tv.data.mediaserver.plex.PlexProvider
 import com.nuvio.tv.data.mediaserver.silo.SiloProvider
+import com.nuvio.tv.data.mediaserver.smb.SmbProvider
+import com.nuvio.tv.data.mediaserver.tailscale.TailscaleRepository
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -54,16 +56,20 @@ object MediaServerModule {
             deviceId = { repository.profileDeviceId(identity.currentClientId()) }
         )
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val smbProvider = SmbProvider()
         repository = ServerRepository(
             persistence = persistence,
             providers = listOf(
                 JellyfinProvider(http, profileClientIdentity),
                 EmbyProvider(http, profileClientIdentity),
                 PlexProvider(http, clientIdentity),
-                SiloProvider(http, clientIdentity)
+                SiloProvider(http, clientIdentity),
+                smbProvider
             ),
             scope = scope
         )
+        smbProvider.attachRepository(repository)
+        TailscaleRepository.attachIndexNotifier(repository::notifyIndexUpdated)
         scope.launch { profileDataStore.activeProfileId.collect(repository::selectProfile) }
         return repository
     }

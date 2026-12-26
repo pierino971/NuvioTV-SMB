@@ -19,6 +19,8 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 data class LibraryServerShelf(
@@ -36,11 +38,24 @@ class LibraryServersViewModel @Inject constructor(
     val servers: StateFlow<ServersUiState> = repository.uiState
     private val _shelves = MutableStateFlow<List<LibraryServerShelf>?>(null)
     val shelves: StateFlow<List<LibraryServerShelf>?> = _shelves.asStateFlow()
+    private val _browseFolders = MutableStateFlow<List<ServerLibraryRef>>(emptyList())
+    val browseFolders: StateFlow<List<ServerLibraryRef>> = _browseFolders.asStateFlow()
     private var loadJob: Job? = null
     private var loadedRevision: Int? = null
     var focusedShelfKey: String? = null
         private set
     val focusedIndexes = mutableMapOf<String, Int>()
+
+    init {
+        viewModelScope.launch {
+            servers.map { it.revision }.distinctUntilChanged().collect {
+                _browseFolders.value = serverCatalog.browseOnlyLibraries()
+                if (_shelves.value != null) {
+                    load()
+                }
+            }
+        }
+    }
 
     fun onItemFocused(shelfKey: String, index: Int) {
         focusedShelfKey = shelfKey
@@ -51,6 +66,7 @@ class LibraryServersViewModel @Inject constructor(
         val revision = servers.value.revision
         if (loadedRevision == revision && _shelves.value != null) return
         loadedRevision = revision
+        _browseFolders.value = serverCatalog.browseOnlyLibraries()
         loadJob?.cancel()
         loadJob = viewModelScope.launch {
             _shelves.value = coroutineScope {

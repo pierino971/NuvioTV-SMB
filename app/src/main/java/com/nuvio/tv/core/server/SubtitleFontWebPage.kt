@@ -2,13 +2,14 @@ package com.nuvio.tv.core.server
 
 import android.content.Context
 import com.nuvio.tv.R
+import com.nuvio.tv.core.branding.applyAppBranding
 import com.nuvio.tv.core.util.withAppLocale
 
 internal object SubtitleFontWebPage {
 
     fun html(baseContext: Context): String {
         val context = baseContext.withAppLocale()
-        val appName = context.getString(R.string.app_name).html()
+        val appName = context.getString(R.string.app_name).applyAppBranding().html()
         val title = context.getString(R.string.web_subtitle_font_title).html()
         val subtitle = context.getString(R.string.web_subtitle_font_subtitle).html()
         val choose = context.getString(R.string.web_subtitle_font_choose).html()
@@ -80,7 +81,12 @@ ${WebPageDirection.AUTO_DIRECTION_SCRIPT}
 """.trimIndent()
     }
 
-    private fun String.html(): String = replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    private fun String.html(): String =
+        replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace("\"", "&quot;")
+            .replace("'", "&#39;")
 
     private fun String.js(): String = buildString {
         append('"')

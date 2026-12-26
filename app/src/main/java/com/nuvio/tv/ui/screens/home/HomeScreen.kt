@@ -434,16 +434,21 @@ fun HomeScreen(
     }
 
     val selectedPoster = posterOptionsTarget
+    var homeFileDetailsRequest by remember { mutableStateOf<com.nuvio.tv.data.mediaserver.MediaFileDetailsRequest?>(null) }
+    val homeContext = androidx.compose.ui.platform.LocalContext.current
+    val homeExtras = remember(homeContext) { com.nuvio.tv.core.di.AppExtrasEntryPoint.from(homeContext) }
     if (selectedPoster != null) {
         val item = selectedPoster.item
         val statusKey = homeItemStatusKey(item.id, item.apiType)
         val isSeries = isSeriesLikeType(item.apiType)
+        val isFav = com.nuvio.tv.data.favorites.FavoritesRepository.isFavorite(item.id, item.apiType)
         PosterOptionsDialog(
             title = item.name,
             isInLibrary = uiState.posterLibraryMembership[statusKey] == true,
             isLibraryPending = statusKey in uiState.posterLibraryPending,
             isWatched = movieWatchedStatus[statusKey] == true,
             isWatchedPending = statusKey in uiState.movieWatchedPending,
+            isFavorite = isFav,
             onDismiss = { posterOptionsTarget = null },
             onDetails = {
                 onNavigateToDetail(item.id, item.apiType, selectedPoster.addonBaseUrl)
@@ -451,6 +456,37 @@ fun HomeScreen(
             },
             onToggleLibrary = {
                 viewModel.togglePosterLibrary(item, selectedPoster.addonBaseUrl)
+                posterOptionsTarget = null
+            },
+            onToggleFavorite = {
+                val added = com.nuvio.tv.data.favorites.FavoritesRepository.toggle(
+                    com.nuvio.tv.data.favorites.FavoriteItem(
+                        id = item.id,
+                        type = item.apiType,
+                        name = item.name,
+                        poster = item.poster,
+                        banner = item.background,
+                        logo = item.logo,
+                        releaseInfo = item.releaseInfo,
+                        imdbRating = item.imdbRating?.toString(),
+                        genres = item.genres,
+                        posterShape = item.posterShape,
+                        imdbId = item.imdbId
+                    )
+                )
+                android.widget.Toast.makeText(
+                    homeContext,
+                    if (added) "Added to Favorites" else "Removed from Favorites",
+                    android.widget.Toast.LENGTH_SHORT
+                ).show()
+                posterOptionsTarget = null
+            },
+            onFileDetails = {
+                homeFileDetailsRequest = com.nuvio.tv.data.mediaserver.MediaFileDetailsRequest.CatalogItem(
+                    type = item.apiType,
+                    metaId = item.id,
+                    title = item.name
+                )
                 posterOptionsTarget = null
             },
             onManageLists = {
@@ -465,6 +501,15 @@ fun HomeScreen(
                 }
                 posterOptionsTarget = null
             }
+        )
+    }
+
+    homeFileDetailsRequest?.let { req ->
+        com.nuvio.tv.ui.components.MediaFileDetailsDialog(
+            request = req,
+            serverRepository = homeExtras.serverRepository(),
+            serverMatcher = homeExtras.serverMatcher(),
+            onDismiss = { homeFileDetailsRequest = null }
         )
     }
 

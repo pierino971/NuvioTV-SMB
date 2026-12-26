@@ -15,7 +15,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -37,6 +39,7 @@ import androidx.tv.material3.Text
 import com.nuvio.tv.R
 import com.nuvio.tv.data.mediaserver.ServerCapability
 import com.nuvio.tv.data.mediaserver.messageRes
+import com.nuvio.tv.data.mediaserver.smb.SmbProvider
 import com.nuvio.tv.data.mediaserver.supports
 import com.nuvio.tv.ui.components.NuvioDialog
 import com.nuvio.tv.ui.theme.NuvioTheme
@@ -46,11 +49,14 @@ internal fun MediaServerSettingsContent(
     connectionId: String,
     initialFocusRequester: FocusRequester?,
     onOpenServer: (String) -> Unit,
+    onBrowseSmbFolder: (connectionId: String, path: String, title: String) -> Unit = { _, _, _ -> },
     onBack: () -> Unit,
     viewModel: MediaServersViewModel = hiltViewModel()
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val refreshing by viewModel.refreshing.collectAsStateWithLifecycle()
+    val smbProgress by viewModel.smbProgress.collectAsStateWithLifecycle()
+    val smbSummaries by viewModel.smbSummaries.collectAsStateWithLifecycle()
     val connection = uiState.connections.firstOrNull { it.id == connectionId }
     if (connection == null) {
         LaunchedEffect(Unit) { onBack() }
@@ -58,6 +64,9 @@ internal fun MediaServerSettingsContent(
     }
     val context = LocalContext.current
     val provider = viewModel.provider(connection)
+    val isSmb = connection.providerId == SmbProvider.ID
+    val activeProgress = smbProgress[connection.id]
+    val summary = smbSummaries[connection.id] ?: viewModel.smbProvider?.indexSummary(connection.id)
     val providerName = provider?.displayName ?: connection.providerId
     var signIn by remember { mutableStateOf<ServerSignInRequest?>(null) }
     var confirmRemove by remember { mutableStateOf(false) }
@@ -125,13 +134,96 @@ internal fun MediaServerSettingsContent(
                         }
                     }
                     items(connection.libraries, key = { "library_${it.id}" }) { library ->
-                        SettingsToggleRow(
-                            title = library.name,
-                            subtitle = null,
-                            checked = library.selected,
-                            enabled = connection.enabled,
-                            onToggle = { viewModel.setLibrarySelected(connection.id, library.id, !library.selected) }
-                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            SettingsToggleRow(
+                                title = library.name,
+                                subtitle = when {
+                                    library.browseOnly -> "Browse-Only (Bookshelf) — excluded from index"
+                                    isSmb -> "Indexed folder (${library.kind.name})"
+                                    else -> null
+                                },
+                                checked = if (library.browseOnly) false else library.selected,
+                                enabled = connection.enabled && !library.browseOnly,
+                                onToggle = { viewModel.setLibrarySelected(connection.id, library.id, !library.selected) }
+                            )
+                            if (isSmb) {
+                                SettingsToggleRow(
+                                    title = "${library.name}: Browse-Only (Bookshelf)",
+                                    subtitle = "Skip scanning & TMDB; open directly in folder browser",
+                                    checked = library.browseOnly,
+                                    enabled = connection.enabled,
+                                    onToggle = { viewModel.setLibraryBrowseOnly(connection.id, library.id, !library.browseOnly) }
+                                )
+                                if (library.browseOnly) {
+                                    SettingsActionRow(
+                                        title = "Browse ${library.name}",
+                                        subtitle = "Open unindexed SMB folder browser",
+                                        leadingIcon = Icons.Default.FolderOpen,
+                                        onClick = { onBrowseSmbFolder(connection.id, library.id, library.name) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (isSmb) {
+                        item(key = "smb_status_row") {
+                            val statusText = when {
+                                activeProgress != null ->
+                                    "${activeProgress.phase.name}: ${activeProgress.scannedDirs} dirs, ${activeProgress.foundVideos} videos (${activeProgress.enrichedItems}/${activeProgress.totalToEnrich} TMDB)"
+                                summary != null ->
+                                    "${summary.movieCount} movies · ${summary.seriesCount} series · ${summary.episodeCount} episodes (${summary.fileCount} files)"
+                                else -> "Not indexed yet. Trigger a manual scan below."
+                            }
+                            SettingsActionRow(
+                                title = "SMB Index Status",
+                                subtitle = statusText,
+                                enabled = false,
+                                onClick = {}
+                            )
+                        }
+                        item(key = "smb_rescan") {
+                            SettingsActionRow(
+                                title = "Rescan SMB Library",
+                                subtitle = "Incrementally scan changed files & update Home shelves",
+                                value = if (refreshing == connection.id) "Scanning…" else null,
+                                enabled = connection.enabled && refreshing == null,
+                                leadingIcon = Icons.Default.Sync,
+                                onClick = {
+                                    viewModel.rescanSmb(connection.id, forceRebuildMetadata = false) { result ->
+                                        result.onSuccess {
+                                            Toast.makeText(context, "SMB scan complete: ${it.movieCount}M / ${it.seriesCount}S", Toast.LENGTH_SHORT).show()
+                                        }.onFailure { err ->
+                                            Toast.makeText(context, err.message ?: "SMB scan failed", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                        item(key = "smb_force_rebuild") {
+                            SettingsActionRow(
+                                title = "Force Rebuild TMDB Metadata",
+                                subtitle = "Re-fetch metadata & covers for all indexed files",
+                                enabled = connection.enabled && refreshing == null,
+                                leadingIcon = Icons.Default.Refresh,
+                                onClick = {
+                                    viewModel.rescanSmb(connection.id, forceRebuildMetadata = true) { result ->
+                                        result.onSuccess {
+                                            Toast.makeText(context, "Metadata rebuilt: ${it.movieCount}M / ${it.seriesCount}S", Toast.LENGTH_SHORT).show()
+                                        }.onFailure { err ->
+                                            Toast.makeText(context, err.message ?: "Rebuild failed", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                        item(key = "smb_browse_root") {
+                            SettingsActionRow(
+                                title = "Browse Share Root",
+                                subtitle = "Directly explore folders & play files without indexing",
+                                leadingIcon = Icons.Default.FolderOpen,
+                                onClick = { onBrowseSmbFolder(connection.id, "", connection.name) }
+                            )
+                        }
                     }
                     item(key = "server_refresh") {
                         SettingsActionRow(

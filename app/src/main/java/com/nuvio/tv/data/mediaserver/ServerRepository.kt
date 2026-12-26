@@ -97,6 +97,15 @@ class ServerRepository(
     fun sourceLabel(connection: ServerConnection): String =
         "${provider(connection)?.displayName ?: connection.providerId} · ${connection.name}"
 
+    fun tokenFor(connectionId: String): String? {
+        val connection = connection(connectionId) ?: return null
+        return synchronized(lock) { tokens[connection.credentialRef] }
+    }
+
+    fun notifyIndexUpdated() {
+        mutableState.update { it.copy(revision = it.revision + 1) }
+    }
+
     fun session(connectionId: String): ServerSession? {
         val connection = connection(connectionId)?.takeIf { it.enabled } ?: return null
         val token = synchronized(lock) { tokens[connection.credentialRef] } ?: return null
@@ -232,12 +241,17 @@ class ServerRepository(
         if (startedGeneration != generation || profileId != loadedProfileId) {
             throw CancellationException("Server scope changed")
         }
-        val connection = draft.copy(libraries = mergeLibraries(existing?.libraries.orEmpty(), libraries))
+        val mergedLibraries = if (provider.preservesLibrarySelectionOnReconnect) {
+            mergeLibraries(existing?.libraries.orEmpty(), libraries)
+        } else {
+            libraries
+        }
+        val connection = draft.copy(libraries = mergedLibraries)
         store(connection, signIn.token, replacedCredential = existing?.credentialRef)
         return connection
     }
 
-    internal fun store(connection: ServerConnection, token: String, replacedCredential: String? = null) {
+    fun store(connection: ServerConnection, token: String, replacedCredential: String? = null) {
         ensureLoaded()
         val updatedTokens = synchronized(lock) {
             (tokens - listOfNotNull(replacedCredential)) + (connection.credentialRef to token)
@@ -256,11 +270,30 @@ class ServerRepository(
 
     fun setLibrarySelected(connectionId: String, libraryId: String, selected: Boolean) {
         updateConnection(connectionId) { connection ->
-            connection.copy(
-                libraries = connection.libraries.map {
+            val provider = provider(connection)
+            val updated = provider?.updateLibrarySelection(connection.libraries, libraryId, selected)
+                ?: connection.libraries.map {
                     if (it.id == libraryId) it.copy(selected = selected) else it
                 }
-            )
+            connection.copy(libraries = updated)
+        }
+    }
+
+    fun setLibraryBrowseOnly(connectionId: String, libraryId: String, browseOnly: Boolean) {
+        updateConnection(connectionId) { connection ->
+            val toggled = connection.libraries.map { lib ->
+                if (lib.id == libraryId) {
+                    lib.copy(browseOnly = browseOnly, selected = if (browseOnly) false else true)
+                } else {
+                    lib
+                }
+            }
+            val updated = if (!browseOnly) {
+                provider(connection)?.updateLibrarySelection(toggled, libraryId, true) ?: toggled
+            } else {
+                toggled
+            }
+            connection.copy(libraries = updated)
         }
     }
 
@@ -434,8 +467,14 @@ class ServerRepository(
         }.getOrNull() ?: StoredServers()
 
     private fun mergeLibraries(previous: List<ServerLibrary>, current: List<ServerLibrary>): List<ServerLibrary> {
-        val selection = previous.associate { it.id to it.selected }
-        return current.map { library -> library.copy(selected = selection[library.id] ?: true) }
+        val prevById = previous.associateBy { it.id }
+        return current.map { library ->
+            val prev = prevById[library.id]
+            library.copy(
+                selected = prev?.selected ?: library.selected,
+                browseOnly = prev?.browseOnly ?: library.browseOnly
+            )
+        }
     }
 
     private fun newId(prefix: String): String =

@@ -149,6 +149,10 @@ import androidx.tv.material3.rememberDrawerState
 import com.nuvio.tv.R
 import com.nuvio.tv.core.auth.AuthManager
 import com.nuvio.tv.core.auth.DeviceSessionRegistration
+import com.nuvio.tv.core.branding.AppBrandingStorage
+import com.nuvio.tv.core.diagnostics.AppDiagnostics
+import com.nuvio.tv.data.backup.BackupFilePlatform
+import com.nuvio.tv.data.favorites.FavoritesRepository
 import com.nuvio.tv.core.deeplink.DeepLinkHandler
 import com.nuvio.tv.core.deeplink.DeepLinkInstallResult
 import com.nuvio.tv.data.repository.TrackingAddonConsentController
@@ -405,6 +409,8 @@ open class MainActivity : ComponentActivity() {
         }
         val splashScreen = installSplashScreen()
         super.onCreate(savedInstanceState)
+        AppBrandingStorage.bindActivity(this)
+        BackupFilePlatform.bindActivity(this)
         isFirstResumeAfterCreate = true
         window?.setBackgroundDrawable(ColorDrawable(android.graphics.Color.TRANSPARENT))
 
@@ -476,6 +482,11 @@ open class MainActivity : ComponentActivity() {
             }
 
             val activeProfileId by profileManager.activeProfileId.collectAsState()
+            LaunchedEffect(activeProfileId) {
+                FavoritesRepository.selectProfile(activeProfileId)
+            }
+            val unseenCrashReport by AppDiagnostics.unseenCrashReport.collectAsState()
+            var showCrashDiagnosticsViewer by remember { mutableStateOf(false) }
             val startupSplashEnabled by profileManager.startupSplashEnabled.collectAsState()
             val motionScale = rememberCoroutineScope().coroutineContext[MotionDurationScale]
             val intro = launchAnimation?.takeIf { startupSplashEnabled && motionScale?.scaleFactor != 0f }
@@ -496,6 +507,21 @@ open class MainActivity : ComponentActivity() {
 
             if (postStartupReady) {
                 PartyEffects(partyRepository)
+                if (unseenCrashReport != null && !showCrashDiagnosticsViewer) {
+                    com.nuvio.tv.ui.components.PreviousCrashNoticeDialog(
+                        report = unseenCrashReport.orEmpty(),
+                        onViewDetails = {
+                            AppDiagnostics.dismissUnseenCrash()
+                            showCrashDiagnosticsViewer = true
+                        },
+                        onDismiss = { AppDiagnostics.dismissUnseenCrash() }
+                    )
+                }
+                if (showCrashDiagnosticsViewer) {
+                    com.nuvio.tv.ui.components.DiagnosticsDialog(
+                        onDismiss = { showCrashDiagnosticsViewer = false }
+                    )
+                }
             }
 
             LaunchedEffect(hasSeenAuthQrOnFirstLaunch, authState) {
@@ -1565,6 +1591,8 @@ open class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        AppBrandingStorage.unbindActivity(this)
+        BackupFilePlatform.unbindActivity(this)
         super.onDestroy()
         PluginRuntimeHooks.onActivityDestroy()
     }
@@ -1785,7 +1813,7 @@ private fun LegacySidebarScaffold(
                                 }
                             } else {
                                 BrandWordmark(
-                                    contentDescription = stringResource(R.string.app_name),
+                                    contentDescription = com.nuvio.tv.core.branding.brandedStringResource(R.string.app_name),
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .height(42.dp)

@@ -86,7 +86,7 @@ fun SidebarNavigation(
         verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.md)
     ) {
         Text(
-            text = stringResource(R.string.app_name).uppercase(),
+            text = com.nuvio.tv.core.branding.brandedStringResource(R.string.app_name).uppercase(),
             style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
             color = NuvioTheme.colors.Primary
         )

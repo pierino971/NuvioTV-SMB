@@ -3,6 +3,7 @@ package com.nuvio.tv.core.server
 import android.content.Context
 import android.content.res.Configuration
 import com.nuvio.tv.R
+import com.nuvio.tv.core.branding.applyAppBranding
 import com.nuvio.tv.core.usenet.DEFAULT_API_PATH
 import com.nuvio.tv.core.usenet.DEFAULT_USENET_ADDON_NAME_FORMAT
 import com.nuvio.tv.core.usenet.LEGACY_USENET_INDEXER_NAME_TOKEN
@@ -60,7 +61,7 @@ object UsenetSourcesWebPage {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="referrer" content="no-referrer">
-<title>${context.getString(R.string.app_name).html()} - ${s(R.string.usenet_sources_title)}</title>
+<title>${context.getString(R.string.app_name).applyAppBranding().html()} - ${s(R.string.usenet_sources_title)}</title>
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #000; color: #fff; line-height: 1.5; }

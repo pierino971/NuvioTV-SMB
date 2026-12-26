@@ -34,7 +34,8 @@ data class SyncedLibrary(
     val id: String,
     val name: String,
     val kind: String,
-    val selected: Boolean
+    val selected: Boolean,
+    @SerialName("browse_only") val browseOnly: Boolean = false
 )
 
 class ServerSyncSnapshot(
@@ -127,7 +128,7 @@ internal fun ServerConnection.toSynced(token: String) = SyncedServer(
     remoteUserId = remoteUserId,
     userName = userName,
     token = token,
-    libraries = libraries.map { SyncedLibrary(it.id, it.name, it.kind.contentType, it.selected) },
+    libraries = libraries.map { SyncedLibrary(it.id, it.name, it.kind.contentType, it.selected, it.browseOnly) },
     enabled = enabled,
     useCatalogMetadata = useCatalogMetadata,
     importWatchState = importWatchState
@@ -144,7 +145,7 @@ internal fun SyncedServer.toConnection(id: String, credentialRef: String) = Serv
     credentialRef = credentialRef,
     libraries = libraries.mapNotNull { library ->
         ServerMediaKind.entries.firstOrNull { it.contentType == library.kind }?.let { kind ->
-            ServerLibrary(library.id, library.name, kind, library.selected)
+            ServerLibrary(library.id, library.name, kind, library.selected, library.browseOnly)
         }
     },
     enabled = enabled,

@@ -37,7 +37,7 @@ class NuvioExoPlayerPerformanceHelperTest {
         every { helperSpy.getDevicePhysicalRamBytes(any()) } returns (0.9 * gb).toLong()
 
         assertEquals("1 GB", helperSpy.getFriendlyRamLabel(context))
-        assertEquals(100, helperSpy.getSafeNativeMemoryLimitMb(context))
+        assertEquals(64, helperSpy.getSafeNativeMemoryLimitMb(context))
     }
 
     @Test
@@ -49,7 +49,7 @@ class NuvioExoPlayerPerformanceHelperTest {
         every { helperSpy.getDevicePhysicalRamBytes(any()) } returns (1.3 * gb).toLong()
 
         assertEquals("1.5 GB", helperSpy.getFriendlyRamLabel(context))
-        assertEquals(200, helperSpy.getSafeNativeMemoryLimitMb(context))
+        assertEquals(64, helperSpy.getSafeNativeMemoryLimitMb(context))
     }
 
     @Test
@@ -61,7 +61,7 @@ class NuvioExoPlayerPerformanceHelperTest {
         every { helperSpy.getDevicePhysicalRamBytes(any()) } returns (1.7 * gb).toLong()
 
         assertEquals("2 GB", helperSpy.getFriendlyRamLabel(context))
-        assertEquals(200, helperSpy.getSafeNativeMemoryLimitMb(context))
+        assertEquals(64, helperSpy.getSafeNativeMemoryLimitMb(context))
     }
 
     @Test

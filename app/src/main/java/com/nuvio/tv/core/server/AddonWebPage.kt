@@ -3,6 +3,9 @@ package com.nuvio.tv.core.server
 import android.content.Context
 import android.content.res.Configuration
 import com.nuvio.tv.R
+import com.nuvio.tv.core.branding.AppBrandingRepository
+import com.nuvio.tv.core.branding.applyAppBranding
+import com.nuvio.tv.core.branding.escapeBrandingHtml
 import java.util.Locale
 
 object AddonWebPage {
@@ -164,7 +167,7 @@ ${tabButtons}
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
-<title>${context.getString(R.string.app_name)} - $pageTitle</title>
+<title>${context.getString(R.string.app_name).applyAppBranding().escapeBrandingHtml()} - $pageTitle</title>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&display=swap" rel="stylesheet">
 <style>
   * {
@@ -1142,7 +1145,7 @@ ${tabButtons}
 <body>
 <div class="page">
   <div class="header">
-    <img src="/logo.png" alt="NuvioTV" class="header-logo">
+    <img src="/logo.png" alt="${AppBrandingRepository.effectiveAppName().escapeBrandingHtml()}" class="header-logo">
     <p>$pageSubtitle</p>
   </div>
 

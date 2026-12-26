@@ -57,6 +57,7 @@ fun DebugSettingsContent(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     var showErrorDialog by remember { mutableStateOf(false) }
+    var showDiagnosticsDialog by remember { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxSize()) {
         Text(
@@ -98,6 +99,14 @@ fun DebugSettingsContent(
                     title = stringResource(R.string.debug_playback_error_title),
                     subtitle = stringResource(R.string.debug_playback_error_subtitle),
                     onClick = { showErrorDialog = true }
+                )
+            }
+
+            item(key = "debug_diagnostics_logs") {
+                DebugActionCard(
+                    title = "Diagnostics & Crash Logs",
+                    subtitle = "View, copy, clear, or export captured errors and previous crash report",
+                    onClick = { showDiagnosticsDialog = true }
                 )
             }
 
@@ -213,6 +222,12 @@ fun DebugSettingsContent(
         }
         SettingsVerticalScrollIndicators(state = debugListState)
         }
+    }
+
+    if (showDiagnosticsDialog) {
+        com.nuvio.tv.ui.components.DiagnosticsDialog(
+            onDismiss = { showDiagnosticsDialog = false }
+        )
     }
 
     if (showErrorDialog) {

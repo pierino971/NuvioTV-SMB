@@ -270,7 +270,7 @@ private fun AuthQrBrandPanel(
         verticalArrangement = Arrangement.Center
     ) {
         BrandWordmark(
-            contentDescription = stringResource(R.string.cd_nuvio),
+            contentDescription = com.nuvio.tv.core.branding.brandedStringResource(R.string.cd_nuvio),
             modifier = Modifier.height(60.dp),
             contentScale = ContentScale.Fit
         )

@@ -5,6 +5,7 @@ import coil3.network.NetworkClient
 import coil3.network.NetworkRequest
 import coil3.network.NetworkResponse
 import coil3.request.ImageRequest
+import com.nuvio.tv.data.mediaserver.smb.SmbArtworkLink
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 
@@ -24,7 +25,9 @@ internal class CollectionCoverNetworkClient(
         request: NetworkRequest,
         block: suspend (NetworkResponse) -> T
     ): T {
-        if (request.extras[collectionCoverKey] != true) return delegate.executeRequest(request, block)
+        if (request.extras[collectionCoverKey] != true || SmbArtworkLink.isLoopbackArtworkUrl(request.url)) {
+            return delegate.executeRequest(request, block)
+        }
 
         // Coil reaches this point after checking its disk cache. Keep the
         // permit through the callback, where Coil consumes the response body.

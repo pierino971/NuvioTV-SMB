@@ -3,6 +3,8 @@ package com.nuvio.tv.core.server
 import android.content.Context
 import android.content.res.Configuration
 import com.nuvio.tv.R
+import com.nuvio.tv.core.branding.applyAppBranding
+import com.nuvio.tv.core.branding.escapeBrandingHtml
 import java.util.Locale
 
 internal object CustomPosterWebPage {
@@ -18,7 +20,7 @@ internal object CustomPosterWebPage {
             } else base
         }
 
-        val appName = context?.getString(R.string.app_name) ?: "NuvioTV"
+        val appName = (context?.getString(R.string.app_name) ?: "NuvioTV").applyAppBranding().escapeBrandingHtml()
         val pageTitle = context?.getString(R.string.web_custom_poster_title) ?: "Custom Poster Source"
         val pageSubtitle = context?.getString(R.string.web_custom_poster_subtitle)
             ?: "Paste a poster URL pattern below and press Save."

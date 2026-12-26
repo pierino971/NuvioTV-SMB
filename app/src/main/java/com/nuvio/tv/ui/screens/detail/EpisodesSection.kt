@@ -545,6 +545,7 @@ fun EpisodesRow(
     val dedupedEpisodes = remember(episodes) { episodes.distinctBy { it.id } }
     var focusedEpisodeId by remember { mutableStateOf<String?>(null) }
     var optionsEpisode by remember { mutableStateOf<Video?>(null) }
+    var episodeFileDetailsRequest by remember { mutableStateOf<com.nuvio.tv.data.mediaserver.MediaFileDetailsRequest?>(null) }
     val isOverlayOpen = optionsEpisode != null
     val cardMetrics = rememberEpisodeCardMetrics(posterCardCornerRadiusDp)
     val density = LocalDensity.current
@@ -811,7 +812,31 @@ fun EpisodesRow(
                 onMarkPreviousEpisodesWatched(selectedEpisode)
                 optionsEpisode = null
             },
+            onFileDetails = {
+                val epId = selectedEpisode.id
+                val metaId = if (com.nuvio.tv.data.mediaserver.ServerItemRef.isServerId(epId)) epId else epId.substringBefore(':')
+                episodeFileDetailsRequest = com.nuvio.tv.data.mediaserver.MediaFileDetailsRequest.CatalogItem(
+                    type = "series",
+                    metaId = metaId,
+                    videoId = epId,
+                    season = selectedEpisode.season,
+                    episode = selectedEpisode.episode,
+                    title = selectedEpisode.title
+                )
+                optionsEpisode = null
+            },
             ratingMedia = ratingMedia(selectedEpisode)
+        )
+    }
+
+    episodeFileDetailsRequest?.let { req ->
+        val epContext = LocalContext.current
+        val epExtras = remember(epContext) { com.nuvio.tv.core.di.AppExtrasEntryPoint.from(epContext) }
+        com.nuvio.tv.ui.components.MediaFileDetailsDialog(
+            request = req,
+            serverRepository = epExtras.serverRepository(),
+            serverMatcher = epExtras.serverMatcher(),
+            onDismiss = { episodeFileDetailsRequest = null }
         )
     }
 }

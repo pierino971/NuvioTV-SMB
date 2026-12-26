@@ -37,6 +37,8 @@ internal fun ContentDiscoverySettingsContent(
     onNavigateToPlugins: () -> Unit,
     onNavigateToCatalogOrder: () -> Unit,
     onNavigateToCollections: () -> Unit,
+    onNavigateToTailscale: () -> Unit = {},
+    onBrowseSmbFolder: (connectionId: String, path: String, title: String) -> Unit = { _, _, _ -> },
     showPlugins: Boolean,
     showCatalogOrder: Boolean,
     showCollections: Boolean,
@@ -97,12 +99,14 @@ internal fun ContentDiscoverySettingsContent(
         )
         SERVERS_PAGE -> MediaServersSettingsContent(
             initialFocusRequester = serversRequester,
-            onOpenServer = { serverPage = it }
+            onOpenServer = { serverPage = it },
+            onOpenTailscale = onNavigateToTailscale
         )
         else -> MediaServerSettingsContent(
             connectionId = page,
             initialFocusRequester = serverRequester,
             onOpenServer = { serverPage = it },
+            onBrowseSmbFolder = onBrowseSmbFolder,
             onBack = { serverPage = SERVERS_PAGE }
         )
     }

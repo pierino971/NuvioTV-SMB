@@ -76,6 +76,7 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.runtime.Composable
@@ -262,6 +263,10 @@ fun PlayerScreen(
     val isRtl = isRtlLayout()
     val containerFocusRequester = remember { FocusRequester() }
     val playPauseFocusRequester = remember { FocusRequester() }
+    val pauseOverlayStopFocusRequester = remember { FocusRequester() }
+    val controlsStopFocusRequester = remember { FocusRequester() }
+    var pauseOverlayShowStop by remember(uiState.showPauseOverlay) { mutableStateOf(false) }
+    var controlsShowStopAction by remember(uiState.showControls, uiState.isPlaying) { mutableStateOf(false) }
     val progressBarFocusRequester = remember { FocusRequester() }
     val episodesFocusRequester = remember { FocusRequester() }
     val chaptersFocusRequester = remember { FocusRequester() }
@@ -910,17 +915,37 @@ fun PlayerScreen(
                 if (keyEvent.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) {
                     if (uiState.showPauseOverlay) {
                         when (keyEvent.nativeKeyEvent.keyCode) {
+                            KeyEvent.KEYCODE_MEDIA_STOP -> {
+                                exitPlayer()
+                            }
+                            KeyEvent.KEYCODE_DPAD_DOWN -> {
+                                if (!pauseOverlayShowStop) {
+                                    pauseOverlayShowStop = true
+                                } else {
+                                    return@onKeyEvent false
+                                }
+                            }
+                            KeyEvent.KEYCODE_DPAD_UP -> {
+                                if (pauseOverlayShowStop) {
+                                    pauseOverlayShowStop = false
+                                } else {
+                                    viewModel.onEvent(PlayerEvent.OnDismissPauseOverlay)
+                                }
+                            }
                             KeyEvent.KEYCODE_DPAD_CENTER,
                             KeyEvent.KEYCODE_ENTER,
-                            KeyEvent.KEYCODE_NUMPAD_ENTER,
+                            KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                                if (pauseOverlayShowStop) {
+                                    return@onKeyEvent false
+                                }
+                                viewModel.onEvent(PlayerEvent.OnSetPlaybackPaused(paused = false))
+                            }
                             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
                             KeyEvent.KEYCODE_MEDIA_PLAY -> {
                                 // Resume directly from pause overlay in one click.
                                 viewModel.onEvent(PlayerEvent.OnSetPlaybackPaused(paused = false))
                             }
-                            KeyEvent.KEYCODE_MEDIA_PAUSE,
-                            KeyEvent.KEYCODE_MEDIA_STOP -> {
-                            }
+                            KeyEvent.KEYCODE_MEDIA_PAUSE -> Unit
                             else -> {
                                 viewModel.onEvent(PlayerEvent.OnDismissPauseOverlay)
                             }
@@ -1003,7 +1028,7 @@ fun PlayerScreen(
                             true
                         }
                         KeyEvent.KEYCODE_MEDIA_STOP -> {
-                            viewModel.onEvent(PlayerEvent.OnPlayPause)
+                            exitPlayer()
                             true
                         }
                         KeyEvent.KEYCODE_MEDIA_NEXT,
@@ -1364,6 +1389,9 @@ fun PlayerScreen(
             description = uiState.description,
             cast = uiState.castMembers,
             showClock = !uiState.isLive,
+            showStopButton = pauseOverlayShowStop,
+            stopButtonFocusRequester = pauseOverlayStopFocusRequester,
+            onStopPlayback = exitPlayer,
             modifier = Modifier
                 .fillMaxSize()
                 .zIndex(2.5f)
@@ -1613,6 +1641,10 @@ fun PlayerScreen(
                     else -> null
                 },
                 onPlayPause = { viewModel.onEvent(PlayerEvent.OnPlayPause) },
+                onStopPlayback = exitPlayer,
+                pausedStopButtonVisible = controlsShowStopAction,
+                stopButtonFocusRequester = controlsStopFocusRequester,
+                onRequestShowStopAction = { controlsShowStopAction = true },
                 onPlayNextEpisode = { viewModel.onEvent(PlayerEvent.OnPlayNextEpisode) },
                 onSeekForward = { viewModel.onEvent(PlayerEvent.OnSeekForward) },
                 onSeekBackward = { viewModel.onEvent(PlayerEvent.OnSeekBackward) },
@@ -2929,6 +2961,10 @@ private fun PlayerControlsOverlay(
     streamInfoFocusRequester: FocusRequester,
     progressBarUpFocusRequester: FocusRequester? = null,
     onPlayPause: () -> Unit,
+    onStopPlayback: () -> Unit = {},
+    pausedStopButtonVisible: Boolean = false,
+    stopButtonFocusRequester: FocusRequester = remember { FocusRequester() },
+    onRequestShowStopAction: () -> Unit = {},
     onPlayNextEpisode: () -> Unit,
     onSeekForward: () -> Unit,
     onSeekBackward: () -> Unit,
@@ -3165,12 +3201,37 @@ private fun PlayerControlsOverlay(
                         } != false
 
                     val canPause = uiState.isPlaying || uiState.isExoBufferingWithPlayIntent
+                    val pausedDownAction: () -> Unit = {
+                        if (com.nuvio.tv.core.player.Tx3MiniPlaybackPolicy.onPauseDownPressed(!canPause) ==
+                            com.nuvio.tv.core.player.Tx3MiniPlaybackPolicy.PauseDownAction.SHOW_STOP_ACTION
+                        ) {
+                            onRequestShowStopAction()
+                            runCatching { stopButtonFocusRequester.requestFocus() }
+                        } else {
+                            onHideControls()
+                        }
+                    }
+                    LaunchedEffect(pausedStopButtonVisible) {
+                        if (pausedStopButtonVisible) {
+                            runCatching { stopButtonFocusRequester.requestFocus() }
+                        }
+                    }
                     ControlButton(
                         icon = if (canPause) Icons.Default.Pause else Icons.Default.PlayArrow,
                         iconPainter = if (canPause) customPausePainter else customPlayPainter,
                         contentDescription = if (canPause) stringResource(R.string.cd_pause) else stringResource(R.string.cd_play),
                         onClick = onPlayPause,
                         focusRequester = playPauseFocusRequester,
+                        upFocusRequester = progressUpTarget,
+                        onDownKey = pausedDownAction,
+                        onFocused = onResetHideTimer
+                    )
+
+                    ControlButton(
+                        icon = Icons.Default.Stop,
+                        contentDescription = "Stop",
+                        onClick = onStopPlayback,
+                        focusRequester = stopButtonFocusRequester,
                         upFocusRequester = progressUpTarget,
                         onDownKey = onHideControls,
                         onFocused = onResetHideTimer

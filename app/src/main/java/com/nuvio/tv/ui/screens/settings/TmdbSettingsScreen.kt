@@ -31,6 +31,8 @@ import com.nuvio.tv.R
 import com.nuvio.tv.core.build.AppFeaturePolicy
 import com.nuvio.tv.data.local.AVAILABLE_TMDB_LANGUAGES
 import com.nuvio.tv.data.local.displayName
+import com.nuvio.tv.ui.components.NuvioDialog
+import com.nuvio.tv.ui.screens.account.InputField
 
 @Composable
 fun TmdbSettingsScreen(
@@ -54,6 +56,8 @@ fun TmdbSettingsContent(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     var showLanguageDialog by remember { mutableStateOf(false) }
+    var showApiKeyDialog by remember { mutableStateOf(false) }
+    var apiKeyDraft by remember(uiState.customApiKey) { mutableStateOf(uiState.customApiKey) }
 
     Column(
         modifier = Modifier.fillMaxSize(),
@@ -133,6 +137,19 @@ fun TmdbSettingsContent(
                         value = languageName,
                         enabled = uiState.enabled,
                         onClick = { showLanguageDialog = true }
+                    )
+                }
+
+                item(key = "tmdb_api_key") {
+                    val apiKeyStatus = if (uiState.customApiKey.isNotBlank()) "Custom key set" else "Using built-in key"
+                    SettingsActionRow(
+                        title = "TMDB API Key",
+                        subtitle = "Optional v3 API key used for SMB metadata & artwork scans",
+                        value = apiKeyStatus,
+                        onClick = {
+                            apiKeyDraft = uiState.customApiKey
+                            showApiKeyDialog = true
+                        }
                     )
                 }
 
@@ -277,5 +294,42 @@ fun TmdbSettingsContent(
             },
             onDismiss = { showLanguageDialog = false }
         )
+    }
+
+    if (showApiKeyDialog) {
+        NuvioDialog(
+            onDismiss = { showApiKeyDialog = false },
+            title = "TMDB API Key",
+            subtitle = "Enter your TMDB v3 API key (leave blank to use the built-in key).",
+            width = 640.dp
+        ) {
+            InputField(
+                value = apiKeyDraft,
+                onValueChange = { apiKeyDraft = it },
+                placeholder = "TMDB v3 API key",
+                modifier = Modifier.fillMaxWidth()
+            )
+            SettingsDialogActionRow {
+                SettingsDialogActionButton(
+                    text = "Clear",
+                    onClick = {
+                        viewModel.onEvent(TmdbSettingsEvent.SetCustomApiKey(""))
+                        showApiKeyDialog = false
+                    }
+                )
+                SettingsDialogActionButton(
+                    text = "Cancel",
+                    onClick = { showApiKeyDialog = false }
+                )
+                SettingsDialogActionButton(
+                    text = "Save",
+                    primary = true,
+                    onClick = {
+                        viewModel.onEvent(TmdbSettingsEvent.SetCustomApiKey(apiKeyDraft.trim()))
+                        showApiKeyDialog = false
+                    }
+                )
+            }
+        }
     }
 }

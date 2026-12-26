@@ -235,17 +235,10 @@ object NuvioExoPlayerPerformanceHelper {
      */
     fun getSafeNativeMemoryLimitMb(context: Context): Int {
         val totalMem = getDevicePhysicalRamBytes(context)
-        val gb = 1024L * 1024L * 1024L
-        return when {
-            totalMem <= 0L -> 200 // Safe default
-            totalMem < 1.15 * gb -> 100
-            totalMem < 1.45 * gb -> 200
-            totalMem < 2.3 * gb -> 200
-            totalMem < 3.2 * gb -> 500
-            totalMem < 4.8 * gb -> 1000
-            totalMem < 6.8 * gb -> 1600
-            else -> 2000
-        }
+        return com.nuvio.tv.core.player.Tx3MiniPlaybackPolicy.safeNativeMemoryLimitMb(
+            physicalRamBytes = totalMem,
+            fallbackMb = 200
+        )
     }
 
     /**

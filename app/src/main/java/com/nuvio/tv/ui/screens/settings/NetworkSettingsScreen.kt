@@ -75,6 +75,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -511,16 +512,123 @@ fun AdvancedSettingsContent(
         }
 
         item(key = "startup_settings") {
-            SettingsGroupCard(
-                modifier = Modifier.fillMaxWidth(),
-                title = stringResource(R.string.advanced_section_startup)
-            ) {
-                val profileManager = remember {
-                    dagger.hilt.android.EntryPointAccessors.fromApplication(
-                        context.applicationContext,
-                        ProfileManagerEntryPoint::class.java
-                    ).profileManager()
+            var showBackupDialog by remember { mutableStateOf(false) }
+            var showDiagnosticsDialog by remember { mutableStateOf(false) }
+            val extras = remember(context) { com.nuvio.tv.core.di.AppExtrasEntryPoint.from(context) }
+            val profileManager = remember {
+                dagger.hilt.android.EntryPointAccessors.fromApplication(
+                    context.applicationContext,
+                    ProfileManagerEntryPoint::class.java
+                ).profileManager()
+            }
+            val activeProfileId by profileManager.activeProfileId.collectAsState()
+
+            Column(verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.md)) {
+                SettingsGroupCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    title = "Backup & Diagnostics"
+                ) {
+                    SettingsActionRow(
+                        title = "Backup & Restore (v1)",
+                        subtitle = "Export/import Library, Favorites, Media Servers & Addons (local JSON, SAF, or QR web server)",
+                        onClick = { showBackupDialog = true }
+                    )
+                    SettingsActionRow(
+                        title = "Diagnostics & Crash Logs",
+                        subtitle = "Inspect, copy, clear, or export error logs and previous crash report",
+                        onClick = { showDiagnosticsDialog = true }
+                    )
                 }
+
+                if (showBackupDialog) {
+                    BackupRestoreDialog(
+                        profileId = activeProfileId,
+                        serverRepository = extras.serverRepository(),
+                        libraryItemsProvider = {
+                            kotlinx.coroutines.runBlocking {
+                                extras.libraryRepository().libraryItems.firstOrNull()
+                                    .orEmpty()
+                                    .map { entry ->
+                                        com.nuvio.tv.data.backup.NuvioBackupLibraryItem(
+                                            id = entry.id,
+                                            type = entry.type,
+                                            name = entry.name,
+                                            poster = entry.poster,
+                                            banner = entry.background,
+                                            logo = entry.logo,
+                                            description = entry.description,
+                                            releaseInfo = entry.releaseInfo,
+                                            imdbRating = entry.imdbRating?.toString(),
+                                            genres = entry.genres,
+                                            posterShape = entry.posterShape,
+                                            imdbId = entry.imdbId,
+                                            tmdbId = entry.tmdbId,
+                                            rawPosterUrl = entry.rawPosterUrl,
+                                            landscapePoster = entry.landscapePoster,
+                                            savedAtEpochMs = entry.listedAt
+                                        )
+                                    }
+                            }
+                        },
+                        onImportLibrary = { items, replace, targetProfileId ->
+                            kotlinx.coroutines.runBlocking {
+                                extras.libraryPreferences().importItems(
+                                    items = items.map { it.toSavedLibraryItem() },
+                                    replace = replace,
+                                    profileId = targetProfileId
+                                )
+                            }
+                        },
+                        addonsProvider = {
+                            kotlinx.coroutines.runBlocking {
+                                extras.addonRepository().getInstalledAddons().firstOrNull()
+                                    .orEmpty()
+                                    .mapIndexed { idx, addon ->
+                                        com.nuvio.tv.data.backup.NuvioBackupAddonEntry(
+                                            manifestUrl = addon.baseUrl,
+                                            name = addon.name,
+                                            enabled = addon.enabled,
+                                            sortOrder = idx
+                                        )
+                                    }
+                            }
+                        },
+                        onImportAddons = { _, addons ->
+                            kotlinx.coroutines.runBlocking {
+                                val repo = extras.addonRepository()
+                                fun normUrl(raw: String): String =
+                                    raw.trim().removeSuffix("/").removeSuffix("/manifest.json").lowercase()
+                                val existing = repo.getInstalledAddons().firstOrNull().orEmpty()
+                                val desiredOrdered = addons.sortedBy { it.sortOrder }
+                                val desiredKeys = desiredOrdered.mapTo(mutableSetOf()) { normUrl(it.manifestUrl) }
+                                existing.forEach { current ->
+                                    if (normUrl(current.baseUrl) !in desiredKeys) {
+                                        runCatching { repo.removeAddon(current.baseUrl) }
+                                    }
+                                }
+                                desiredOrdered.forEach { entry ->
+                                    runCatching { repo.addAddon(entry.manifestUrl) }
+                                    runCatching { repo.setAddonEnabled(entry.manifestUrl, entry.enabled) }
+                                }
+                                if (desiredOrdered.isNotEmpty()) {
+                                    runCatching { repo.setAddonOrder(desiredOrdered.map { it.manifestUrl }) }
+                                }
+                            }
+                        },
+                        onDismiss = { showBackupDialog = false }
+                    )
+                }
+
+                if (showDiagnosticsDialog) {
+                    com.nuvio.tv.ui.components.DiagnosticsDialog(
+                        onDismiss = { showDiagnosticsDialog = false }
+                    )
+                }
+
+                SettingsGroupCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    title = stringResource(R.string.advanced_section_startup)
+                ) {
                 val startupSplashEnabled by profileManager.startupSplashEnabled.collectAsState()
                 SettingsToggleRow(
                     title = stringResource(R.string.appearance_startup_splash),
@@ -549,12 +657,13 @@ fun AdvancedSettingsContent(
                     title = stringResource(R.string.advanced_confirm_exit),
                     subtitle = stringResource(R.string.advanced_confirm_exit_subtitle),
                     checked = confirmExitEnabled,
-                    onToggle = {
-                        scope.launch {
-                            profileManager.setConfirmExitEnabled(!confirmExitEnabled)
+                        onToggle = {
+                            scope.launch {
+                                profileManager.setConfirmExitEnabled(!confirmExitEnabled)
+                            }
                         }
-                    }
-                )
+                    )
+                }
             }
         }
 

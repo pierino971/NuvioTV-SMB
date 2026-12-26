@@ -179,8 +179,8 @@ android {
         buildConfigField("String", "SENTRY_DSN", buildConfigString(sentryDsn))
 
         // In-app updater (GitHub Releases)
-        buildConfigField("String", "GITHUB_OWNER", "\"NuvioMedia\"")
-        buildConfigField("String", "GITHUB_REPO", "\"NuvioTV\"")
+        buildConfigField("String", "GITHUB_OWNER", "\"pierino971\"")
+        buildConfigField("String", "GITHUB_REPO", "\"NuvioTV-SMB\"")
     }
 
     flavorDimensions += "distribution"
@@ -214,18 +214,25 @@ android {
         }
     }
 
+    val configuredReleaseStoreFile = releaseStoreFilePath?.let(::file) ?: file("../nuviotv.jks")
+    val hasReleaseStoreFile = configuredReleaseStoreFile.exists()
+
     signingConfigs {
         create("release") {
             keyAlias = releaseKeyAliasValue
             keyPassword = releaseKeyPasswordValue
-            storeFile = releaseStoreFilePath?.let(::file) ?: file("../nuviotv.jks")
+            storeFile = configuredReleaseStoreFile
             storePassword = releaseStorePasswordValue
         }
     }
 
     buildTypes {
         debug {
-            signingConfig = signingConfigs.getByName("release")
+            signingConfig = if (hasReleaseStoreFile) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             isDebuggable = parseBooleanProperty(providers.gradleProperty("debuggable").orNull)
             isMinifyEnabled = false
 
@@ -256,7 +263,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = if (useDebugReleaseSigning) {
+            signingConfig = if (useDebugReleaseSigning || (releaseStoreFilePath == null && !hasReleaseStoreFile)) {
                 signingConfigs.getByName("debug")
             } else {
                 signingConfigs.getByName("release")
@@ -612,6 +619,8 @@ dependencies {
     // QR code + local server for addon management
     implementation(libs.nanohttpd)
     implementation(libs.zxing.core)
+    // SMB2/SMB3 client for local media servers
+    implementation(libs.smbj)
 
 
     // Supabase

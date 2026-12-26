@@ -3,6 +3,8 @@ package com.nuvio.tv.core.server
 import android.content.Context
 import android.content.res.Configuration
 import com.nuvio.tv.R
+import com.nuvio.tv.core.branding.applyAppBranding
+import com.nuvio.tv.core.branding.escapeBrandingHtml
 import java.util.Locale
 
 object RepositoryWebPage {
@@ -21,7 +23,7 @@ object RepositoryWebPage {
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
-<title>${context.getString(R.string.app_name)} - ${context.getString(R.string.web_manage_repos_title)}</title>
+<title>${context.getString(R.string.app_name).applyAppBranding().escapeBrandingHtml()} - ${context.getString(R.string.web_manage_repos_title)}</title>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&display=swap" rel="stylesheet">
 <style>
   * {
@@ -317,7 +319,7 @@ object RepositoryWebPage {
 <body>
 <div class="page">
   <div class="header">
-    <img src="/logo.png" alt="NuvioTV" class="header-logo">
+    <img src="/logo.png" alt="${com.nuvio.tv.core.branding.AppBrandingRepository.effectiveAppName().escapeBrandingHtml()}" class="header-logo">
     <p>${context.getString(R.string.web_manage_repos_subtitle)}</p>
   </div>
 

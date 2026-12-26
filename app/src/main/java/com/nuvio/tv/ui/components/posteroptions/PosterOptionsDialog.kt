@@ -6,10 +6,14 @@ import com.nuvio.tv.ui.theme.NuvioTheme
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.Button
@@ -17,10 +21,13 @@ import androidx.tv.material3.ButtonDefaults
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Text
 import com.nuvio.tv.R
+import com.nuvio.tv.core.di.AppExtrasEntryPoint
 import com.nuvio.tv.core.tracking.TrackingMembershipRemovalImpact
 import com.nuvio.tv.core.tracking.TrackingMembershipRemovalConfirmation
 import com.nuvio.tv.core.tracking.supportsMembershipFor
+import com.nuvio.tv.data.mediaserver.MediaFileDetailsRequest
 import com.nuvio.tv.domain.model.isSeriesLikeType
+import com.nuvio.tv.ui.components.MediaFileDetailsDialog
 import com.nuvio.tv.ui.components.NuvioDialog
 
 @OptIn(ExperimentalTvMaterial3Api::class)
@@ -31,9 +38,12 @@ fun PosterOptionsDialog(
     isLibraryPending: Boolean,
     isWatched: Boolean,
     isWatchedPending: Boolean,
+    isFavorite: Boolean? = null,
     onDismiss: () -> Unit,
     onDetails: () -> Unit,
     onToggleLibrary: () -> Unit,
+    onToggleFavorite: (() -> Unit)? = null,
+    onFileDetails: (() -> Unit)? = null,
     onManageLists: () -> Unit,
     onToggleWatched: () -> Unit
 ) {
@@ -107,6 +117,32 @@ fun PosterOptionsDialog(
                 }
             )
         }
+
+        if (onToggleFavorite != null && isFavorite != null) {
+            Button(
+                onClick = onToggleFavorite,
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.colors(
+                    containerColor = NuvioTheme.colors.BackgroundCard,
+                    contentColor = NuvioTheme.colors.TextPrimary
+                )
+            ) {
+                Text(if (isFavorite) "Remove from Favorites" else "Add to Favorites")
+            }
+        }
+
+        if (onFileDetails != null) {
+            Button(
+                onClick = onFileDetails,
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.colors(
+                    containerColor = NuvioTheme.colors.BackgroundCard,
+                    contentColor = NuvioTheme.colors.TextPrimary
+                )
+            ) {
+                Text("File / Folder Details")
+            }
+        }
     }
 }
 
@@ -116,6 +152,10 @@ fun PosterOptionsHost(
     controller: PosterOptionsController,
     onNavigateToDetail: (id: String, type: String, addonBaseUrl: String) -> Unit
 ) {
+    val context = LocalContext.current
+    val entryPoint = remember(context) { AppExtrasEntryPoint.from(context) }
+    var fileDetailsRequest by remember { mutableStateOf<MediaFileDetailsRequest?>(null) }
+
     val target = state.target
     if (target != null) {
         val isSeries = isSeriesLikeType(target.apiType)
@@ -125,6 +165,7 @@ fun PosterOptionsHost(
             isLibraryPending = state.isLibraryPending,
             isWatched = state.isWatched,
             isWatchedPending = state.isWatchedPending,
+            isFavorite = state.isFavorite,
             onDismiss = { controller.dismiss() },
             onDetails = {
                 onNavigateToDetail(target.id, target.apiType, state.addonBaseUrl)
@@ -132,6 +173,18 @@ fun PosterOptionsHost(
             },
             onToggleLibrary = {
                 controller.toggleLibrary()
+                controller.dismiss()
+            },
+            onToggleFavorite = {
+                controller.toggleFavorite()
+                controller.dismiss()
+            },
+            onFileDetails = {
+                fileDetailsRequest = MediaFileDetailsRequest.CatalogItem(
+                    type = target.apiType,
+                    metaId = target.id,
+                    title = target.name
+                )
                 controller.dismiss()
             },
             onManageLists = { controller.openListPicker() },
@@ -143,6 +196,15 @@ fun PosterOptionsHost(
                 }
                 controller.dismiss()
             }
+        )
+    }
+
+    fileDetailsRequest?.let { req ->
+        MediaFileDetailsDialog(
+            request = req,
+            serverRepository = entryPoint.serverRepository(),
+            serverMatcher = entryPoint.serverMatcher(),
+            onDismiss = { fileDetailsRequest = null }
         )
     }
 

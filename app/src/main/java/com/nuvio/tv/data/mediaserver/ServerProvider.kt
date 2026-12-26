@@ -20,6 +20,26 @@ interface ServerProvider {
     val syncsSignIn: Boolean
         get() = true
 
+    /** True when the provider supports custom manual address/folder addition flows (e.g. SMB). */
+    val supportsManualAdd: Boolean
+        get() = false
+
+    /** False when reconnecting replaces saved library selections with the newly configured ones. */
+    val preservesLibrarySelectionOnReconnect: Boolean
+        get() = true
+
+    /** Applies a library selection toggle, allowing providers (e.g. SMB) to resolve overlapping paths. */
+    fun updateLibrarySelection(
+        libraries: List<ServerLibrary>,
+        libraryId: String,
+        selected: Boolean
+    ): List<ServerLibrary> = libraries.map {
+        if (it.id == libraryId) it.copy(selected = selected) else it
+    }
+
+    /** Changes whenever the provider's local catalog index updates so Home shelves reload automatically. */
+    fun catalogVersion(connectionId: String): Long = 0L
+
     suspend fun signIn(address: String, username: String, password: String): ServerSignIn = unsupported()
 
     suspend fun libraries(session: ServerSession): List<ServerLibrary>
@@ -98,6 +118,53 @@ interface ServerProvider {
         season: Int,
         episode: Int
     ): ServerEpisode? = unsupported()
+
+    suspend fun fileDetails(
+        session: ServerSession,
+        itemId: String,
+        season: Int? = null,
+        episode: Int? = null
+    ): ServerItemFileDetails? = fileDetailsFromCandidates(session, itemId, season, episode)
+
+    suspend fun fileDetailsFromCandidates(
+        session: ServerSession,
+        itemId: String,
+        season: Int? = null,
+        episode: Int? = null
+    ): ServerItemFileDetails? {
+        val items = runCatching { candidates(session, itemId) }.getOrNull().orEmpty()
+        if (items.isEmpty()) return null
+        val files = items.map { candidate ->
+            val path = candidate.target.mediaSourceId?.takeIf { it.isNotBlank() }
+                ?: candidate.filename?.takeIf { it.isNotBlank() }
+                ?: candidate.title
+            val fileName = candidate.filename?.takeIf { it.isNotBlank() }
+                ?: path.replace('\\', '/').substringAfterLast('/')
+            ServerFileDetailEntry(
+                fileName = fileName,
+                relativePath = path,
+                sizeBytes = candidate.sizeBytes?.takeIf { it > 0L },
+                qualityTags = listOfNotNull(
+                    candidate.title.takeIf { it.isNotBlank() },
+                    candidate.description?.takeIf { it.isNotBlank() }
+                ),
+                season = season,
+                episode = episode
+            )
+        }
+        val folders = files.map { file ->
+            val norm = file.relativePath.replace('\\', '/')
+            if ('/' in norm) norm.substringBeforeLast('/') else "/"
+        }.distinct().sorted()
+        return ServerItemFileDetails(
+            serverName = session.connection.name,
+            providerName = displayName,
+            shareOrServerUrl = session.connection.address,
+            folderPaths = folders,
+            displayTitle = files.first().fileName,
+            files = files
+        )
+    }
 }
 
 data class ServerIndexEntry(

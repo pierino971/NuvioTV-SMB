@@ -376,8 +376,14 @@ class NuvioMpvSurfaceView @JvmOverloads constructor(
     fun applyHardwareDecodeMode(mode: MpvHardwareDecodeMode) {
         hardwareDecodeMode = mode
         if (!initialized || hi10pGnextSoftwareFallbackActive) return
+        val isLowRam = NuvioExoPlayerPerformanceHelper.getDevicePhysicalRamBytes(context) in
+            1L..com.nuvio.tv.core.player.Tx3MiniPlaybackPolicy.LOW_RAM_BYTES_THRESHOLD
+        val effective = com.nuvio.tv.core.player.Tx3MiniPlaybackPolicy.effectiveMpvHwdecValue(
+            requestedHwdec = mode.toMpvHwdecValue(),
+            isLowRam = isLowRam
+        )
         runCatching {
-            mpv.setPropertyString("hwdec", mode.toMpvHwdecValue())
+            mpv.setPropertyString("hwdec", effective)
         }.onFailure {
             Log.w(TAG, "Failed to apply mpv hardware decode mode ($mode): ${it.message}")
         }
@@ -386,9 +392,18 @@ class NuvioMpvSurfaceView @JvmOverloads constructor(
     fun applyHi10pGnextSoftwareFallback(active: Boolean) {
         hi10pGnextSoftwareFallbackActive = active
         if (!initialized || appliedHi10pGnextSoftwareFallback == active) return
+        val isLowRam = NuvioExoPlayerPerformanceHelper.getDevicePhysicalRamBytes(context) in
+            1L..com.nuvio.tv.core.player.Tx3MiniPlaybackPolicy.LOW_RAM_BYTES_THRESHOLD
         runCatching {
             val videoOutput = if (active) MPV_VIDEO_OUTPUT_GPU_NEXT else MPV_VIDEO_OUTPUT_GPU
-            val hardwareDecoder = if (active) MPV_HWDEC_DISABLED else hardwareDecodeMode.toMpvHwdecValue()
+            val hardwareDecoder = if (active) {
+                MPV_HWDEC_DISABLED
+            } else {
+                com.nuvio.tv.core.player.Tx3MiniPlaybackPolicy.effectiveMpvHwdecValue(
+                    requestedHwdec = hardwareDecodeMode.toMpvHwdecValue(),
+                    isLowRam = isLowRam
+                )
+            }
             setVo(videoOutput)
             mpv.setPropertyString("vo", videoOutput)
             mpv.setPropertyString("hwdec", hardwareDecoder)
@@ -937,12 +952,23 @@ class NuvioMpvSurfaceView @JvmOverloads constructor(
         mpv.setOptionString("sub-font", "Roboto")
         mpv.setOptionString("sub-use-margins", "yes")
         mpv.setOptionString("sub-ass-force-margins", "yes")
-        mpv.setOptionString(
-            "hwdec",
-            if (hi10pGnextSoftwareFallbackActive) MPV_HWDEC_DISABLED else hardwareDecodeMode.toMpvHwdecValue()
-        )
+        val isLowRam = NuvioExoPlayerPerformanceHelper.getDevicePhysicalRamBytes(context) in
+            1L..com.nuvio.tv.core.player.Tx3MiniPlaybackPolicy.LOW_RAM_BYTES_THRESHOLD
+        val excludeMpeg4 = com.nuvio.tv.core.player.Tx3MiniPlaybackPolicy.shouldExcludeMpvHwdecMpeg4()
+        val effectiveHwdec = if (hi10pGnextSoftwareFallbackActive) {
+            MPV_HWDEC_DISABLED
+        } else {
+            com.nuvio.tv.core.player.Tx3MiniPlaybackPolicy.effectiveMpvHwdecValue(
+                requestedHwdec = hardwareDecodeMode.toMpvHwdecValue(),
+                isLowRam = isLowRam
+            )
+        }
+        mpv.setOptionString("hwdec", effectiveHwdec)
         appliedHi10pGnextSoftwareFallback = hi10pGnextSoftwareFallbackActive
-        mpv.setOptionString("hwdec-codecs", "h264,hevc,mpeg4,mpeg2video,vp8,vp9,av1")
+        mpv.setOptionString(
+            "hwdec-codecs",
+            com.nuvio.tv.core.player.Tx3MiniPlaybackPolicy.mpvHwdecCodecs(excludeMpeg4)
+        )
         mpv.setOptionString("ao", "audiotrack,opensles")
         mpv.setOptionString("audio-set-media-role", "yes")
         mpv.setOptionString("tls-verify", "yes")
@@ -953,6 +979,9 @@ class NuvioMpvSurfaceView @JvmOverloads constructor(
         // payloads must stay in memory whatever a later default or configuration says.
         mpv.setOptionString("cache-on-disk", "no")
         mpv.setOptionString("demuxer-max-back-bytes", "${64 * 1024 * 1024}")
+        com.nuvio.tv.core.player.Tx3MiniPlaybackPolicy.mpvHardeningOptions(isLowRam = isLowRam).forEach { (key, value) ->
+            mpv.setOptionString(key, value)
+        }
         mpv.setOptionString("keep-open", "yes")
         mpv.setOptionString("softvol", "yes")
         mpv.setOptionString("volume-max", MPV_MAX_VOLUME_PERCENT.toInt().toString())

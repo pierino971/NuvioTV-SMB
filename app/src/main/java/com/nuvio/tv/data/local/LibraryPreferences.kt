@@ -20,6 +20,7 @@ import com.nuvio.tv.domain.model.LibrarySyncKey
 import com.nuvio.tv.domain.model.LibrarySyncReducer
 import com.nuvio.tv.domain.model.LibrarySyncState
 import com.nuvio.tv.domain.model.SavedLibraryItem
+import com.nuvio.tv.domain.model.librarySyncIdentity
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -123,6 +124,48 @@ class LibraryPreferences @Inject constructor(
             )
             preferences.writeLibrarySyncState(updated)
         }
+    }
+
+    suspend fun importItems(
+        items: List<SavedLibraryItem>,
+        replace: Boolean,
+        profileId: Int = profileManager.activeProfileId.value
+    ): Int {
+        var added = 0
+        val nowEpochMs = System.currentTimeMillis()
+        store(profileId).edit { preferences ->
+            added = 0
+            val initialState = preferences.toLibrarySyncState()
+            var state = initialState
+            if (replace) {
+                state.items.toList().forEach { existing ->
+                    state = LibrarySyncReducer.deleteLocal(
+                        state = state,
+                        contentId = existing.id,
+                        contentType = existing.type
+                    )
+                }
+            }
+            val seenIdentities = state.items
+                .filter { it.id.isNotBlank() && it.type.isNotBlank() }
+                .mapTo(mutableSetOf()) { librarySyncIdentity(it.id, it.type) }
+            items.forEach { item ->
+                if (item.id.isBlank() || item.type.isBlank()) return@forEach
+                val identity = librarySyncIdentity(item.id, item.type)
+                if (seenIdentities.add(identity)) {
+                    state = LibrarySyncReducer.upsertLocal(
+                        state = state,
+                        item = item,
+                        nowEpochMs = nowEpochMs
+                    )
+                    added++
+                }
+            }
+            if (state != initialState) {
+                preferences.writeLibrarySyncState(state)
+            }
+        }
+        return added
     }
 
     suspend fun setItemStatus(

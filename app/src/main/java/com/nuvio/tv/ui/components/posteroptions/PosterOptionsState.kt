@@ -13,6 +13,7 @@ data class PosterOptionsState(
     val originalItemId: String? = null,
     val addonBaseUrl: String = "",
     val isInLibrary: Boolean = false,
+    val isFavorite: Boolean = false,
     val isWatched: Boolean = false,
     val isLibraryPending: Boolean = false,
     val isWatchedPending: Boolean = false,

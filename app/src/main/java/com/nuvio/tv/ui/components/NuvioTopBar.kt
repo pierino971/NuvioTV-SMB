@@ -34,7 +34,7 @@ fun NuvioTopBar(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
-            text = stringResource(R.string.app_name).uppercase(),
+            text = com.nuvio.tv.core.branding.brandedStringResource(R.string.app_name).uppercase(),
             style = MaterialTheme.typography.headlineLarge.copy(
                 fontWeight = FontWeight.Bold
             ),

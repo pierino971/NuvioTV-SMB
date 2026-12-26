@@ -85,6 +85,11 @@ class ServerCatalog @Inject constructor(
             connection.selectedLibraries.map { ServerLibraryRef(connection, it) }
         }
 
+    fun browseOnlyLibraries(): List<ServerLibraryRef> =
+        repository.enabledConnections().flatMap { connection ->
+            connection.browseOnlyLibraries.map { ServerLibraryRef(connection, it) }
+        }
+
     fun titleLibraries(): List<ServerLibraryRef> =
         libraries().filter { it.library.kind != ServerMediaKind.COLLECTION }
 
@@ -215,11 +220,14 @@ class ServerCatalog @Inject constructor(
                 )
             }
         val label = repository.sourceLabel(connection)
+        val baseVersion = if (connection.useCatalogMetadata) "metadata" else "native"
+        val catalogVer = provider.catalogVersion(connection.id)
+        val encodedVersion = if (catalogVer > 0L) "$baseVersion-$catalogVer" else baseVersion
         return Addon(
             id = addonId(connection.id),
             name = provider.displayName,
             displayName = label,
-            version = if (connection.useCatalogMetadata) "metadata" else "native",
+            version = encodedVersion,
             description = null,
             logo = null,
             baseUrl = baseUrl(connection.id),

@@ -89,10 +89,14 @@ import com.nuvio.tv.ui.components.SynopsisDescription
 import com.nuvio.tv.ui.theme.NuvioTheme
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.graphics.painter.Painter
@@ -322,6 +326,66 @@ fun HeroContentSection(
                             onLongPress = onLibraryLongPress,
                             onFocused = onHeroActionFocused
                         )
+
+                        val favUiState by com.nuvio.tv.data.favorites.FavoritesRepository.uiState.collectAsState()
+                        val isFav = remember(favUiState.items, meta.id, meta.apiType) {
+                            com.nuvio.tv.data.favorites.FavoritesRepository.isFavorite(meta.id, meta.apiType)
+                        }
+                        var showHeroFileDetails by remember { mutableStateOf(false) }
+                        val heroContext = LocalContext.current
+                        val heroExtras = remember(heroContext) { com.nuvio.tv.core.di.AppExtrasEntryPoint.from(heroContext) }
+
+                        ActionIconButton(
+                            icon = if (isFav) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                            contentDescription = if (isFav) "Remove from Favorites" else "Add to Favorites",
+                            selected = isFav,
+                            toggleable = true,
+                            selectedContainerColor = Color.White,
+                            selectedContentColor = Color.Black,
+                            onClick = {
+                                val added = com.nuvio.tv.data.favorites.FavoritesRepository.toggle(
+                                    com.nuvio.tv.data.favorites.FavoriteItem(
+                                        id = meta.id,
+                                        type = meta.apiType,
+                                        name = meta.name,
+                                        poster = meta.poster,
+                                        banner = meta.background,
+                                        logo = meta.logo,
+                                        releaseInfo = meta.releaseInfo,
+                                        imdbRating = meta.imdbRating?.toString(),
+                                        genres = meta.genres,
+                                        posterShape = meta.posterShape,
+                                        imdbId = meta.imdbId
+                                    )
+                                )
+                                android.widget.Toast.makeText(
+                                    heroContext,
+                                    if (added) "Added to Favorites" else "Removed from Favorites",
+                                    android.widget.Toast.LENGTH_SHORT
+                                ).show()
+                            },
+                            onFocused = onHeroActionFocused
+                        )
+
+                        ActionIconButton(
+                            icon = Icons.Default.Info,
+                            contentDescription = "File / Folder Details",
+                            onClick = { showHeroFileDetails = true },
+                            onFocused = onHeroActionFocused
+                        )
+
+                        if (showHeroFileDetails) {
+                            com.nuvio.tv.ui.components.MediaFileDetailsDialog(
+                                request = com.nuvio.tv.data.mediaserver.MediaFileDetailsRequest.CatalogItem(
+                                    type = meta.apiType,
+                                    metaId = meta.id,
+                                    title = meta.name
+                                ),
+                                serverRepository = heroExtras.serverRepository(),
+                                serverMatcher = heroExtras.serverMatcher(),
+                                onDismiss = { showHeroFileDetails = false }
+                            )
+                        }
 
                         if (canToggleWatched) {
                             ActionIconButton(

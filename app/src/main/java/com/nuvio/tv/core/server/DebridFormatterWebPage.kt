@@ -3,6 +3,7 @@ package com.nuvio.tv.core.server
 import android.content.Context
 import android.content.res.Configuration
 import com.nuvio.tv.R
+import com.nuvio.tv.core.branding.applyAppBranding
 import java.util.Locale
 
 object DebridFormatterWebPage {
@@ -17,14 +18,14 @@ object DebridFormatterWebPage {
             } else base
         }
         fun s(id: Int, fallback: String): String = context?.getString(id) ?: fallback
-        val appName = context?.getString(R.string.app_name) ?: "NuvioTV"
+        val appName = (context?.getString(R.string.app_name) ?: "NuvioTV").applyAppBranding()
         return """
 <!DOCTYPE html>
 <html ${WebPageDirection.htmlAttributes(rawContext)}>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
-<title>$appName - ${s(R.string.web_debrid_title, "Direct Debrid Settings").html()}</title>
+<title>${appName.html()} - ${s(R.string.web_debrid_title, "Direct Debrid Settings").html()}</title>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&display=swap" rel="stylesheet">
 <style>
   * {
@@ -277,7 +278,7 @@ object DebridFormatterWebPage {
 <body>
 <div class="page">
   <div class="header">
-    <img src="/logo.png" alt="NuvioTV" class="header-logo">
+    <img src="/logo.png" alt="${com.nuvio.tv.core.branding.AppBrandingRepository.effectiveAppName().html()}" class="header-logo">
     <p>${s(R.string.web_debrid_title, "Direct Debrid Settings").html()}</p>
   </div>
 

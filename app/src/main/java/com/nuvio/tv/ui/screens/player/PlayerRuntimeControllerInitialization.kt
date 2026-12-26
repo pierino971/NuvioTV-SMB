@@ -258,7 +258,28 @@ internal fun PlayerRuntimeController.initializePlayer(
                     "Tunneled playback skipped: media audio goes to USB (route=${currentAudioOutputRoute?.key})"
                 )
             }
-            val tunnelingActive = playerSettings.effectiveTunnelingEnabled && !tunnelingBlockedByUsbAudio
+            val isAmlogicLegacy = com.nuvio.tv.core.player.Tx3MiniPlaybackPolicy.isAmlogicLegacyDevice()
+            val isLowRamDevice = NuvioExoPlayerPerformanceHelper.getDevicePhysicalRamBytes(context) in
+                1L..com.nuvio.tv.core.player.Tx3MiniPlaybackPolicy.LOW_RAM_BYTES_THRESHOLD
+            val glesMajorVersion = runCatching {
+                val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+                val glEs = am?.deviceConfigurationInfo?.reqGlEsVersion ?: 0
+                glEs ushr 16
+            }.getOrDefault(3)
+            val forceLibassOverlay = com.nuvio.tv.core.player.Tx3MiniPlaybackPolicy.shouldForceLibassOverlay(
+                sdkInt = Build.VERSION.SDK_INT,
+                glesMajorVersion = glesMajorVersion
+            )
+            val resolvedLibassRenderMode = if (forceLibassOverlay) {
+                LibassRenderMode.OVERLAY
+            } else {
+                playerSettings.effectiveLibassRenderMode
+            }
+            val tunnelingBlockedByAmlogic =
+                com.nuvio.tv.core.player.Tx3MiniPlaybackPolicy.shouldBlockTunneling(isAmlogicLegacy)
+            val tunnelingActive = playerSettings.effectiveTunnelingEnabled &&
+                !tunnelingBlockedByUsbAudio &&
+                !tunnelingBlockedByAmlogic
             if (rememberAudioDelayPerDeviceEnabled) {
                 applyStoredAudioDelayForCurrentRouteIfEnabled()
             }
@@ -277,6 +298,17 @@ internal fun PlayerRuntimeController.initializePlayer(
             mpvHardwareDecodeModeSetting = playerSettings.mpvHardwareDecodeMode
             var effectiveInternalPlayerEngine = overrideInternalPlayerEngine ?: playerSettings.internalPlayerEngine
             if (clearKeysNeedExoPlayer) effectiveInternalPlayerEngine = InternalPlayerEngine.EXOPLAYER
+            if (overrideInternalPlayerEngine == null &&
+                !clearKeysNeedExoPlayer &&
+                com.nuvio.tv.core.player.Tx3MiniPlaybackPolicy.shouldRouteProactivelyToMpv(
+                    url = url,
+                    filename = currentFilename,
+                    mimeType = currentStreamMimeType
+                )
+            ) {
+                Log.i(PlayerRuntimeController.TAG, "TX3_POLICY: Routing AVI/DivX/Xvid proactively to libmpv")
+                effectiveInternalPlayerEngine = InternalPlayerEngine.MVP_PLAYER
+            }
             if (effectiveInternalPlayerEngine == InternalPlayerEngine.AUTO) {
                 effectiveInternalPlayerEngine = resolveAutoInternalPlayerEngine()
             }
@@ -616,17 +648,45 @@ internal fun PlayerRuntimeController.initializePlayer(
                     allocator = allocator
                 ).also { currentBitrateAwareLoadControl = it }
             } else {
-                // Stock LoadControl: DefaultLoadControl configured with 1.5s back buffer so 1s rewind doesn't clear buffer.
-                effectiveBackBufferDurationMs = 1_500
-                currentBitrateAwareLoadControl = null
-                Log.i(
-                    PlayerRuntimeController.TAG,
-                    "BUFFER_GATE: engine=exo-stock master=off; DefaultLoadControl " +
-                            "(1.5s back buffer, no VOD cache) host=${url.safeHost()}"
-                )
-                DefaultLoadControl.Builder()
-                    .setBackBuffer(1_500, /* retainBackBufferFromKeyframe = */ true)
-                    .build()
+                val isLoopbackOrSmb = com.nuvio.tv.core.player.Tx3MiniPlaybackPolicy.isLoopbackOrSmbUrl(url)
+                if (com.nuvio.tv.core.player.Tx3MiniPlaybackPolicy.shouldUseCompactLoadControl(
+                        isLoopbackOrSmb = isLoopbackOrSmb,
+                        isLowRam = isLowRamDevice
+                    )
+                ) {
+                    val compact = com.nuvio.tv.core.player.Tx3MiniPlaybackPolicy.compactLoadControlParams(isLowRamDevice)
+                    effectiveBackBufferDurationMs = compact.backBufferDurationMs
+                    currentBitrateAwareLoadControl = null
+                    Log.i(
+                        PlayerRuntimeController.TAG,
+                        "BUFFER_GATE: engine=exo-compact loopbackOrSmb=$isLoopbackOrSmb lowRam=$isLowRamDevice " +
+                            "targetBytes=${compact.targetBufferBytes} backBufferMs=${compact.backBufferDurationMs}"
+                    )
+                    DefaultLoadControl.Builder()
+                        .setAllocator(androidx.media3.exoplayer.upstream.DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE, 64))
+                        .setBufferDurationsMs(
+                            compact.minBufferMs,
+                            compact.maxBufferMs,
+                            compact.bufferForPlaybackMs,
+                            compact.bufferForPlaybackAfterRebufferMs
+                        )
+                        .setTargetBufferBytes(compact.targetBufferBytes)
+                        .setPrioritizeTimeOverSizeThresholds(compact.prioritizeTimeOverSizeThresholds)
+                        .setBackBuffer(compact.backBufferDurationMs, /* retainBackBufferFromKeyframe = */ false)
+                        .build()
+                } else {
+                    // Stock LoadControl: DefaultLoadControl configured with 1.5s back buffer so 1s rewind doesn't clear buffer.
+                    effectiveBackBufferDurationMs = 1_500
+                    currentBitrateAwareLoadControl = null
+                    Log.i(
+                        PlayerRuntimeController.TAG,
+                        "BUFFER_GATE: engine=exo-stock master=off; DefaultLoadControl " +
+                                "(1.5s back buffer, no VOD cache) host=${url.safeHost()}"
+                    )
+                    DefaultLoadControl.Builder()
+                        .setBackBuffer(1_500, /* retainBackBufferFromKeyframe = */ true)
+                        .build()
+                }
             }
             _loadControl = loadControl
 
@@ -700,7 +760,7 @@ internal fun PlayerRuntimeController.initializePlayer(
                 it.copy(
                     useLibass = useLibass,
                     libassRenderType = playerSettings.libassRenderType,
-                    libassRenderMode = playerSettings.effectiveLibassRenderMode
+                    libassRenderMode = resolvedLibassRenderMode
                 )
             }
             // ── Track Selector Setup ──
@@ -903,8 +963,22 @@ internal fun PlayerRuntimeController.initializePlayer(
             isMapDv7ToHevcActiveForCurrentPlayback = mapDv7ToHevcEnabled
             val convertToDv81Active = !mapDv7ToHevcEnabled &&
                     dv7AutoResult?.decision == DolbyVisionBaseLayerPolicy.Decision.CONVERT_TO_DV81
-            val codecSelector = createDolbyVisionFallbackCodecSelector(convertToDv81Active = convertToDv81Active)
+            val baseCodecSelector = createDolbyVisionFallbackCodecSelector(convertToDv81Active = convertToDv81Active)
                 .withAmlogicVc1Fallback(Build.DEVICE)
+            val codecSelector = if (isAmlogicLegacy) {
+                MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
+                    baseCodecSelector.getDecoderInfos(mimeType, requiresSecureDecoder, requiresTunnelingDecoder)
+                        .filterNot { info ->
+                            com.nuvio.tv.core.player.Tx3MiniPlaybackPolicy.shouldBlockAudioDecoder(
+                                decoderName = info.name,
+                                mimeType = mimeType,
+                                isAmlogicLegacy = true
+                            )
+                        }
+                }
+            } else {
+                baseCodecSelector
+            }
             scope.launch(kotlinx.coroutines.Dispatchers.Default) { softwareOnlyDecoderNames }
             // Bluetooth media sink (A2DP / LE Audio): Media3 only advertises PCM. Do not attempt
             // optical/HDMI passthrough — decode to PCM and let the BT stack encode SBC/AAC/aptX/LDAC.
@@ -914,21 +988,27 @@ internal fun PlayerRuntimeController.initializePlayer(
             val isForcePassthroughActive = !isBluetoothAudioOutput &&
                 playerSettings.forceOpticalPassthrough &&
                 playerSettings.decoderPriority != 0
-            // Prefer FFmpeg/extension audio decoder on BT so multi-channel TrueHD/DTS always
-            // decode to stereo PCM even when the platform MediaCodec path is flaky.
+            val amlogicFfmpegStereoDownmix =
+                com.nuvio.tv.core.player.Tx3MiniPlaybackPolicy.shouldPreferFfmpegStereoDownmix(
+                    isAmlogicLegacy = isAmlogicLegacy,
+                    passthroughEnabled = isForcePassthroughActive
+                )
+            // Prefer FFmpeg/extension audio decoder on BT or Amlogic API<=28 so multi-channel TrueHD/DTS
+            // decode cleanly to stereo PCM without triggering crashing OMX.amlogic audio decoders.
             val effectiveDecoderPriority = if (
                 hasTriedAudioPcmFallback ||
                 isForcePassthroughActive ||
-                isBluetoothAudioOutput
+                isBluetoothAudioOutput ||
+                amlogicFfmpegStereoDownmix
             ) {
                 DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
             } else {
                 playerSettings.decoderPriority
             }
-            // A2DP is stereo; force a clean 2.0 downmix so surround content is audible and balanced.
-            val bluetoothStereoDownmix = isBluetoothAudioOutput
-            val effectiveDownmixEnabled = playerSettings.effectiveDownmixEnabled || bluetoothStereoDownmix
-            val effectiveAudioOutputChannels = if (bluetoothStereoDownmix) {
+            // A2DP & Amlogic legacy stereo downmix when passthrough is off.
+            val forceStereoDownmix = isBluetoothAudioOutput || amlogicFfmpegStereoDownmix
+            val effectiveDownmixEnabled = playerSettings.effectiveDownmixEnabled || forceStereoDownmix
+            val effectiveAudioOutputChannels = if (forceStereoDownmix) {
                 com.nuvio.tv.data.local.AudioOutputChannels.CHANNELS_2_0
             } else {
                 playerSettings.audioOutputChannels
@@ -980,8 +1060,8 @@ internal fun PlayerRuntimeController.initializePlayer(
                 forceOpticalPassthrough = isForcePassthroughActive,
                 bluetoothForcePcm = isBluetoothAudioOutput,
                 playbackSpeedProvider = { _uiState.value.playbackSpeed },
-                initialForcePcm = hasTriedAudioPcmFallback || isBluetoothAudioOutput,
-                preferSoftwareAudioOnly = isBluetoothAudioOutput,
+                initialForcePcm = hasTriedAudioPcmFallback || isBluetoothAudioOutput || amlogicFfmpegStereoDownmix,
+                preferSoftwareAudioOnly = isBluetoothAudioOutput || amlogicFfmpegStereoDownmix,
                 mapDv7ToHevc = mapDv7ToHevcEnabled,
                 isInBackgroundProvider = { isInBackground },
                 onPlaybackSpeedAwareAudioSinkCreated = { playbackSpeedAwareAudioSink = it },
@@ -1133,7 +1213,7 @@ internal fun PlayerRuntimeController.initializePlayer(
                     // code runs again with hasDetectedAssSsaTrackForCurrentStream == true.
                     // This avoids DVFP overhead on non-ASS content.
                     val shouldApplyEffects = hasDetectedAssSsaTrackForCurrentStream &&
-                        playerSettings.effectiveLibassRenderMode != LibassRenderMode.OVERLAY
+                        resolvedLibassRenderMode != LibassRenderMode.OVERLAY
                     if (shouldApplyEffects) {
                         val effect = com.nuvio.tv.libass.media.effect.AssVideoEffectAsync(handler)
                         activeAssVideoEffect = effect
@@ -1153,6 +1233,13 @@ internal fun PlayerRuntimeController.initializePlayer(
                     .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
                     .build()
                 setAudioAttributes(audioAttributes, true)
+                if (com.nuvio.tv.core.player.Tx3MiniPlaybackPolicy.shouldUseClosestSyncSeek(
+                        sdkInt = Build.VERSION.SDK_INT,
+                        isLowRam = isLowRamDevice
+                    )
+                ) {
+                    setSeekParameters(androidx.media3.exoplayer.SeekParameters.CLOSEST_SYNC)
+                }
                 setPlaybackSpeed(_uiState.value.playbackSpeed)
                 if (applyPcmFallbackOnStartup) {
                     pendingAudioPcmFallbackRebuild = false

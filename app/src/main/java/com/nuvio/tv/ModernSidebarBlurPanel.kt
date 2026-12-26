@@ -180,7 +180,7 @@ internal fun ModernSidebarBlurPanel(
                 contentAlignment = Alignment.Center
             ) {
                 BrandWordmark(
-                    contentDescription = stringResource(R.string.app_name),
+                    contentDescription = com.nuvio.tv.core.branding.brandedStringResource(R.string.app_name),
                     modifier = Modifier
                         .fillMaxWidth(0.72f)
                         .height(36.dp),

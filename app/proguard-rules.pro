@@ -155,3 +155,23 @@
 # Audio Sync speech recognition uses JNI to read configuration fields by name.
 -keep class com.k2fsa.sherpa.onnx.** { *; }
 -keep interface com.k2fsa.sherpa.onnx.** { *; }
+
+# ── SMBJ (SMB2/SMB3 client) & transitive deps ──────────────────────────────────
+-keep class com.hierynomus.** { *; }
+-keep interface com.hierynomus.** { *; }
+-keep class net.engio.mbassy.** { *; }
+-keep class org.bouncycastle.** { *; }
+-dontwarn com.hierynomus.smbj.auth.SpnegoAuthenticator**
+-dontwarn com.hierynomus.security.jce.**
+-dontwarn org.ietf.jgss.**
+-dontwarn javax.security.auth.kerberos.**
+-dontwarn javax.naming.**
+-dontwarn java.sql.**
+-dontwarn net.engio.mbassy.**
+-dontwarn org.slf4j.**
+
+# ── Built-in Tailscale JNI bridge ──────────────────────────────────────────────
+-keep class com.nuvio.tv.data.mediaserver.tailscale.AndroidTailscaleNativeBridge { *; }
+-keepclassmembers class com.nuvio.tv.data.mediaserver.tailscale.AndroidTailscaleNativeBridge {
+    native <methods>;
+}
