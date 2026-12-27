@@ -387,7 +387,7 @@ data class PlayerSettings(
     val frameRateMatchingMode: FrameRateMatchingMode = FrameRateMatchingMode.OFF,
     val resolutionMatchingEnabled: Boolean = false,
     // Stream selection settings
-    val streamAutoPlayMode: StreamAutoPlayMode = StreamAutoPlayMode.MANUAL,
+    val streamAutoPlayMode: StreamAutoPlayMode = StreamAutoPlayMode.SINGLE_STREAM,
     val streamAutoPlaySource: StreamAutoPlaySource = StreamAutoPlaySource.ALL_SOURCES,
     val streamAutoPlaySelectedAddons: Set<String> = emptySet(),
     val streamAutoPlaySelectedPlugins: Set<String> = emptySet(),
@@ -519,7 +519,7 @@ data class PlayerSettings(
 }
 
 enum class StreamAutoPlayMode {
-    MANUAL, FIRST_STREAM, REGEX_MATCH
+    MANUAL, FIRST_STREAM, REGEX_MATCH, SINGLE_STREAM
 }
 
 enum class StreamAutoPlaySource {
@@ -848,6 +848,7 @@ class PlayerSettingsDataStore @Inject constructor(
     private val migrationAllowLargeTargetBufferOffDoneKey = booleanPreferencesKey("migration_allow_large_target_buffer_off_done")
     private val migrationBufferBudgetManagedExoDoneKey = booleanPreferencesKey("migration_buffer_budget_managed_exo_done")
     private val migrationVodCacheBackBufferZeroedDoneKey = booleanPreferencesKey("migration_vod_cache_back_buffer_zeroed_done")
+    private val migrationAutoPlaySingleStreamDoneKey = booleanPreferencesKey("migration_auto_play_single_stream_done")
     init {
         ioScope.launch {
             profileManager.activeProfileId.collect { pid ->
@@ -1002,6 +1003,15 @@ class PlayerSettingsDataStore @Inject constructor(
                 if (!vodBackBufferZeroed) {
                     if (prefs[vodCacheEnabledKey] == true) prefs[backBufferDurationMsKey] = 0
                     prefs[migrationVodCacheBackBufferZeroedDoneKey] = true
+                }
+
+                val autoPlaySingleMigrated = prefs[migrationAutoPlaySingleStreamDoneKey] ?: false
+                if (!autoPlaySingleMigrated) {
+                    val currentMode = prefs[streamAutoPlayModeKey]
+                    if (currentMode == null || currentMode == StreamAutoPlayMode.MANUAL.name) {
+                        prefs[streamAutoPlayModeKey] = StreamAutoPlayMode.SINGLE_STREAM.name
+                    }
+                    prefs[migrationAutoPlaySingleStreamDoneKey] = true
                 }
 
                 val min = prefs[minBufferMsKey]
@@ -1161,8 +1171,8 @@ class PlayerSettingsDataStore @Inject constructor(
                 } ?: if (prefs[frameRateMatchingKey] == true) FrameRateMatchingMode.START_STOP else FrameRateMatchingMode.OFF,
                 resolutionMatchingEnabled = prefs[resolutionMatchingEnabledKey] ?: false,
                 streamAutoPlayMode = prefs[streamAutoPlayModeKey]?.let {
-                    runCatching { StreamAutoPlayMode.valueOf(it) }.getOrDefault(StreamAutoPlayMode.MANUAL)
-                } ?: StreamAutoPlayMode.MANUAL,
+                    runCatching { StreamAutoPlayMode.valueOf(it) }.getOrDefault(StreamAutoPlayMode.SINGLE_STREAM)
+                } ?: StreamAutoPlayMode.SINGLE_STREAM,
                 streamAutoPlaySource = prefs[streamAutoPlaySourceKey]?.let {
                     runCatching { StreamAutoPlaySource.valueOf(it) }.getOrDefault(StreamAutoPlaySource.ALL_SOURCES)
                 } ?: StreamAutoPlaySource.ALL_SOURCES,
@@ -1563,6 +1573,7 @@ class PlayerSettingsDataStore @Inject constructor(
 
     suspend fun setStreamAutoPlayMode(mode: StreamAutoPlayMode) {
         store().edit { prefs ->
+            prefs[migrationAutoPlaySingleStreamDoneKey] = true
             prefs[streamAutoPlayModeKey] = mode.name
         }
     }

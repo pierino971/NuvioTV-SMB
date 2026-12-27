@@ -866,14 +866,14 @@ internal class JvmSmbTransport(
 
         private suspend fun resolveConnectHostAsync(host: String): String {
             if (TailscaleRepository.activeSocksEndpoint() == null && TailscaleRepository.isTailscaleOverlayHost(host)) {
-                TailscaleRepository.awaitSocksEndpoint(host, 8_000L)
+                TailscaleRepository.awaitSocksEndpoint(host, 15_000L)
             }
             return TailscaleRepository.resolvePeerIp(host) ?: host
         }
 
         private fun resolveConnectHostBlocking(host: String): String {
             if (TailscaleRepository.activeSocksEndpoint() == null && TailscaleRepository.isTailscaleOverlayHost(host)) {
-                runBlocking { TailscaleRepository.awaitSocksEndpoint(host, 8_000L) }
+                runBlocking { TailscaleRepository.awaitSocksEndpoint(host, 15_000L) }
             }
             return TailscaleRepository.resolvePeerIp(host) ?: host
         }

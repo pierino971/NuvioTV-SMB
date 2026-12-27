@@ -12,9 +12,14 @@ on:
         type: boolean
         default: true
       release_tag:
-        description: Optional release tag (defaults to v<version>-smb-<run>)
+        description: Optional release tag (defaults to v<version>-smb-<run>, or v<version>-<run> if version already contains -smb-)
         required: false
         type: string
+      allow_ephemeral_signing:
+        description: Allow ephemeral signing key for unpublished test builds only (never for tag releases)
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -38,26 +43,76 @@ jobs:
 
       - name: Read Android TV version
         shell: bash
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release || 'false' }}
         run: |
           set -euo pipefail
-          fallback="$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          gradle_version_name="$(grep -E '^[[:space:]]*versionName[[:space:]]*=' app/build.gradle.kts | head -n 1 | sed -nE 's/^[^"]*"([^"]+)".*/\1/p' || true)"
+          gradle_version_code="$(grep -E '^[[:space:]]*versionCode[[:space:]]*=' app/build.gradle.kts | head -n 1 | sed -E 's/\/\/.*$//' | sed -E 's/^[^=]*=[[:space:]]*//' | sed -E 's/[[:space:]]+$//' || true)"
+          if [[ -z "${gradle_version_name}" ]]; then
+            echo "Could not resolve versionName from app/build.gradle.kts" >&2
+            exit 1
+          fi
+          if [[ ! "${gradle_version_code}" =~ ^[0-9]+$ ]] || (( gradle_version_code < 1 || gradle_version_code > 2100000000 )); then
+            echo "Invalid versionCode '${gradle_version_code}' in app/build.gradle.kts (expected integer 1..2100000000)." >&2
+            exit 1
+          fi
+          semver_re='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
           raw_tag=""
           if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
             raw_tag="${GITHUB_REF_NAME}"
-          elif [[ -n "${{ inputs.release_tag }}" ]]; then
-            raw_tag="${{ inputs.release_tag }}"
+          elif [[ -n "${INPUT_RELEASE_TAG}" ]]; then
+            raw_tag="${INPUT_RELEASE_TAG}"
           fi
-          version="${raw_tag#v}"
-          version="${version#V}"
-          if [[ -z "${version}" || ! "${version}" =~ ^[0-9]+\.[0-9]+ ]]; then
-            version="${fallback}"
-          fi
-          if [[ -z "${version}" ]]; then
-            echo "Could not resolve Android TV version from tag or app/build.gradle.kts" >&2
-            exit 1
+          resolved_release_tag=""
+          if [[ -n "${raw_tag}" ]]; then
+            version="${raw_tag#v}"
+            version="${version#V}"
+            if [[ ! "${version}" =~ ${semver_re} ]]; then
+              echo "Invalid release tag version '${raw_tag}'; expected semver (e.g. v1.2.0 or v1.2.0-smb-beta1)." >&2
+              exit 1
+            fi
+            if [[ "${version}" != "${gradle_version_name}" ]]; then
+              echo "Release tag version '${version}' does not match app/build.gradle.kts versionName '${gradle_version_name}'. Bump app/build.gradle.kts before releasing to prevent an infinite update re-prompt loop." >&2
+              exit 1
+            fi
+          elif [[ "${PUBLISH_RELEASE}" == "true" ]]; then
+            if [[ ! "${gradle_version_name}" =~ ${semver_re} ]]; then
+              echo "Invalid versionName '${gradle_version_name}' in app/build.gradle.kts; expected semver." >&2
+              exit 1
+            fi
+            if [[ "${gradle_version_name}" == *"+"* ]]; then
+              echo "versionName '${gradle_version_name}' contains build metadata (+...); pass an explicit matching release_tag or remove build metadata before auto-tagging." >&2
+              exit 1
+            fi
+            run_number="${GITHUB_RUN_NUMBER:?GITHUB_RUN_NUMBER is required when auto-tagging a workflow_dispatch release}"
+            base_version="${gradle_version_name#v}"
+            base_version="${base_version#V}"
+            if [[ "${base_version}" == *"-smb-"* || "${base_version}" == *"-smb" ]]; then
+              resolved_release_tag="v${base_version}-${run_number}"
+            else
+              resolved_release_tag="v${base_version}-smb-${run_number}"
+            fi
+            version="${resolved_release_tag#v}"
+            if [[ ! "${version}" =~ ${semver_re} ]]; then
+              echo "Generated release version '${version}' is not valid semver." >&2
+              exit 1
+            fi
+            echo "Auto-generated workflow_dispatch release tag '${resolved_release_tag}'; Gradle will build with -PnuvioVersionName=${version} to avoid an update re-prompt loop."
+          else
+            version="${gradle_version_name}"
+            if [[ ! "${version}" =~ ${semver_re} ]]; then
+              echo "Invalid versionName '${version}' in app/build.gradle.kts; expected semver." >&2
+              exit 1
+            fi
           fi
           echo "ANDROID_VERSION=${version}" >> "${GITHUB_ENV}"
-          echo "Building NuvioTV-SMB Android TV full APKs version ${version}"
+          echo "ANDROID_VERSION_CODE=${gradle_version_code}" >> "${GITHUB_ENV}"
+          if [[ -n "${resolved_release_tag}" ]]; then
+            echo "RESOLVED_RELEASE_TAG=${resolved_release_tag}" >> "${GITHUB_ENV}"
+          fi
+          echo "Building NuvioTV-SMB Android TV full APKs version ${version} (versionCode ${gradle_version_code})"
 
       - name: Set up Go
         uses: actions/setup-go@v6
@@ -88,6 +143,8 @@ jobs:
           RELEASE_KEY_PASSWORD: ${{ secrets.NUVIO_RELEASE_KEY_PASSWORD }}
           RELEASE_STORE_PASSWORD: ${{ secrets.NUVIO_RELEASE_STORE_PASSWORD }}
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release || 'false' }}
+          ALLOW_EPHEMERAL_SIGNING: ${{ inputs.allow_ephemeral_signing || 'false' }}
         run: |
           set -euo pipefail
           if [[ -n "${LOCAL_PROPERTIES_BASE64}" ]]; then
@@ -102,9 +159,13 @@ jobs:
             printf '\nTMDB_API_KEY=%s\n' "${TMDB_API_KEY}" >> local.properties
           fi
 
-          if [[ -n "${RELEASE_KEYSTORE_BASE64}" ]] && { [[ -n "${RELEASE_STORE_PASSWORD}" ]] || grep -Eq '^NUVIO_RELEASE_STORE_PASSWORD=.+' local.properties; }; then
+          if [[ -n "${RELEASE_KEYSTORE_BASE64}" ]] && { [[ -n "${RELEASE_STORE_PASSWORD}" ]] || grep -Eq '^[[:space:]]*NUVIO_RELEASE_STORE_PASSWORD[[:space:]]*=[[:space:]]*[^[:space:]]+' local.properties; }; then
             keystore_path="${RUNNER_TEMP}/nuviotv-release.jks"
             printf '%s' "${RELEASE_KEYSTORE_BASE64}" | base64 --decode > "${keystore_path}"
+            if [[ ! -s "${keystore_path}" ]]; then
+              echo "Decoded NUVIO_RELEASE_KEYSTORE_BASE64 is empty." >&2
+              exit 1
+            fi
             sed -i -E '/^[[:space:]]*NUVIO_RELEASE_STORE_FILE[[:space:]]*=/d' local.properties
             printf '\nNUVIO_RELEASE_STORE_FILE=%s\n' "${keystore_path}" >> local.properties
             if [[ -n "${RELEASE_KEY_ALIAS}" ]]; then
@@ -119,8 +180,23 @@ jobs:
               sed -i -E '/^[[:space:]]*NUVIO_RELEASE_STORE_PASSWORD[[:space:]]*=/d' local.properties
               printf 'NUVIO_RELEASE_STORE_PASSWORD=%s\n' "${RELEASE_STORE_PASSWORD}" >> local.properties
             fi
+            if ! grep -Eq '^[[:space:]]*NUVIO_RELEASE_KEY_ALIAS[[:space:]]*=[[:space:]]*[^[:space:]]+' local.properties; then
+              echo "::warning::NUVIO_RELEASE_KEY_ALIAS is not set; app/build.gradle.kts will fall back to its default alias."
+            fi
+            if ! grep -Eq '^[[:space:]]*NUVIO_RELEASE_KEY_PASSWORD[[:space:]]*=[[:space:]]*[^[:space:]]+' local.properties; then
+              echo "::warning::NUVIO_RELEASE_KEY_PASSWORD is not set; app/build.gradle.kts will fall back to its default key password."
+            fi
             echo "Configured Android TV release signing from repository secrets."
           else
+            if [[ "${GITHUB_REF_TYPE:-}" == "tag" || "${PUBLISH_RELEASE}" == "true" ]]; then
+              echo "Missing persistent release signing secrets (NUVIO_RELEASE_KEYSTORE_BASE64 and NUVIO_RELEASE_STORE_PASSWORD). Refusing to publish a release signed with an ephemeral keystore because future in-app updates would fail signature verification." >&2
+              exit 1
+            fi
+            if [[ "${ALLOW_EPHEMERAL_SIGNING}" != "true" ]]; then
+              echo "Missing persistent release signing secrets (NUVIO_RELEASE_KEYSTORE_BASE64 and NUVIO_RELEASE_STORE_PASSWORD). Configure repository secrets, or set workflow_dispatch input allow_ephemeral_signing=true with publish_release=false for an unpublished test build." >&2
+              exit 1
+            fi
+            echo "::warning::Generating ephemeral signing keystore for unpublished test build; APKs cannot be upgraded in place."
             sed -i -E '/^[[:space:]]*NUVIO_RELEASE_(STORE_FILE|STORE_PASSWORD|KEY_ALIAS|KEY_PASSWORD)[[:space:]]*=/d' local.properties
             keystore_path="${RUNNER_TEMP}/nuviotv-smb-release.jks"
             rm -f "${keystore_path}"
@@ -140,7 +216,7 @@ jobs:
               printf 'NUVIO_RELEASE_KEY_ALIAS=nuviotv-smb\n'
               printf 'NUVIO_RELEASE_KEY_PASSWORD=%s\n' "${store_pass}"
             } >> local.properties
-            echo "Generated ephemeral signing keystore for directly installable Android TV APKs."
+            echo "Generated ephemeral signing keystore for unpublished Android TV test APKs."
           fi
 
       - name: Verify Usenet Android sidecars
@@ -168,6 +244,9 @@ jobs:
             -Dkotlin.daemon.jvmargs=-Xmx4096m
             --stacktrace
           )
+          if [[ -n "${RESOLVED_RELEASE_TAG:-}" ]]; then
+            gradle_cmd+=("-PnuvioVersionName=${ANDROID_VERSION}")
+          fi
           if ! "${gradle_cmd[@]}" 2>&1 | tee "${log}"; then
             if grep -Eq 'Plugin \[id: .*was not found|Could not resolve|Could not GET|Connection reset|Read timed out|502 |503 |504 ' "${log}"; then
               echo "Transient Gradle repository error detected; retrying with --refresh-dependencies in 15s..."
@@ -233,4 +312,7 @@ jobs:
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
+          if [[ -n "${RESOLVED_RELEASE_TAG:-}" ]]; then
+            export INPUT_RELEASE_TAG="${RESOLVED_RELEASE_TAG}"
+          fi
           ./scripts/publish-release-asset.sh release-android/*.apk release-android/SHA256SUMS.txt

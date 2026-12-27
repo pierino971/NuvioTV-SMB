@@ -96,3 +96,29 @@ func TestStartServerSafelyRecoversPanicAndLogsStack(t *testing.T) {
 		t.Fatalf("expected panic stack trace to be captured in bridge logs")
 	}
 }
+
+func TestResolveTailscalePeerIPAndTargetMatching(t *testing.T) {
+	b := &Bridge{}
+	peers := []PeerInfo{
+		{HostName: "Home Server", DNSName: "home-server.tail123.ts.net.", TailscaleIP: "100.64.0.10", Online: false},
+		{HostName: "Home Server", DNSName: "home-server.tail123.ts.net.", TailscaleIP: "100.64.0.20", Online: true},
+	}
+
+	if got := normalizeTailscalePeerName("  Home_Server.local. "); got != "home-server" {
+		t.Fatalf("expected normalized name home-server, got %q", got)
+	}
+	for _, query := range []string{"home-server", "Home Server", "home_server.local", "HOME-SERVER.LOCAL.", "home-server.tail123.ts.net"} {
+		if !b.isTailscaleTarget(query, peers) {
+			t.Fatalf("expected %q to match tailscale target", query)
+		}
+		if got := resolveTailscalePeerIP(query, peers); got != "100.64.0.20" {
+			t.Fatalf("expected %q to resolve to 100.64.0.20, got %q", query, got)
+		}
+	}
+	if got := b.resolveAddressWithPeers("Home Server:445", peers); got != "100.64.0.20:445" {
+		t.Fatalf("expected resolved address 100.64.0.20:445, got %q", got)
+	}
+	if b.isTailscaleTarget("192.168.1.50", peers) {
+		t.Fatalf("expected LAN IP not to match tailscale target")
+	}
+}

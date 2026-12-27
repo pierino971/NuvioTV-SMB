@@ -93,6 +93,15 @@ class ServerMatcher internal constructor(
             size > TITLE_NAME_CACHE_SIZE
     }
 
+    fun clear() {
+        synchronized(lock) {
+            indexes.clear()
+            lookups.clear()
+            convertedImdb.clear()
+            titleNames.clear()
+        }
+    }
+
     fun request(type: String, videoId: String, season: Int?, episode: Int?): MatchRequest? {
         val title = titleRequest(type, videoId) ?: return null
         if (title.kind == ServerMediaKind.MOVIE) return title

@@ -42,6 +42,7 @@ class UpdatePreferences @Inject constructor(
     private val autoInstallNoticeEnabledKey = booleanPreferencesKey("auto_install_notice_enabled")
     private val optimizeDuringInstallKey = booleanPreferencesKey("optimize_during_install")
     private val optimizedInstallNoticeShownKey = booleanPreferencesKey("optimized_install_notice_shown")
+    private val migrationSmbBetaChannelDoneKey = booleanPreferencesKey("migration_smb_beta_channel_done")
 
     val ignoredTag: Flow<String?> = dataStore.data.map { prefs ->
         prefs[ignoredTagKey]
@@ -56,8 +57,12 @@ class UpdatePreferences @Inject constructor(
     }
 
     val updateChannel: Flow<UpdateChannel> = dataStore.data.map { prefs ->
-        UpdateChannel.fromStoredValue(prefs[updateChannelKey])
-            ?: UpdateChannel.defaultForVersion(BuildConfig.VERSION_NAME)
+        if (prefs[migrationSmbBetaChannelDoneKey] != true) {
+            UpdateChannel.BETA
+        } else {
+            UpdateChannel.fromStoredValue(prefs[updateChannelKey])
+                ?: UpdateChannel.defaultForVersion(BuildConfig.VERSION_NAME)
+        }
     }
 
     val autoInstallEnabled: Flow<Boolean> = dataStore.data.map { prefs ->
@@ -111,8 +116,14 @@ class UpdatePreferences @Inject constructor(
         val defaultChannel = UpdateChannel.defaultForVersion(BuildConfig.VERSION_NAME)
         var resolvedChannel = defaultChannel
         dataStore.edit { prefs ->
-            resolvedChannel = UpdateChannel.fromStoredValue(prefs[updateChannelKey])
-                ?: defaultChannel
+            val betaMigrated = prefs[migrationSmbBetaChannelDoneKey] == true
+            resolvedChannel = if (!betaMigrated) {
+                prefs[migrationSmbBetaChannelDoneKey] = true
+                UpdateChannel.BETA
+            } else {
+                UpdateChannel.fromStoredValue(prefs[updateChannelKey])
+                    ?: defaultChannel
+            }
             prefs[updateChannelKey] = resolvedChannel.storedValue
         }
         return resolvedChannel
@@ -168,6 +179,7 @@ class UpdatePreferences @Inject constructor(
 
     suspend fun setUpdateChannel(channel: UpdateChannel) {
         dataStore.edit { prefs ->
+            prefs[migrationSmbBetaChannelDoneKey] = true
             prefs[updateChannelKey] = channel.storedValue
             prefs.remove(ignoredTagKey)
         }

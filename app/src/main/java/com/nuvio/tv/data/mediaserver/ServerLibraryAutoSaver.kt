@@ -1,0 +1,158 @@
+package com.nuvio.tv.data.mediaserver
+
+import com.nuvio.tv.core.diagnostics.AppDiagnostics
+import com.nuvio.tv.core.profile.ProfileManager
+import com.nuvio.tv.data.local.LibraryPreferences
+import com.nuvio.tv.domain.model.CatalogRow
+import com.nuvio.tv.domain.model.MetaPreview
+import com.nuvio.tv.domain.model.SavedLibraryItem
+import java.util.concurrent.ConcurrentHashMap
+import javax.inject.Inject
+import javax.inject.Singleton
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+internal const val SERVER_AUTO_SAVE_BATCH_SIZE = 200
+
+internal fun MetaPreview.toServerSavedLibraryItem(addonBaseUrl: String): SavedLibraryItem? {
+    val itemId = id.trim()
+    val itemType = apiType.trim()
+    if (itemId.isEmpty() || itemType.isEmpty()) return null
+    if (itemType.equals(ServerMediaKind.COLLECTION.contentType, ignoreCase = true) ||
+        ServerCatalog.isCollection(itemId, itemType)
+    ) {
+        return null
+    }
+    return SavedLibraryItem(
+        id = itemId,
+        type = itemType,
+        name = name,
+        poster = poster,
+        posterShape = posterShape,
+        background = background,
+        description = description,
+        releaseInfo = releaseInfo,
+        imdbRating = imdbRating,
+        genres = genres,
+        addonBaseUrl = addonBaseUrl,
+        logo = logo
+    )
+}
+
+internal suspend fun syncServerLibraryItemsToSaved(
+    connection: ServerConnection,
+    isStillActive: () -> Boolean,
+    loadFirstPage: suspend (libraryId: String) -> CatalogRow,
+    loadNextPage: suspend (row: CatalogRow, skip: Int) -> CatalogRow,
+    importItems: suspend (List<SavedLibraryItem>) -> Int,
+    batchSize: Int = SERVER_AUTO_SAVE_BATCH_SIZE,
+    onLibraryError: (library: ServerLibrary, error: Throwable) -> Unit = { _, _ -> }
+): Int {
+    if (!connection.enabled || !isStillActive()) return 0
+    val targetLibraries = connection.selectedLibraries.filter { it.kind != ServerMediaKind.COLLECTION }
+    if (targetLibraries.isEmpty()) return 0
+
+    val addonBaseUrl = ServerCatalog.baseUrl(connection.id)
+    val safeBatchSize = batchSize.coerceAtLeast(1)
+    var totalAdded = 0
+
+    for (library in targetLibraries) {
+        if (!isStillActive()) break
+        try {
+            var row = loadFirstPage(library.id)
+            var previousSkip = 0
+            val buffer = ArrayList<SavedLibraryItem>(minOf(safeBatchSize, row.items.size.coerceAtLeast(1)))
+            while (isStillActive()) {
+                for (item in row.items) {
+                    val saved = item.toServerSavedLibraryItem(addonBaseUrl) ?: continue
+                    buffer.add(saved)
+                    if (buffer.size >= safeBatchSize) {
+                        if (!isStillActive()) break
+                        totalAdded += importItems(buffer.toList())
+                        buffer.clear()
+                    }
+                }
+                if (!row.hasMore || row.items.isEmpty()) break
+                val nextSkip = row.nextSkip
+                if (nextSkip <= previousSkip) break
+                previousSkip = nextSkip
+                row = loadNextPage(row, nextSkip)
+            }
+            if (isStillActive() && buffer.isNotEmpty()) {
+                totalAdded += importItems(buffer.toList())
+                buffer.clear()
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            onLibraryError(library, error)
+        }
+    }
+
+    return totalAdded
+}
+
+@Singleton
+class ServerLibraryAutoSaver @Inject constructor(
+    private val repository: ServerRepository,
+    private val serverCatalog: ServerCatalog,
+    private val libraryPreferences: LibraryPreferences,
+    private val profileManager: ProfileManager
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mutexes = ConcurrentHashMap<String, Mutex>()
+
+    fun scheduleSync(
+        connectionId: String,
+        profileId: Int = profileManager.activeProfileId.value
+    ) {
+        scope.launch {
+            try {
+                syncConnectionToSaved(connectionId, profileId)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                AppDiagnostics.recordError(
+                    "ServerAutoSave",
+                    "Failed to auto-save items for server $connectionId",
+                    error
+                )
+            }
+        }
+    }
+
+    suspend fun syncConnectionToSaved(
+        connectionId: String,
+        profileId: Int = profileManager.activeProfileId.value
+    ): Int {
+        val mutex = mutexes.getOrPut("$profileId:$connectionId") { Mutex() }
+        return mutex.withLock {
+            if (profileManager.activeProfileId.value != profileId) return@withLock 0
+            val connection = repository.connection(connectionId, profileId) ?: return@withLock 0
+            syncServerLibraryItemsToSaved(
+                connection = connection,
+                isStillActive = {
+                    profileManager.activeProfileId.value == profileId &&
+                        repository.connection(connectionId, profileId)?.enabled == true
+                },
+                loadFirstPage = { libraryId -> serverCatalog.row(connectionId, libraryId) },
+                loadNextPage = { row, skip -> serverCatalog.page(row, skip) },
+                importItems = { items ->
+                    libraryPreferences.importItems(items = items, replace = false, profileId = profileId)
+                },
+                onLibraryError = { library, error ->
+                    AppDiagnostics.recordError(
+                        "ServerAutoSave",
+                        "Failed to auto-save library '${library.name}' from '${connection.name}'",
+                        error
+                    )
+                }
+            )
+        }
+    }
+}

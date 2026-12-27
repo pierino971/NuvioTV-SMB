@@ -32,25 +32,50 @@ object LibrarySyncReducer {
 
         val identity = librarySyncIdentity(item.id, item.type)
         val items = current.items.toItemMap()
-        val existing = items[identity]
-        val datedItem = if (item.addedAt == 0L) {
-            item.copy(addedAt = nowEpochMs)
-        } else {
-            item
-        }
-        val storedItem = when {
-            datedItem.status == null && existing != null ->
-                datedItem.copy(status = existing.status, statusUpdatedAt = existing.statusUpdatedAt)
-            datedItem.status == null || datedItem.statusUpdatedAt == 0L ->
-                datedItem.copy(status = datedItem.effectiveStatus, statusUpdatedAt = nowEpochMs)
-            else -> datedItem
-        }
+        val storedItem = item.resolveForLocalUpsert(items[identity], nowEpochMs)
         val pendingUpserts = current.pendingUpsertKeys.toKeyMap()
         val pendingDeletes = current.pendingDeleteKeys.toKeyMap()
 
         items[identity] = storedItem
         pendingUpserts[identity] = storedItem.toLibrarySyncKey()
         pendingDeletes.remove(identity)
+
+        return current.copy(
+            items = items.values.toList(),
+            pendingUpsertKeys = pendingUpserts.values.toList(),
+            pendingDeleteKeys = pendingDeletes.values.toList(),
+            mutationRevision = current.mutationRevision + 1L
+        )
+    }
+
+    fun upsertLocalBatch(
+        state: LibrarySyncState,
+        itemsToUpsert: kotlin.collections.Collection<SavedLibraryItem>,
+        nowEpochMs: Long
+    ): LibrarySyncState {
+        val current = sanitize(state)
+        if (itemsToUpsert.isEmpty()) return current
+
+        val items = current.items.toItemMap()
+        val pendingUpserts = current.pendingUpsertKeys.toKeyMap()
+        val pendingDeletes = current.pendingDeleteKeys.toKeyMap()
+        var changed = false
+
+        itemsToUpsert.forEach { item ->
+            if (item.id.isBlank() || item.type.isBlank()) return@forEach
+            val identity = librarySyncIdentity(item.id, item.type)
+            val storedItem = item.resolveForLocalUpsert(items[identity], nowEpochMs)
+            items[identity] = storedItem
+            if (ServerItemRef.isServerId(storedItem.id)) {
+                pendingUpserts.remove(identity)
+            } else {
+                pendingUpserts[identity] = storedItem.toLibrarySyncKey()
+            }
+            pendingDeletes.remove(identity)
+            changed = true
+        }
+
+        if (!changed) return current
 
         return current.copy(
             items = items.values.toList(),
@@ -101,6 +126,41 @@ object LibrarySyncReducer {
 
         pendingUpserts.remove(identity)
         pendingDeletes[identity] = removed.toLibrarySyncKey()
+
+        return current.copy(
+            items = items.values.toList(),
+            pendingUpsertKeys = pendingUpserts.values.toList(),
+            pendingDeleteKeys = pendingDeletes.values.toList(),
+            mutationRevision = current.mutationRevision + 1L
+        )
+    }
+
+    fun deleteLocalBatch(
+        state: LibrarySyncState,
+        keys: kotlin.collections.Collection<LibrarySyncKey>
+    ): LibrarySyncState {
+        val current = sanitize(state)
+        if (keys.isEmpty()) return current
+
+        val items = current.items.toItemMap()
+        val pendingUpserts = current.pendingUpsertKeys.toKeyMap()
+        val pendingDeletes = current.pendingDeleteKeys.toKeyMap()
+        var removedAny = false
+
+        keys.forEach { key ->
+            if (key.contentId.isBlank() || key.contentType.isBlank()) return@forEach
+            val identity = librarySyncIdentity(key.contentId, key.contentType)
+            val removed = items.remove(identity) ?: return@forEach
+            pendingUpserts.remove(identity)
+            if (ServerItemRef.isServerId(removed.id)) {
+                pendingDeletes.remove(identity)
+            } else {
+                pendingDeletes[identity] = removed.toLibrarySyncKey()
+            }
+            removedAny = true
+        }
+
+        if (!removedAny) return current
 
         return current.copy(
             items = items.values.toList(),
@@ -287,6 +347,20 @@ private fun kotlin.collections.Collection<LibrarySyncKey>.toKeyMap(): LinkedHash
         }
     }
     return result
+}
+
+private fun SavedLibraryItem.resolveForLocalUpsert(
+    existing: SavedLibraryItem?,
+    nowEpochMs: Long
+): SavedLibraryItem {
+    val datedItem = if (addedAt == 0L) copy(addedAt = nowEpochMs) else this
+    return when {
+        datedItem.status == null && existing != null ->
+            datedItem.copy(status = existing.status, statusUpdatedAt = existing.statusUpdatedAt)
+        datedItem.status == null || datedItem.statusUpdatedAt == 0L ->
+            datedItem.copy(status = datedItem.effectiveStatus, statusUpdatedAt = nowEpochMs)
+        else -> datedItem
+    }
 }
 
 private fun SavedLibraryItem.withPreservedLocalFields(localItem: SavedLibraryItem?): SavedLibraryItem {

@@ -30,16 +30,30 @@ internal data class SemanticVersion(
         val rightNumeric = right.all(Char::isDigit)
 
         if (leftNumeric && rightNumeric) {
-            val normalizedLeft = left.trimStart('0').ifEmpty { "0" }
-            val normalizedRight = right.trimStart('0').ifEmpty { "0" }
-            compareValues(normalizedLeft.length, normalizedRight.length)
-                .takeIf { it != 0 }
-                ?.let { return it }
-            return normalizedLeft.compareTo(normalizedRight)
+            return compareNumericStrings(left, right)
         }
         if (leftNumeric) return -1
         if (rightNumeric) return 1
+
+        val leftSplit = TRAILING_NUMBER_REGEX.matchEntire(left)
+        val rightSplit = TRAILING_NUMBER_REGEX.matchEntire(right)
+        if (leftSplit != null && rightSplit != null && leftSplit.groupValues[1] == rightSplit.groupValues[1]) {
+            return compareNumericStrings(leftSplit.groupValues[2], rightSplit.groupValues[2])
+        }
         return left.compareTo(right)
+    }
+
+    private fun compareNumericStrings(left: String, right: String): Int {
+        val normalizedLeft = left.trimStart('0').ifEmpty { "0" }
+        val normalizedRight = right.trimStart('0').ifEmpty { "0" }
+        compareValues(normalizedLeft.length, normalizedRight.length)
+            .takeIf { it != 0 }
+            ?.let { return it }
+        return normalizedLeft.compareTo(normalizedRight)
+    }
+
+    private companion object {
+        val TRAILING_NUMBER_REGEX = Regex("^(.*\\D)(\\d+)$")
     }
 }
 

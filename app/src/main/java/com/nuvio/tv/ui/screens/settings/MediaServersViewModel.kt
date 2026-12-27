@@ -2,17 +2,23 @@ package com.nuvio.tv.ui.screens.settings
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.nuvio.tv.core.diagnostics.AppDiagnostics
 import com.nuvio.tv.data.mediaserver.ServerConnection
 import com.nuvio.tv.data.mediaserver.ServerException
 import com.nuvio.tv.data.mediaserver.ServerFailure
+import com.nuvio.tv.data.mediaserver.ServerLibrary
+import com.nuvio.tv.data.mediaserver.ServerLibraryAutoSaver
+import com.nuvio.tv.data.mediaserver.ServerMediaKind
 import com.nuvio.tv.data.mediaserver.ServerProvider
 import com.nuvio.tv.data.mediaserver.ServerRepository
 import com.nuvio.tv.data.mediaserver.ServersUiState
 import com.nuvio.tv.data.mediaserver.serverFailure
+import com.nuvio.tv.data.mediaserver.smb.SmbFileEntry
 import com.nuvio.tv.data.mediaserver.smb.SmbFolderConfig
 import com.nuvio.tv.data.mediaserver.smb.SmbIndexProgress
 import com.nuvio.tv.data.mediaserver.smb.SmbIndexSummary
 import com.nuvio.tv.data.mediaserver.smb.SmbProvider
+import com.nuvio.tv.data.mediaserver.smb.normalizeSmbRelativePath
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
@@ -31,7 +37,8 @@ data class ServerSignInState(
 
 @HiltViewModel
 class MediaServersViewModel @Inject constructor(
-    private val repository: ServerRepository
+    private val repository: ServerRepository,
+    private val serverLibraryAutoSaver: ServerLibraryAutoSaver
 ) : ViewModel() {
     val uiState: StateFlow<ServersUiState> = repository.uiState
 
@@ -44,11 +51,24 @@ class MediaServersViewModel @Inject constructor(
     private val mutableRefreshing = MutableStateFlow<String?>(null)
     val refreshing: StateFlow<String?> = mutableRefreshing.asStateFlow()
 
-    val plexSignIn: PlexSignInFlow by lazy { PlexSignInFlow(repository, viewModelScope) }
+    val plexSignIn: PlexSignInFlow by lazy {
+        PlexSignInFlow(
+            repository = repository,
+            scope = viewModelScope,
+            onConnectionSaved = { serverLibraryAutoSaver.scheduleSync(it.id) }
+        )
+    }
     /** Withdrawing an unused code and ending an unsaved sign-in still run after this screen is gone. */
     private val cleanupScope by lazy { CoroutineScope(SupervisorJob() + Dispatchers.IO) }
 
-    val siloSignIn: SiloSignInFlow by lazy { SiloSignInFlow(repository, viewModelScope, cleanupScope) }
+    val siloSignIn: SiloSignInFlow by lazy {
+        SiloSignInFlow(
+            repository = repository,
+            scope = viewModelScope,
+            cleanup = cleanupScope,
+            onConnectionSaved = { serverLibraryAutoSaver.scheduleSync(it.id) }
+        )
+    }
     val smbProvider: SmbProvider?
         get() = repository.providers.firstOrNull { it.id == SmbProvider.ID } as? SmbProvider
 
@@ -84,8 +104,87 @@ class MediaServersViewModel @Inject constructor(
             guest = guest,
             displayName = displayName,
             customFolders = customFolders,
-            autoAddToSaved = false
+            autoAddToSaved = true
         )
+    }.also { connection ->
+        serverLibraryAutoSaver.scheduleSync(connection.id)
+    }
+
+    internal suspend fun listSmbSubfolders(connectionId: String, relativePath: String): List<SmbFileEntry> {
+        val smb = smbProvider ?: throw ServerException(ServerFailure.UNSUPPORTED)
+        return smb.listSubfolders(connectionId, relativePath)
+    }
+
+    fun setLibraryKind(connectionId: String, libraryId: String, kind: ServerMediaKind) {
+        updateConnectionLibraries(connectionId) { connection ->
+            connection.libraries.map { lib ->
+                if (lib.id == libraryId) lib.copy(kind = kind) else lib
+            }
+        }
+    }
+
+    internal fun replaceSmbLibraryWithSubfolders(
+        connectionId: String,
+        parentLibraryId: String,
+        subfolders: List<SmbFolderConfig>
+    ) {
+        val normalizedParent = normalizeSmbRelativePath(parentLibraryId).lowercase()
+        val replacement = subfolders.map { folder ->
+            val path = normalizeSmbRelativePath(folder.path)
+            ServerLibrary(
+                id = path,
+                name = folder.name.ifBlank { path.substringAfterLast('/') },
+                kind = folder.kind,
+                selected = folder.selected && !folder.browseOnly,
+                browseOnly = folder.browseOnly
+            )
+        }.distinctBy { it.id.lowercase() }
+        if (replacement.isEmpty()) return
+
+        updateConnectionLibraries(connectionId, smbOnly = true) { connection ->
+            val replacementIds = replacement.mapTo(mutableSetOf()) { it.id.lowercase() }
+            buildList {
+                var inserted = false
+                for (lib in connection.libraries) {
+                    val libId = normalizeSmbRelativePath(lib.id).lowercase()
+                    if (libId == normalizedParent) {
+                        if (!inserted) {
+                            addAll(replacement)
+                            inserted = true
+                        }
+                    } else if (libId !in replacementIds) {
+                        add(lib)
+                    }
+                }
+                if (!inserted) addAll(replacement)
+            }
+        }
+    }
+
+    private fun updateConnectionLibraries(
+        connectionId: String,
+        smbOnly: Boolean = false,
+        transform: (ServerConnection) -> List<ServerLibrary>
+    ) {
+        val smb = smbProvider
+        var isSmbConnection = false
+        repository.updateConnectionAndToken(connectionId) { connection, token ->
+            if (smbOnly && (smb == null || connection.providerId != SmbProvider.ID)) {
+                return@updateConnectionAndToken connection to null
+            }
+            val updatedLibraries = transform(connection)
+            val updatedConnection = connection.copy(libraries = updatedLibraries)
+            isSmbConnection = connection.providerId == SmbProvider.ID
+            val updatedToken = if (smb != null && isSmbConnection && token != null) {
+                runCatching { smb.rewriteTokenWithLibraries(token, updatedLibraries) }.getOrNull()
+            } else {
+                null
+            }
+            updatedConnection to updatedToken
+        }
+        if (smb != null && isSmbConnection) {
+            viewModelScope.launch { smb.onConnectionStateChanged(connectionId) }
+        }
     }
 
     fun rescanSmb(connectionId: String, forceRebuildMetadata: Boolean, onDone: (Result<SmbIndexSummary>) -> Unit) {
@@ -99,6 +198,13 @@ class MediaServersViewModel @Inject constructor(
                     forceRebuildMetadata = forceRebuildMetadata,
                     retryMissingMetadata = forceRebuildMetadata
                 )
+                try {
+                    serverLibraryAutoSaver.syncConnectionToSaved(connectionId)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (err: Throwable) {
+                    AppDiagnostics.recordError("ServerAutoSave", "Failed to auto-save after SMB rescan", err)
+                }
                 onDone(Result.success(summary))
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -111,9 +217,20 @@ class MediaServersViewModel @Inject constructor(
     }
 
     fun setLibraryBrowseOnly(connectionId: String, libraryId: String, browseOnly: Boolean) {
-        repository.setLibraryBrowseOnly(connectionId, libraryId, browseOnly)
-        val smb = smbProvider ?: return
-        viewModelScope.launch { smb.onConnectionStateChanged(connectionId) }
+        updateConnectionLibraries(connectionId) { connection ->
+            val toggled = connection.libraries.map { lib ->
+                if (lib.id == libraryId) {
+                    lib.copy(browseOnly = browseOnly, selected = !browseOnly)
+                } else {
+                    lib
+                }
+            }
+            if (!browseOnly) {
+                repository.provider(connection)?.updateLibrarySelection(toggled, libraryId, true) ?: toggled
+            } else {
+                toggled
+            }
+        }
     }
 
     fun provider(connection: ServerConnection): ServerProvider? = repository.provider(connection)
@@ -134,6 +251,7 @@ class MediaServersViewModel @Inject constructor(
         viewModelScope.launch {
             try {
                 val connection = repository.connect(provider, address, username.trim(), password)
+                serverLibraryAutoSaver.scheduleSync(connection.id)
                 mutableSignIn.value = ServerSignInState()
                 onConnected(connection)
             } catch (error: CancellationException) {
@@ -169,8 +287,19 @@ class MediaServersViewModel @Inject constructor(
 
     fun setImportWatchState(connectionId: String, enabled: Boolean) = repository.setImportWatchState(connectionId, enabled)
 
-    fun setLibrarySelected(connectionId: String, libraryId: String, selected: Boolean) =
-        repository.setLibrarySelected(connectionId, libraryId, selected)
+    fun setLibrarySelected(connectionId: String, libraryId: String, selected: Boolean) {
+        updateConnectionLibraries(connectionId) { connection ->
+            val target = connection.libraries.firstOrNull { it.id == libraryId }
+            if (target?.browseOnly == true) {
+                connection.libraries
+            } else {
+                repository.provider(connection)?.updateLibrarySelection(connection.libraries, libraryId, selected)
+                    ?: connection.libraries.map {
+                        if (it.id == libraryId) it.copy(selected = selected) else it
+                    }
+            }
+        }
+    }
 
     fun remove(connectionId: String) = repository.remove(connectionId)
 

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -21,6 +22,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -33,9 +38,14 @@ import com.nuvio.tv.data.mediaserver.ServerConnection
 import com.nuvio.tv.data.mediaserver.ServerMediaKind
 import com.nuvio.tv.data.mediaserver.smb.DiscoveredSmbServer
 import com.nuvio.tv.data.mediaserver.smb.SmbDiscoveredShare
+import com.nuvio.tv.data.mediaserver.smb.SmbFileEntry
+import com.nuvio.tv.data.mediaserver.smb.SmbFilenameParser
 import com.nuvio.tv.data.mediaserver.smb.SmbFolderConfig
 import com.nuvio.tv.data.mediaserver.smb.SmbLocation
 import com.nuvio.tv.data.mediaserver.smb.SmbProvider
+import com.nuvio.tv.data.mediaserver.smb.normalizeSmbRelativePath
+import com.nuvio.tv.data.mediaserver.tailscale.TailscaleRepository
+import com.nuvio.tv.data.mediaserver.tailscale.resolveTailscalePeerIp
 import com.nuvio.tv.ui.components.LoadingIndicator
 import com.nuvio.tv.ui.components.NuvioDialog
 import com.nuvio.tv.ui.screens.account.InputField
@@ -59,9 +69,14 @@ internal fun SmbSignInDialog(
     onDismiss: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
+    val tailscaleState by TailscaleRepository.uiState.collectAsStateWithLifecycle()
+    val onlineTailscalePeers = remember(tailscaleState.peers) {
+        tailscaleState.peers.filter { it.online && it.tailscaleIp.isNotBlank() }
+    }
     var step by remember { mutableStateOf(SmbSignInStep.HOST_AND_AUTH) }
     var address by remember { mutableStateOf(initialAddress) }
     var displayName by remember { mutableStateOf("") }
+    var autoFilledDisplayName by remember { mutableStateOf("") }
     var username by remember { mutableStateOf(initialUsername) }
     var password by remember { mutableStateOf("") }
     var domain by remember { mutableStateOf("") }
@@ -74,9 +89,12 @@ internal fun SmbSignInDialog(
     var shares by remember { mutableStateOf<List<SmbDiscoveredShare>>(emptyList()) }
     var shareHostAddress by remember { mutableStateOf("") }
     var folders by remember { mutableStateOf<List<SmbFolderConfig>>(emptyList()) }
+    var splitHistory by remember { mutableStateOf<List<SmbFolderConfig>>(emptyList()) }
+    var editingKindFolderPath by remember { mutableStateOf<String?>(null) }
     var selectedShareUrl by remember { mutableStateOf("") }
 
     LaunchedEffect(Unit) {
+        TailscaleRepository.refreshStatus()
         if (provider.supportsNetworkDiscovery && initialAddress.isBlank()) {
             discoveringLan = true
             try {
@@ -107,6 +125,8 @@ internal fun SmbSignInDialog(
                 )
                 selectedShareUrl = location.canonicalUrl
                 folders = foundFolders
+                splitHistory = emptyList()
+                editingKindFolderPath = null
                 step = SmbSignInStep.FOLDERS
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -124,20 +144,22 @@ internal fun SmbSignInDialog(
             error = "Enter an SMB host or smb://server/share address"
             return
         }
-        val hostOnly = SmbLocation.parseHostOnly(raw)
+        val effectiveRaw = resolveSmbAddressWithTailscalePeers(raw, tailscaleState.peers)
+        val hostOnly = SmbLocation.parseHostOnly(effectiveRaw)
         if (hostOnly != null) {
             scope.launch {
                 busy = true
                 error = null
                 try {
                     val (target, foundShares) = provider.discoverShares(
-                        address = raw,
+                        address = effectiveRaw,
                         username = username,
                         password = password,
                         domain = domain,
                         guest = guest
                     )
-                    shareHostAddress = if (target.port == 445) "smb://${target.host}" else "smb://${target.host}:${target.port}"
+                    val hostPart = if (':' in target.host) "[${target.host}]" else target.host
+                    shareHostAddress = if (target.port == 445) "smb://$hostPart" else "smb://$hostPart:${target.port}"
                     shares = foundShares
                     if (foundShares.isEmpty()) {
                         error = "No shares returned. Enter smb://host/share manually."
@@ -153,12 +175,44 @@ internal fun SmbSignInDialog(
                 }
             }
         } else {
-            loadFoldersFor(raw)
+            loadFoldersFor(effectiveRaw)
+        }
+    }
+
+    fun expandSubfolders(folder: SmbFolderConfig) {
+        val target = selectedShareUrl.ifBlank { resolveSmbAddressWithTailscalePeers(address.trim(), tailscaleState.peers) }
+        if (target.isEmpty() || busy) return
+        scope.launch {
+            busy = true
+            error = null
+            try {
+                val subEntries = provider.listSubfolders(
+                    address = target,
+                    username = username,
+                    password = password,
+                    domain = domain,
+                    guest = guest,
+                    relativePath = folder.path
+                )
+                if (subEntries.isEmpty()) {
+                    error = "No subfolders found in ${folder.name}"
+                } else {
+                    val children = subEntries.toSmbFolderConfigs()
+                    splitHistory = splitHistory + folder
+                    folders = replaceFolderWithSubfolders(folders, folder.path, children)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (err: Throwable) {
+                error = err.message ?: "Unable to list subfolders in ${folder.name}"
+            } finally {
+                busy = false
+            }
         }
     }
 
     fun finishConnect() {
-        val target = selectedShareUrl.ifBlank { address.trim() }
+        val target = selectedShareUrl.ifBlank { resolveSmbAddressWithTailscalePeers(address.trim(), tailscaleState.peers) }
         if (target.isEmpty()) return
         scope.launch {
             busy = true
@@ -196,7 +250,7 @@ internal fun SmbSignInDialog(
         subtitle = when (step) {
             SmbSignInStep.HOST_AND_AUTH -> "Discover a NAS on your LAN or enter smb://host/share (or Tailscale 100.x.y.z)."
             SmbSignInStep.SHARES -> shareHostAddress
-            SmbSignInStep.FOLDERS -> "Select folders to index or mark them Browse-Only (Bookshelf)."
+            SmbSignInStep.FOLDERS -> "Select folders, set Movies / TV Series / Mixed, or expand mixed folders into subfolders."
         },
         width = 740.dp
     ) {
@@ -208,6 +262,33 @@ internal fun SmbSignInDialog(
                         .heightIn(max = 360.dp)
                 ) {
                     LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (initialAddress.isBlank() && onlineTailscalePeers.isNotEmpty()) {
+                            item(key = "tailscale_peers_header") {
+                                Text(
+                                    text = "Tailscale Peers (Online)",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = NuvioTheme.colors.Secondary
+                                )
+                            }
+                            itemsIndexed(onlineTailscalePeers, key = { idx, peer -> "ts_${idx}_${peer.tailscaleIp}" }) { _, peer ->
+                                val peerHost = if (':' in peer.tailscaleIp) "[${peer.tailscaleIp}]" else peer.tailscaleIp
+                                SettingsActionRow(
+                                    title = peer.displayName,
+                                    subtitle = listOfNotNull(
+                                        "smb://$peerHost",
+                                        peer.dnsName.takeIf { it.isNotBlank() },
+                                        peer.os.takeIf { it.isNotBlank() }
+                                    ).joinToString(" · "),
+                                    onClick = {
+                                        address = "smb://$peerHost"
+                                        if (displayName.isBlank() || displayName == autoFilledDisplayName) {
+                                            displayName = peer.displayName
+                                            autoFilledDisplayName = peer.displayName
+                                        }
+                                    }
+                                )
+                            }
+                        }
                         if (discoveringLan || discoveredServers.isNotEmpty()) {
                             item(key = "lan_header") {
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -225,7 +306,10 @@ internal fun SmbSignInDialog(
                                     subtitle = "smb://${server.host}${if (server.port != 445) ":${server.port}" else ""}",
                                     onClick = {
                                         address = "smb://${server.host}${if (server.port != 445) ":${server.port}" else ""}"
-                                        if (displayName.isBlank()) displayName = server.displayTitle
+                                        if (displayName.isBlank() || displayName == autoFilledDisplayName) {
+                                            displayName = server.displayTitle
+                                            autoFilledDisplayName = server.displayTitle
+                                        }
                                     }
                                 )
                             }
@@ -307,64 +391,53 @@ internal fun SmbSignInDialog(
             }
 
             SmbSignInStep.FOLDERS -> {
-                Box(modifier = Modifier.fillMaxWidth().heightIn(max = 340.dp)) {
+                Box(modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp)) {
                     LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(folders.indices.toList(), key = { folders[it].path }) { idx ->
-                            val folder = folders[idx]
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(NuvioTheme.colors.Background, RoundedCornerShape(10.dp))
-                                    .border(1.dp, NuvioTheme.colors.Border, RoundedCornerShape(10.dp))
-                                    .padding(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Text(
-                                    text = "${folder.name} (${folder.path.ifBlank { "/" }})",
-                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                                    color = NuvioTheme.colors.TextPrimary
-                                )
-                                SettingsToggleRow(
-                                    title = "Include in Index",
-                                    subtitle = if (folder.browseOnly) "Disabled because folder is Browse-Only" else "Scan files & fetch TMDB metadata",
-                                    checked = folder.selected && !folder.browseOnly,
-                                    enabled = !folder.browseOnly,
-                                    onToggle = {
-                                        folders = folders.toMutableList().also {
-                                            it[idx] = folder.copy(selected = !folder.selected)
-                                        }
-                                    }
-                                )
-                                SettingsToggleRow(
-                                    title = "Browse-Only (Bookshelf)",
-                                    subtitle = "Skip scanning & TMDB; browse files directly in Library → Servers",
-                                    checked = folder.browseOnly,
-                                    onToggle = {
-                                        val nextBrowseOnly = !folder.browseOnly
-                                        folders = folders.toMutableList().also {
-                                            it[idx] = folder.copy(
-                                                browseOnly = nextBrowseOnly,
-                                                selected = if (nextBrowseOnly) false else true
-                                            )
-                                        }
-                                    }
-                                )
+                        if (splitHistory.isNotEmpty()) {
+                            val parentToRestore = splitHistory.last()
+                            item(key = "restore_parent_${parentToRestore.path}") {
                                 SettingsActionRow(
-                                    title = "Media Kind",
-                                    subtitle = null,
-                                    value = folder.kind.name,
+                                    title = "Restore parent folder: ${parentToRestore.name}",
+                                    subtitle = "Merge subfolders back into ${parentToRestore.path.ifBlank { "/" }}",
+                                    leadingIcon = Icons.AutoMirrored.Filled.Undo,
+                                    enabled = !busy,
                                     onClick = {
-                                        val nextKind = when (folder.kind) {
-                                            ServerMediaKind.MIXED -> ServerMediaKind.MOVIE
-                                            ServerMediaKind.MOVIE -> ServerMediaKind.SERIES
-                                            else -> ServerMediaKind.MIXED
-                                        }
-                                        folders = folders.toMutableList().also {
-                                            it[idx] = folder.copy(kind = nextKind)
-                                        }
+                                        folders = restoreSplitParent(folders, parentToRestore)
+                                        splitHistory = dropRestoredSplitHistory(splitHistory, parentToRestore)
+                                        error = null
                                     }
                                 )
                             }
+                        }
+                        items(folders, key = { it.path.lowercase() }) { folder ->
+                            SmbFolderConfigCard(
+                                folder = folder,
+                                enabled = !busy,
+                                onToggleSelected = {
+                                    folders = folders.map {
+                                        if (it.path.equals(folder.path, ignoreCase = true)) {
+                                            it.copy(selected = !it.selected)
+                                        } else {
+                                            it
+                                        }
+                                    }
+                                },
+                                onToggleBrowseOnly = {
+                                    val nextBrowseOnly = !folder.browseOnly
+                                    folders = folders.map {
+                                        if (it.path.equals(folder.path, ignoreCase = true)) {
+                                            it.copy(
+                                                browseOnly = nextBrowseOnly,
+                                                selected = if (nextBrowseOnly) false else true
+                                            )
+                                        } else {
+                                            it
+                                        }
+                                    }
+                                },
+                                onPickKind = { editingKindFolderPath = folder.path },
+                                onExpandSubfolders = { expandSubfolders(folder) }
+                            )
                         }
                     }
                 }
@@ -413,4 +486,271 @@ internal fun SmbSignInDialog(
             }
         }
     }
+
+    val editingKindFolder = editingKindFolderPath?.let { path ->
+        folders.firstOrNull { it.path.equals(path, ignoreCase = true) }
+    }
+    if (editingKindFolder != null) {
+        SmbMediaKindDialog(
+            title = "Content Type: ${editingKindFolder.name}",
+            selectedKind = editingKindFolder.kind,
+            onKindSelected = { kind ->
+                val targetPath = editingKindFolder.path
+                folders = folders.map {
+                    if (it.path.equals(targetPath, ignoreCase = true)) it.copy(kind = kind) else it
+                }
+                editingKindFolderPath = null
+            },
+            onDismiss = { editingKindFolderPath = null }
+        )
+    }
+}
+
+internal fun resolveSmbAddressWithTailscalePeers(
+    raw: String,
+    peers: List<com.nuvio.tv.data.mediaserver.tailscale.TailscalePeer>
+): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty() || peers.isEmpty()) return trimmed
+    val isUncPath = trimmed.startsWith("\\\\")
+    val isUrlScheme = trimmed.startsWith("smb://", ignoreCase = true) ||
+        trimmed.startsWith("cifs://", ignoreCase = true) ||
+        trimmed.startsWith("smb:\\\\", ignoreCase = true) ||
+        trimmed.startsWith("cifs:\\\\", ignoreCase = true) ||
+        trimmed.startsWith("smb:/", ignoreCase = true) ||
+        trimmed.startsWith("cifs:/", ignoreCase = true)
+    val withoutScheme = when {
+        trimmed.startsWith("smb://", ignoreCase = true) -> trimmed.substring(6)
+        trimmed.startsWith("cifs://", ignoreCase = true) -> trimmed.substring(7)
+        trimmed.startsWith("smb:\\\\", ignoreCase = true) -> trimmed.substring(6)
+        trimmed.startsWith("cifs:\\\\", ignoreCase = true) -> trimmed.substring(7)
+        trimmed.startsWith("smb:/", ignoreCase = true) -> trimmed.substring(5)
+        trimmed.startsWith("cifs:/", ignoreCase = true) -> trimmed.substring(6)
+        trimmed.startsWith("\\\\") -> trimmed.substring(2)
+        trimmed.startsWith("//") -> trimmed.substring(2)
+        else -> trimmed
+    }.trimStart('/', '\\')
+    val slashIdx = withoutScheme.indexOfFirst { it == '/' || it == '\\' }
+    val authority = if (slashIdx >= 0) withoutScheme.substring(0, slashIdx) else withoutScheme
+    val pathSuffix = if (slashIdx >= 0) withoutScheme.substring(slashIdx).replace('\\', '/') else ""
+    val atIdx = if (isUncPath) -1 else authority.lastIndexOf('@')
+    val userInfoPrefix = if (atIdx >= 0) authority.substring(0, atIdx + 1) else ""
+    val hostPort = if (atIdx >= 0) authority.substring(atIdx + 1) else authority
+    val portMatch = Regex(""":(\d{1,5})$""").find(hostPort)
+    val rawHostOnly = if (portMatch != null && !hostPort.startsWith("[")) {
+        hostPort.substring(0, portMatch.range.first)
+    } else {
+        hostPort
+    }
+    val hostOnly = if (isUrlScheme) percentDecodeHost(rawHostOnly) else rawHostOnly
+    val portSuffix = if (portMatch != null && !hostPort.startsWith("[")) portMatch.value else ""
+    val resolvedIp = resolveTailscalePeerIp(hostOnly, peers) ?: return trimmed
+    val formattedIp = if (':' in resolvedIp) "[$resolvedIp]" else resolvedIp
+    val scheme = if (trimmed.startsWith("cifs:", ignoreCase = true)) "cifs://" else "smb://"
+    return "$scheme$userInfoPrefix$formattedIp$portSuffix$pathSuffix"
+}
+
+private fun percentDecodeHost(input: String): String {
+    if ('%' !in input) return input
+    val bytes = ByteArray(input.length * 3)
+    var byteCount = 0
+    var i = 0
+    while (i < input.length) {
+        if (input[i] == '%' && i + 2 < input.length) {
+            val hi = input[i + 1].digitToIntOrNull(16)
+            val lo = input[i + 2].digitToIntOrNull(16)
+            if (hi != null && lo != null) {
+                bytes[byteCount++] = ((hi shl 4) or lo).toByte()
+                i += 3
+                continue
+            }
+        }
+        val start = i
+        i++
+        while (i < input.length && input[i] != '%') i++
+        val encoded = input.substring(start, i).encodeToByteArray()
+        encoded.copyInto(bytes, byteCount)
+        byteCount += encoded.size
+    }
+    return bytes.copyOf(byteCount).decodeToString()
+}
+
+internal fun ServerMediaKind.smbShortLabel(): String = when (this) {
+    ServerMediaKind.MOVIE -> "Movies"
+    ServerMediaKind.SERIES -> "TV Series"
+    ServerMediaKind.COLLECTION -> "Collections"
+    ServerMediaKind.MIXED -> "Mixed"
+}
+
+internal fun ServerMediaKind.smbDisplayLabel(): String = when (this) {
+    ServerMediaKind.MOVIE -> "Movies"
+    ServerMediaKind.SERIES -> "TV Series"
+    ServerMediaKind.COLLECTION -> "Collections"
+    ServerMediaKind.MIXED -> "Mixed (Auto-detect)"
+}
+
+internal fun List<SmbFileEntry>.toSmbFolderConfigs(): List<SmbFolderConfig> = map { entry ->
+    SmbFolderConfig(
+        path = normalizeSmbRelativePath(entry.relativePath),
+        name = entry.name,
+        kind = SmbFilenameParser.inferLibraryKindFromFolderName(entry.name),
+        selected = true,
+        browseOnly = false
+    )
+}
+
+internal fun replaceFolderWithSubfolders(
+    folders: List<SmbFolderConfig>,
+    targetPath: String,
+    children: List<SmbFolderConfig>
+): List<SmbFolderConfig> {
+    if (children.isEmpty()) return folders
+    val normalizedTarget = normalizeSmbRelativePath(targetPath).lowercase()
+    val childKeys = children.mapTo(mutableSetOf()) { normalizeSmbRelativePath(it.path).lowercase() }
+    val uniqueChildren = children.distinctBy { normalizeSmbRelativePath(it.path).lowercase() }
+    return buildList {
+        var inserted = false
+        for (folder in folders) {
+            val key = normalizeSmbRelativePath(folder.path).lowercase()
+            when {
+                key == normalizedTarget -> {
+                    if (!inserted) {
+                        addAll(uniqueChildren)
+                        inserted = true
+                    }
+                }
+                key in childKeys -> Unit
+                else -> add(folder)
+            }
+        }
+        if (!inserted) addAll(uniqueChildren)
+    }
+}
+
+internal fun restoreSplitParent(
+    folders: List<SmbFolderConfig>,
+    parent: SmbFolderConfig
+): List<SmbFolderConfig> {
+    val parentKey = normalizeSmbRelativePath(parent.path).lowercase()
+    if (parentKey.isEmpty()) return listOf(parent)
+    val prefix = "$parentKey/"
+    return buildList {
+        var inserted = false
+        for (folder in folders) {
+            val key = normalizeSmbRelativePath(folder.path).lowercase()
+            if (key == parentKey || key.startsWith(prefix)) {
+                if (!inserted) {
+                    add(parent)
+                    inserted = true
+                }
+            } else {
+                add(folder)
+            }
+        }
+        if (!inserted) add(parent)
+    }
+}
+
+internal fun dropRestoredSplitHistory(
+    history: List<SmbFolderConfig>,
+    parent: SmbFolderConfig
+): List<SmbFolderConfig> {
+    val parentKey = normalizeSmbRelativePath(parent.path).lowercase()
+    if (parentKey.isEmpty()) return emptyList()
+    val prefix = "$parentKey/"
+    return history.filterNot { entry ->
+        val key = normalizeSmbRelativePath(entry.path).lowercase()
+        key == parentKey || key.startsWith(prefix)
+    }
+}
+
+@Composable
+internal fun SmbFolderConfigCard(
+    folder: SmbFolderConfig,
+    enabled: Boolean,
+    onToggleSelected: () -> Unit,
+    onToggleBrowseOnly: () -> Unit,
+    onPickKind: () -> Unit,
+    onExpandSubfolders: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(NuvioTheme.colors.Background, RoundedCornerShape(10.dp))
+            .border(1.dp, NuvioTheme.colors.Border, RoundedCornerShape(10.dp))
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Text(
+            text = "${folder.name} (${folder.path.ifBlank { "/" }})",
+            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+            color = NuvioTheme.colors.TextPrimary
+        )
+        SettingsToggleRow(
+            title = "Include in Index",
+            subtitle = if (folder.browseOnly) "Disabled because folder is Browse-Only" else "Scan files & fetch TMDB metadata",
+            checked = folder.selected && !folder.browseOnly,
+            enabled = enabled && !folder.browseOnly,
+            onToggle = onToggleSelected
+        )
+        SettingsToggleRow(
+            title = "Browse-Only (Bookshelf)",
+            subtitle = "Skip scanning & TMDB; browse files directly in Library → Servers",
+            checked = folder.browseOnly,
+            enabled = enabled,
+            onToggle = onToggleBrowseOnly
+        )
+        if (!folder.browseOnly) {
+            SettingsActionRow(
+                title = "Content Type",
+                subtitle = "Choose whether this folder holds films, TV series, or both",
+                value = folder.kind.smbDisplayLabel(),
+                enabled = enabled,
+                onClick = onPickKind
+            )
+        }
+        SettingsActionRow(
+            title = "Configure Subfolders",
+            subtitle = "Replace this folder with its subfolders to set each one individually",
+            leadingIcon = Icons.Default.FolderOpen,
+            enabled = enabled,
+            onClick = onExpandSubfolders
+        )
+    }
+}
+
+@Composable
+internal fun SmbMediaKindDialog(
+    title: String,
+    selectedKind: ServerMediaKind,
+    onKindSelected: (ServerMediaKind) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val options = listOf(
+        SettingsPickerOption(
+            value = ServerMediaKind.MOVIE,
+            title = ServerMediaKind.MOVIE.smbDisplayLabel(),
+            description = "Treat all videos inside this folder as films"
+        ),
+        SettingsPickerOption(
+            value = ServerMediaKind.SERIES,
+            title = ServerMediaKind.SERIES.smbDisplayLabel(),
+            description = "Treat all videos inside this folder as TV series episodes"
+        ),
+        SettingsPickerOption(
+            value = ServerMediaKind.MIXED,
+            title = ServerMediaKind.MIXED.smbDisplayLabel(),
+            description = "Automatically detect films and TV series by filename"
+        )
+    )
+    SettingsSingleChoiceDialog(
+        title = title,
+        subtitle = "Pick the content type stored inside this folder.",
+        options = options,
+        selectedValue = selectedKind,
+        onOptionSelected = onKindSelected,
+        onDismiss = onDismiss,
+        width = 500.dp,
+        maxHeight = 320.dp
+    )
 }

@@ -562,6 +562,7 @@
     <string name="essential_playback_basics">Playback basics</string>
     <string name="essential_subtitles_and_audio">Subtitles and audio</string>
     <string name="essential_stream_selection">Stream selection</string>
+    <string name="stream_auto_play_single_stream">Auto (single)</string>
     <string name="stream_auto_play_first_stream">First stream</string>
     <string name="stream_auto_play_manual_short">Manual</string>
     <string name="stream_auto_play_smart_match">Smart match</string>
@@ -1045,6 +1046,7 @@
     <string name="cache_duration_day_one">%1$d day</string>
     <string name="cache_duration_day_other">%1$d days</string>
     <string name="cache_duration_days_hours">%1$dd %2$dh</string>
+    <string name="autoplay_mode_single">Auto-play if single source</string>
     <string name="autoplay_mode_manual">Manual (choose stream)</string>
     <string name="autoplay_mode_first">Auto-play first source</string>
     <string name="autoplay_mode_regex">Auto-play regex match</string>
@@ -1083,6 +1085,7 @@
     <string name="autoplay_regex_placeholder">No pattern set. Example: 4K|2160p|Remux</string>
     <string name="autoplay_regex_title">Regex Pattern</string>
     <string name="autoplay_no_items">No items available</string>
+    <string name="autoplay_mode_single_desc">Start playing automatically when only 1 playable source exists; ask when 2 or more exist.</string>
     <string name="autoplay_mode_manual_desc">Always show source list and let me choose.</string>
     <string name="autoplay_mode_first_desc">Play the first available source automatically.</string>
     <string name="autoplay_mode_regex_desc">Play first source whose text matches your regex pattern.</string>
@@ -2645,6 +2648,7 @@
     <string name="update_error_check_failed">Update check failed</string>
     <string name="update_error_download_failed">Download failed</string>
     <string name="update_error_apk_missing">Downloaded file is missing</string>
+    <string name="update_error_install_failed">Could not open the installer</string>
 
     <!-- Profile PIN errors -->
     <string name="profile_pin_save_error">Could not save PIN. Try again.</string>
@@ -3164,6 +3168,24 @@
     <string name="collections_import_error_json_parse">JSON parse error: %1$s</string>
 
     <!-- Library messages -->
+    <string name="library_action_browse_folders">Browse Folders</string>
+    <string name="library_action_update">Update Library</string>
+    <string name="library_action_updating">Updating\u2026</string>
+    <string name="library_action_clean">Clean Library</string>
+    <string name="library_action_cleaning">Cleaning\u2026</string>
+    <string name="library_updating_progress">Updating library sources\u2026</string>
+    <string name="library_smb_scanning">Scanning SMB folders: %1$d dirs, %2$d videos found\u2026</string>
+    <string name="library_smb_enriching">Fetching SMB metadata: %1$d / %2$d\u2026</string>
+    <string name="library_update_done">Library updated</string>
+    <string name="library_update_partial">Library updated (%1$d source(s) failed)</string>
+    <string name="library_update_failed">Library update failed: %1$s</string>
+    <string name="library_clean_confirm_title">Clean Library?</string>
+    <string name="library_clean_confirm_message">Removes orphaned entries from disconnected servers, prunes missing SMB files from the index, and clears stale caches. Your saved titles and server connections stay intact.</string>
+    <string name="library_clean_confirm_action">Clean Library</string>
+    <string name="library_clean_done_one">Library cleaned (1 stale entry removed)</string>
+    <string name="library_clean_done_many">Library cleaned (%1$d stale entries removed)</string>
+    <string name="library_clean_empty">Library is already clean</string>
+    <string name="library_clean_failed">Clean library failed: %1$s</string>
     <string name="library_synced">Library synced</string>
     <string name="library_error_refresh_failed">Failed to refresh library</string>
     <string name="library_list_created">List created</string>

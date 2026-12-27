@@ -43,6 +43,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -76,6 +77,7 @@ class LayoutPreferenceDataStore @Inject constructor(
     private val heroCatalogKeysKey = stringPreferencesKey("hero_catalog_keys")
     private val homeCatalogOrderKeysKey = stringPreferencesKey("home_catalog_order_keys")
     private val disabledHomeCatalogKeysKey = stringPreferencesKey("disabled_home_catalog_keys")
+    private val migrationHideCinemetaFeaturedDoneKey = booleanPreferencesKey("migration_hide_cinemeta_featured_done")
     private val customCatalogTitlesKey = stringPreferencesKey("custom_catalog_titles")
     private val sidebarCollapsedKey = booleanPreferencesKey("sidebar_collapsed_by_default")
     private val modernSidebarEnabledKey = booleanPreferencesKey("modern_sidebar_enabled")
@@ -215,28 +217,42 @@ class LayoutPreferenceDataStore @Inject constructor(
         selections.firstOrNull()
     }
 
-    val homeCatalogOrderKeys: Flow<List<String>> = profileManager.activeProfileId.flatMapLatest { pid ->
+    private fun effectiveCatalogProfileId(pid: Int): Int {
         val profile = profileManager.profiles.value.find { it.id == pid }
         val usePrimary = profile != null && !profile.isPrimary && profile.usesPrimaryAddons
-        val effectivePid = if (usePrimary) 1 else pid
+        return if (usePrimary) 1 else pid
+    }
+
+    val homeCatalogOrderKeys: Flow<List<String>> = profileManager.activeProfileId.flatMapLatest { pid ->
+        val effectivePid = effectiveCatalogProfileId(pid)
         factory.get(effectivePid, FEATURE).data.map { prefs ->
             parseCatalogKeys(prefs.getStringOrMigrateSet(homeCatalogOrderKeysKey))
         }
     }
 
     val disabledHomeCatalogKeys: Flow<List<String>> = profileManager.activeProfileId.flatMapLatest { pid ->
-        val profile = profileManager.profiles.value.find { it.id == pid }
-        val usePrimary = profile != null && !profile.isPrimary && profile.usesPrimaryAddons
-        val effectivePid = if (usePrimary) 1 else pid
-        factory.get(effectivePid, FEATURE).data.map { prefs ->
-            parseCatalogKeys(prefs.getStringOrMigrateSet(disabledHomeCatalogKeysKey))
+        val effectivePid = effectiveCatalogProfileId(pid)
+        factory.get(effectivePid, FEATURE).data
+            .onStart { migrateDefaultDisabledCatalogs(effectivePid) }
+            .map { prefs ->
+                parseCatalogKeys(prefs.getStringOrMigrateSet(disabledHomeCatalogKeysKey))
+            }
+    }
+
+    private suspend fun migrateDefaultDisabledCatalogs(profileId: Int) {
+        factory.get(profileId, FEATURE).edit { prefs ->
+            if (prefs[migrationHideCinemetaFeaturedDoneKey] == true) return@edit
+            val existing = parseCatalogKeys(prefs.getStringOrMigrateSet(disabledHomeCatalogKeysKey))
+            val merged = mergeDefaultDisabledHomeCatalogKeys(existing)
+            if (merged.isNotEmpty()) {
+                prefs[disabledHomeCatalogKeysKey] = gson.toJson(merged)
+            }
+            prefs[migrationHideCinemetaFeaturedDoneKey] = true
         }
     }
 
     val customCatalogTitles: Flow<Map<String, String>> = profileManager.activeProfileId.flatMapLatest { pid ->
-        val profile = profileManager.profiles.value.find { it.id == pid }
-        val usePrimary = profile != null && !profile.isPrimary && profile.usesPrimaryAddons
-        val effectivePid = if (usePrimary) 1 else pid
+        val effectivePid = effectiveCatalogProfileId(pid)
         factory.get(effectivePid, FEATURE).data.map { prefs ->
             parseCustomTitles(prefs.getStringOrMigrateSet(customCatalogTitlesKey))
         }
@@ -597,6 +613,7 @@ class LayoutPreferenceDataStore @Inject constructor(
     suspend fun setDisabledHomeCatalogKeys(keys: List<String>) {
         val normalizedKeys = normalizeCatalogOrderKeys(keys)
         store().edit { prefs ->
+            prefs[migrationHideCinemetaFeaturedDoneKey] = true
             if (normalizedKeys.isEmpty()) {
                 prefs.remove(disabledHomeCatalogKeysKey)
             } else {
@@ -988,7 +1005,9 @@ class LayoutPreferenceDataStore @Inject constructor(
     }
 
     internal suspend fun getHomeCatalogSettingsState(): LocalHomeCatalogSettingsState {
-        return readHomeCatalogSettingsState(store().data.first())
+        val effectivePid = effectiveCatalogProfileId(profileManager.activeProfileId.value)
+        migrateDefaultDisabledCatalogs(effectivePid)
+        return readHomeCatalogSettingsState(store(effectivePid).data.first())
     }
 
     internal suspend fun exportCatalogSettingsToSyncPayload(
@@ -1023,6 +1042,7 @@ class LayoutPreferenceDataStore @Inject constructor(
             val orderKeys = remoteOrderKeys.withLocalServerKeys(local.orderKeys)
             val disabledKeys = remoteDisabledKeys + local.disabledKeys.filter(ServerCatalog::isServerKey)
             val titles = remoteTitles + local.customTitles.filterKeys(ServerCatalog::isServerKey)
+            prefs[migrationHideCinemetaFeaturedDoneKey] = true
             prefs[hideUnreleasedContentKey] = payload.hideUnreleasedContent
             if (orderKeys.isNotEmpty()) {
                 prefs[homeCatalogOrderKeysKey] = gson.toJson(orderKeys)
@@ -1053,5 +1073,20 @@ class LayoutPreferenceDataStore @Inject constructor(
 }
 
 internal val legacySearchDiscoverEnabledKey = booleanPreferencesKey("search_discover_enabled")
+
+internal val DEFAULT_HIDDEN_HOME_CATALOG_KEYS: List<String> = listOf(
+    homeCatalogKey("com.linvo.cinemeta", "movie", "imdbRating"),
+    homeCatalogKey("com.linvo.cinemeta", "series", "imdbRating")
+)
+
+internal fun mergeDefaultDisabledHomeCatalogKeys(
+    existing: List<String>,
+    defaults: List<String> = DEFAULT_HIDDEN_HOME_CATALOG_KEYS
+): List<String> = (existing + defaults)
+    .asSequence()
+    .map { it.trim() }
+    .filter { it.isNotEmpty() }
+    .distinct()
+    .toList()
 internal val discoverLocationKey = stringPreferencesKey("discover_location")
 internal val lastNonOffDiscoverLocationKey = stringPreferencesKey("last_non_off_discover_location")

@@ -1,5 +1,6 @@
 package com.nuvio.tv.updater
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -38,5 +39,22 @@ class VersionUtilsTest {
     @Test
     fun `current beta naming is recognized as prerelease`() {
         assertTrue(VersionUtils.isPrerelease("0.8.12-beta"))
+    }
+
+    @Test
+    fun `smb fork beta tag ordering works and defaults to beta channel`() {
+        assertTrue(VersionUtils.isPrerelease("1.2.0-smb-beta1"))
+        assertTrue(VersionUtils.isRemoteNewer("v1.2.0-smb-beta2", "1.2.0-smb-beta1"))
+        assertTrue(VersionUtils.isRemoteNewer("v1.2.0-smb-beta10", "1.2.0-smb-beta9"))
+        assertTrue(VersionUtils.isRemoteNewer("v1.2.0-smb-beta10", "1.2.0-smb-beta2"))
+        assertFalse(VersionUtils.isRemoteNewer("v1.2.0-smb-beta2", "1.2.0-smb-beta10"))
+        assertTrue(VersionUtils.isRemoteNewer("1.2.0", "1.2.0-smb-beta10"))
+        assertEquals(UpdateChannel.BETA, UpdateChannel.defaultForVersion("1.2.0-smb-beta1"))
+        assertTrue(VersionUtils.isRemoteNewer("v1.2.0-smb-beta1-42", "1.2.0-smb-beta1"))
+        assertFalse(VersionUtils.isRemoteNewer("v1.2.0-smb-beta1-42", "1.2.0-smb-beta1-42"))
+        assertTrue(VersionUtils.isRemoteNewer("v1.2.0-smb-beta1-100", "1.2.0-smb-beta1-42"))
+        assertTrue(VersionUtils.isRemoteNewer("v1.2.0-smb-beta2", "1.2.0-smb-beta1-42"))
+        assertTrue(VersionUtils.isRemoteNewer("v1.2.0-smb-beta10", "1.2.0-smb-beta1-42"))
+        assertTrue(VersionUtils.isRemoteNewer("1.2.0", "1.2.0-smb-beta1-42"))
     }
 }

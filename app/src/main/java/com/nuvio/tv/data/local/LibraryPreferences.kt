@@ -12,6 +12,7 @@ import com.google.gson.Gson
 import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.core.tracking.TrackingListStatus
 import com.nuvio.tv.core.sync.library.LibrarySyncLocalStore
+import com.nuvio.tv.data.mediaserver.ServerItemRef
 import com.nuvio.tv.domain.model.LibraryDeltaApplyResult
 import com.nuvio.tv.domain.model.LibraryDeltaEvent
 import com.nuvio.tv.domain.model.LibrarySnapshotApplyResult
@@ -21,6 +22,7 @@ import com.nuvio.tv.domain.model.LibrarySyncReducer
 import com.nuvio.tv.domain.model.LibrarySyncState
 import com.nuvio.tv.domain.model.SavedLibraryItem
 import com.nuvio.tv.domain.model.librarySyncIdentity
+import com.nuvio.tv.domain.model.toLibrarySyncKey
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -137,35 +139,62 @@ class LibraryPreferences @Inject constructor(
             added = 0
             val initialState = preferences.toLibrarySyncState()
             var state = initialState
-            if (replace) {
-                state.items.toList().forEach { existing ->
-                    state = LibrarySyncReducer.deleteLocal(
-                        state = state,
-                        contentId = existing.id,
-                        contentType = existing.type
-                    )
-                }
+            if (replace && state.items.isNotEmpty()) {
+                state = LibrarySyncReducer.deleteLocalBatch(
+                    state = state,
+                    keys = state.items.map { it.toLibrarySyncKey() }
+                )
             }
             val seenIdentities = state.items
                 .filter { it.id.isNotBlank() && it.type.isNotBlank() }
                 .mapTo(mutableSetOf()) { librarySyncIdentity(it.id, it.type) }
-            items.forEach { item ->
-                if (item.id.isBlank() || item.type.isBlank()) return@forEach
-                val identity = librarySyncIdentity(item.id, item.type)
-                if (seenIdentities.add(identity)) {
-                    state = LibrarySyncReducer.upsertLocal(
-                        state = state,
-                        item = item,
-                        nowEpochMs = nowEpochMs
-                    )
-                    added++
+            val itemsToAdd = buildList {
+                items.forEach { item ->
+                    if (item.id.isBlank() || item.type.isBlank()) return@forEach
+                    val identity = librarySyncIdentity(item.id, item.type)
+                    if (seenIdentities.add(identity)) {
+                        add(item)
+                    }
                 }
+            }
+            added = itemsToAdd.size
+            if (itemsToAdd.isNotEmpty()) {
+                state = LibrarySyncReducer.upsertLocalBatch(
+                    state = state,
+                    itemsToUpsert = itemsToAdd,
+                    nowEpochMs = nowEpochMs
+                )
             }
             if (state != initialState) {
                 preferences.writeLibrarySyncState(state)
             }
         }
         return added
+    }
+
+    suspend fun pruneServerItems(
+        predicate: (ServerItemRef) -> Boolean,
+        profileId: Int = profileManager.activeProfileId.value
+    ): Int {
+        var removed = 0
+        store(profileId).edit { preferences ->
+            val initialState = preferences.toLibrarySyncState()
+            val keysToDelete = initialState.items.mapNotNull { item ->
+                val ref = ServerItemRef.parse(item.id) ?: return@mapNotNull null
+                if (predicate(ref)) item.toLibrarySyncKey() else null
+            }
+            removed = keysToDelete.size
+            if (keysToDelete.isNotEmpty()) {
+                val updated = LibrarySyncReducer.deleteLocalBatch(
+                    state = initialState,
+                    keys = keysToDelete
+                )
+                if (updated != initialState) {
+                    preferences.writeLibrarySyncState(updated)
+                }
+            }
+        }
+        return removed
     }
 
     suspend fun setItemStatus(

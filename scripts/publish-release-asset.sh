@@ -14,8 +14,19 @@ if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
 elif [[ -n "${INPUT_RELEASE_TAG:-}" ]]; then
   tag="${INPUT_RELEASE_TAG}"
 else
-  version="$(grep -E 'versionName\s*=' "${repo_root}/app/build.gradle.kts" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')"
-  tag="v${version}-smb-${GITHUB_RUN_NUMBER:?GITHUB_RUN_NUMBER is required}"
+  version="$(grep -E '^[[:space:]]*versionName[[:space:]]*=' "${repo_root}/app/build.gradle.kts" | head -n 1 | sed -nE 's/^[^"]*"([^"]+)".*/\1/p' || true)"
+  if [[ -z "${version}" ]]; then
+    echo "Could not read versionName from ${repo_root}/app/build.gradle.kts" >&2
+    exit 1
+  fi
+  version="${version#v}"
+  version="${version#V}"
+  run_number="${GITHUB_RUN_NUMBER:?GITHUB_RUN_NUMBER is required}"
+  if [[ "${version}" == *"-smb-"* || "${version}" == *"-smb" ]]; then
+    tag="v${version}-${run_number}"
+  else
+    tag="v${version}-smb-${run_number}"
+  fi
 fi
 
 sha256_of() {
@@ -52,6 +63,12 @@ printf '%s\n' \
   "2. Outside your LAN: **Settings → Media servers → Built-in Tailscale**, enable and sign in via QR or auth key." \
   > "${notes_file}"
 
+tag_lower="$(printf '%s' "${tag}" | tr '[:upper:]' '[:lower:]')"
+release_flag="--latest"
+if [[ "${tag_lower}" =~ (^|[._-])(alpha|beta|rc|preview)([0-9]*($|[._+-])) ]]; then
+  release_flag="--prerelease"
+fi
+
 ensure_release() {
   if gh release view "${tag}" --repo "${repo}" >/dev/null 2>&1; then
     return 0
@@ -60,7 +77,7 @@ ensure_release() {
     --repo "${repo}" \
     --target "${GITHUB_SHA:?GITHUB_SHA is required}" \
     --title "NuvioTV ${tag} (SMB & Built-in Tailscale)" \
-    --latest \
+    "${release_flag}" \
     --notes-file "${notes_file}" >/dev/null 2>&1 || true
 }
 

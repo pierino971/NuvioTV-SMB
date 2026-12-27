@@ -2275,6 +2275,7 @@
 <string name="update_error_check_failed">Controllo aggiornamento fallito</string>
 <string name="update_error_download_failed">Download fallito</string>
 <string name="update_error_apk_missing">Il file scaricato è mancante</string>
+<string name="update_error_install_failed">Impossibile aprire il programma di installazione</string>
 
     <!-- Profile PIN errors -->
 <string name="profile_pin_save_error">Impossibile salvare il PIN. Riprova.</string>

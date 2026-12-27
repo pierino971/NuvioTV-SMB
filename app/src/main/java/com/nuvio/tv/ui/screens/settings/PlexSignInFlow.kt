@@ -48,7 +48,8 @@ data class PlexSignInState(
 class PlexSignInFlow(
     private val repository: ServerRepository,
     private val scope: CoroutineScope,
-    private val clock: () -> Long = System::currentTimeMillis
+    private val clock: () -> Long = System::currentTimeMillis,
+    private val onConnectionSaved: (ServerConnection) -> Unit = {}
 ) {
     private val mutableState = MutableStateFlow(PlexSignInState())
     val state: StateFlow<PlexSignInState> = mutableState.asStateFlow()
@@ -220,6 +221,7 @@ class PlexSignInFlow(
             }
             this@PlexSignInFlow.owner = null
             mutableState.value = PlexSignInState()
+            onConnectionSaved(connection)
             onConnected(connection)
         }
     }

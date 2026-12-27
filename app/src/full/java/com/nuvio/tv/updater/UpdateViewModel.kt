@@ -38,7 +38,7 @@ data class UpdateUiState(
     val errorMessage: String? = null,
     val feedbackMessage: String? = null,
     val updateBannerEnabled: Boolean = true,
-    val updateChannel: UpdateChannel = UpdateChannel.STABLE,
+    val updateChannel: UpdateChannel = UpdateChannel.defaultForVersion(BuildConfig.VERSION_NAME),
     val autoInstallEnabled: Boolean = false,
     val autoInstallSupported: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S,
     val autoInstallNoticeEnabled: Boolean = true,
@@ -93,9 +93,10 @@ class UpdateViewModel @Inject constructor(
 
         updateCheckJob?.cancel()
         updateCheckJob = viewModelScope.launch {
-            val channel = _uiState.value.updateChannel
+            val channel = updatePreferences.getOrInitializeUpdateChannel()
             _uiState.update {
                 it.copy(
+                    updateChannel = channel,
                     isChecking = true,
                     showBanner = false,
                     showUnknownSourcesDialog = false,
@@ -323,7 +324,7 @@ class UpdateViewModel @Inject constructor(
             return
         }
 
-        _uiState.update { it.copy(showUnknownSourcesDialog = false) }
+        _uiState.update { it.copy(showUnknownSourcesDialog = false, errorMessage = null) }
         // Without dex metadata a session install gains nothing over the system installer, whose screen stays up
         // while the app is closed for the install and offers to open it again.
         val useSystemInstaller = !ApkInstaller.supportsDexMetadata || !_uiState.value.optimizeDuringInstall
@@ -354,7 +355,7 @@ class UpdateViewModel @Inject constructor(
 
     // Leaves the setting on, so the notice comes back with the next update.
     fun installWithSystemInstaller() {
-        _uiState.update { it.copy(showOptimizedInstallNotice = false) }
+        _uiState.update { it.copy(showOptimizedInstallNotice = false, errorMessage = null) }
         val apkFile = _uiState.value.downloadedApkPath?.let(::File) ?: return
         viewModelScope.launch(Dispatchers.IO) { launchSystemInstaller(apkFile) }
     }
@@ -365,7 +366,23 @@ class UpdateViewModel @Inject constructor(
 
     private fun launchSystemInstaller(apkFile: File) {
         runCatching { ApkInstaller.launchSystemInstaller(context, apkFile) }
-            .onFailure { error -> Log.w(TAG, "System installer failed", error) }
+            .onFailure { error ->
+                Log.w(TAG, "System installer failed", error)
+                val baseMessage = context.getString(R.string.update_error_install_failed)
+                val detail = error.message?.trim()?.takeIf { it.isNotEmpty() }
+                val message = if (detail != null) "$baseMessage: $detail" else baseMessage
+                _uiState.update {
+                    it.copy(
+                        errorMessage = message,
+                        showBanner = true,
+                        feedbackMessage = if (it.update == null) {
+                            message
+                        } else {
+                            it.feedbackMessage
+                        }
+                    )
+                }
+            }
     }
 
     // Shows the "updated" banner once after the idle job installed a release, then forgets it.

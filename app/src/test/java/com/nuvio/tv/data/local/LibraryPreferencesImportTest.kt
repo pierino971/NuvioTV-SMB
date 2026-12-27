@@ -58,7 +58,7 @@ class LibraryPreferencesImportTest {
     )
 
     @Test
-    fun `merge imports new items, skips duplicates and blanks, preserves timestamp and server items`() =
+    fun `merge imports new items, skips duplicates and blanks, preserves timestamp and excludes server items from pending upserts`() =
         withPreferences { prefs, _ ->
             prefs.addItem(saved("tt01", "movie", "Existing", addedAt = 100L), profileId = 2)
 
@@ -78,12 +78,14 @@ class LibraryPreferencesImportTest {
             val profile1 = prefs.getAllItems(profileId = 1)
             assertTrue(profile1.isEmpty())
 
-            val profile2 = prefs.getAllItems(profileId = 2)
-            assertEquals(3, profile2.size)
-            assertEquals(100L, profile2.first { it.id == "tt01" }.addedAt)
-            assertEquals("Existing", profile2.first { it.id == "tt01" }.name)
-            assertEquals(200L, profile2.first { it.id == "tt02" }.addedAt)
-            assertEquals(300L, profile2.first { it.id == "srv1:c1:m42" }.addedAt)
+            val state = prefs.getSyncState(profileId = 2)
+            assertEquals(3, state.items.size)
+            assertEquals(100L, state.items.first { it.id == "tt01" }.addedAt)
+            assertEquals("Existing", state.items.first { it.id == "tt01" }.name)
+            assertEquals(200L, state.items.first { it.id == "tt02" }.addedAt)
+            assertEquals(300L, state.items.first { it.id == "srv1:c1:m42" }.addedAt)
+            assertEquals(setOf("tt01", "tt02"), state.pendingUpsertKeys.map { it.contentId }.toSet())
+            assertFalse(state.pendingUpsertKeys.any { it.contentId == "srv1:c1:m42" })
         }
 
     @Test
@@ -91,24 +93,27 @@ class LibraryPreferencesImportTest {
         withPreferences { prefs, _ ->
             prefs.addItem(saved("tt_old", "movie", "Old"), profileId = 2)
             prefs.addItem(saved("tt_keep", "movie", "Keep Old"), profileId = 2)
+            prefs.importItems(listOf(saved("srv1:c1:m_old", "movie", "Old Server Movie")), replace = false, profileId = 2)
 
             val added = prefs.importItems(
                 items = listOf(
                     saved("tt_keep", "movie", "Keep New", addedAt = 500L),
                     saved("tt_new", "series", "Brand New", addedAt = 600L),
-                    saved("tt_new", "series", "Brand New Dup", addedAt = 700L)
+                    saved("tt_new", "series", "Brand New Dup", addedAt = 700L),
+                    saved("srv1:c1:m_new", "movie", "New Server Movie", addedAt = 800L)
                 ),
                 replace = true,
                 profileId = 2
             )
 
-            assertEquals(2, added)
+            assertEquals(3, added)
             val state = prefs.getSyncState(profileId = 2)
-            assertEquals(setOf("tt_keep", "tt_new"), state.items.map { it.id }.toSet())
+            assertEquals(setOf("tt_keep", "tt_new", "srv1:c1:m_new"), state.items.map { it.id }.toSet())
             assertEquals("Keep New", state.items.first { it.id == "tt_keep" }.name)
             assertEquals(500L, state.items.first { it.id == "tt_keep" }.addedAt)
             assertEquals(setOf("tt_old"), state.pendingDeleteKeys.map { it.contentId }.toSet())
             assertFalse(state.pendingDeleteKeys.any { it.contentId == "tt_keep" })
+            assertFalse(state.pendingDeleteKeys.any { it.contentId == "srv1:c1:m_old" })
             assertEquals(setOf("tt_keep", "tt_new"), state.pendingUpsertKeys.map { it.contentId }.toSet())
         }
 
@@ -124,5 +129,27 @@ class LibraryPreferencesImportTest {
             assertEquals(listOf("tt1"), prefs.getAllItems(profileId = 1).map { it.id })
             assertTrue(prefs.getAllItems(profileId = 2).isEmpty())
             assertEquals(listOf("tt2"), prefs.getSyncState(profileId = 2).pendingDeleteKeys.map { it.contentId })
+        }
+
+    @Test
+    fun `pruneServerItems removes only matching server refs in target profile without queuing pending deletes`() =
+        withPreferences { prefs, _ ->
+            prefs.addItem(saved("srv1:c_removed:m1", "movie", "Orphaned Movie"), profileId = 1)
+            prefs.addItem(saved("tt123456", "movie", "Keep Saved"), profileId = 2)
+            prefs.addItem(saved("srv1:c_active:m1", "movie", "Active Server Movie"), profileId = 2)
+            prefs.addItem(saved("srv1:c_removed:m2", "movie", "Removed Server Movie"), profileId = 2)
+
+            val removed = prefs.pruneServerItems(
+                predicate = { ref -> ref.connectionId == "c_removed" },
+                profileId = 2
+            )
+
+            assertEquals(1, removed)
+            assertEquals(listOf("srv1:c_removed:m1"), prefs.getAllItems(profileId = 1).map { it.id })
+            val state = prefs.getSyncState(profileId = 2)
+            assertEquals(setOf("tt123456", "srv1:c_active:m1"), state.items.map { it.id }.toSet())
+            assertTrue(state.pendingDeleteKeys.isEmpty())
+            assertFalse(state.pendingUpsertKeys.any { it.contentId == "srv1:c_removed:m2" })
+            assertTrue(state.pendingUpsertKeys.any { it.contentId == "tt123456" })
         }
 }

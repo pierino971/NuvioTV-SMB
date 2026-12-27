@@ -288,6 +288,34 @@ class SmbProvider internal constructor(
             .sortedBy { it.name.lowercase() }
     }
 
+    internal suspend fun listSubfolders(
+        connectionId: String,
+        relativePath: String,
+    ): List<SmbFileEntry> {
+        requireSupported()
+        val session = repository?.session(connectionId)
+            ?: throw ServerException(ServerFailure.AUTH_REQUIRED, "SMB session unavailable")
+        val location = SmbLocation.parse(session.connection.address).location
+        val credentials = SmbCredentials.decode(session.token)
+        return transport.listDirectory(location, credentials, normalizeSmbRelativePath(relativePath))
+            .filter { it.isDirectory && !SmbFilenameParser.isIgnoredDirectory(it.name) }
+            .sortedBy { it.name.lowercase() }
+    }
+
+    internal fun rewriteTokenWithLibraries(token: String, libraries: List<ServerLibrary>): String {
+        val credentials = SmbCredentials.decode(token)
+        val customFolders = libraries.map { library ->
+            SmbFolderConfig(
+                path = normalizeSmbRelativePath(library.id),
+                name = library.name,
+                kind = library.kind,
+                selected = library.selected,
+                browseOnly = library.browseOnly,
+            )
+        }.distinctBy { it.path.lowercase() }
+        return credentials.copy(customFolders = customFolders).encode()
+    }
+
     override suspend fun libraries(session: ServerSession): List<ServerLibrary> {
         requireSupported()
         val location = SmbLocation.parse(session.connection.address).location
@@ -1648,8 +1676,12 @@ class SmbProvider internal constructor(
             val latestConn = repo.connection(connectionId) ?: return@withLock
             val current = cachedIndexOrLoad(connectionId) ?: return@withLock
             val selectedIds = activeSelectedLibraryIds(latestConn)
-            val pruned = if (selectedIds != null && current.libraries.keys.any { it !in selectedIds }) {
-                current.copy(libraries = current.libraries.filterKeys { it in selectedIds }).also {
+            val selectedKindById = latestConn.selectedLibraries.associate { it.id to it.kind }
+            val keepLibrary: (String, SmbIndexedLibrary) -> Boolean = { id, lib ->
+                selectedIds == null || (id in selectedIds && (selectedKindById[id]?.let { it == lib.kind } ?: true))
+            }
+            val pruned = if (current.libraries.any { (id, lib) -> !keepLibrary(id, lib) }) {
+                current.copy(libraries = current.libraries.filter { (id, lib) -> keepLibrary(id, lib) }).also {
                     saveIndex(connectionId, it, selectedIds)
                     repo.notifyIndexUpdated()
                 }

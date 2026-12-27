@@ -554,11 +554,13 @@ func (b *Bridge) Snapshot() StatusSnapshot {
 func (b *Bridge) DialTailscaleOnly(ctx context.Context, network, address string) (net.Conn, error) {
 	b.mu.RLock()
 	srv := b.tsServer
+	peers := b.peers
 	b.mu.RUnlock()
 	if srv == nil {
 		return nil, errors.New("tailscale is not started")
 	}
-	return srv.Dial(ctx, network, address)
+	resolved := b.resolveAddressWithPeers(address, peers)
+	return srv.Dial(ctx, network, resolved)
 }
 
 func (b *Bridge) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
@@ -574,7 +576,8 @@ func (b *Bridge) DialContext(ctx context.Context, network, address string) (net.
 	b.mu.RUnlock()
 
 	if srv != nil && b.isTailscaleTarget(host, peers) {
-		return srv.Dial(ctx, network, address)
+		resolved := b.resolveAddressWithPeers(address, peers)
+		return srv.Dial(ctx, network, resolved)
 	}
 
 	directDialer := &net.Dialer{Timeout: 10 * time.Second}
@@ -583,15 +586,102 @@ func (b *Bridge) DialContext(ctx context.Context, network, address string) (net.
 		return conn, nil
 	}
 	if srv != nil && connected {
-		if tsConn, tsErr := srv.Dial(ctx, network, address); tsErr == nil {
+		resolved := b.resolveAddressWithPeers(address, peers)
+		if tsConn, tsErr := srv.Dial(ctx, network, resolved); tsErr == nil {
 			return tsConn, nil
 		}
 	}
 	return nil, directErr
 }
 
+func normalizeTailscalePeerName(name string) string {
+	s := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(strings.Trim(name, "[]"))), ".")
+	s = strings.TrimSuffix(s, ".local")
+	s = strings.TrimSuffix(s, ".")
+	if s == "" {
+		return ""
+	}
+	var out strings.Builder
+	prevSep := false
+	for _, r := range s {
+		if r == ' ' || r == '\t' || r == '_' || r == '-' {
+			if out.Len() > 0 && !prevSep {
+				out.WriteByte('-')
+				prevSep = true
+			}
+		} else {
+			out.WriteRune(r)
+			prevSep = false
+		}
+	}
+	return strings.Trim(out.String(), "-")
+}
+
+func matchesPeerName(p PeerInfo, trimmed string) bool {
+	if trimmed == "" {
+		return false
+	}
+	peerDNS := strings.TrimSuffix(strings.TrimSpace(p.DNSName), ".")
+	peerShortDNS := peerDNS
+	if dot := strings.IndexByte(peerDNS, '.'); dot >= 0 {
+		peerShortDNS = peerDNS[:dot]
+	}
+	if strings.EqualFold(p.TailscaleIP, trimmed) ||
+		strings.EqualFold(p.HostName, trimmed) ||
+		(peerDNS != "" && strings.EqualFold(peerDNS, trimmed)) ||
+		(peerShortDNS != "" && strings.EqualFold(peerShortDNS, trimmed)) {
+		return true
+	}
+	if _, err := netip.ParseAddr(trimmed); err == nil {
+		return false
+	}
+	normHost := normalizeTailscalePeerName(trimmed)
+	if normHost == "" {
+		return false
+	}
+	normPeerHost := normalizeTailscalePeerName(p.HostName)
+	normPeerShortDNS := normalizeTailscalePeerName(peerShortDNS)
+	return (normPeerHost != "" && normPeerHost == normHost) ||
+		(normPeerShortDNS != "" && normPeerShortDNS == normHost)
+}
+
+func resolveTailscalePeerIP(host string, peers []PeerInfo) string {
+	trimmed := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(strings.Trim(host, "[]"))), ".")
+	if trimmed == "" {
+		return ""
+	}
+	if _, err := netip.ParseAddr(trimmed); err == nil {
+		return ""
+	}
+	var fallback string
+	for _, p := range peers {
+		ip := strings.TrimSpace(p.TailscaleIP)
+		if ip == "" || !matchesPeerName(p, trimmed) {
+			continue
+		}
+		if p.Online {
+			return ip
+		}
+		if fallback == "" {
+			fallback = ip
+		}
+	}
+	return fallback
+}
+
+func (b *Bridge) resolveAddressWithPeers(address string, peers []PeerInfo) string {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return address
+	}
+	if ip := resolveTailscalePeerIP(host, peers); ip != "" {
+		return net.JoinHostPort(ip, port)
+	}
+	return address
+}
+
 func (b *Bridge) isTailscaleTarget(host string, peers []PeerInfo) bool {
-	trimmed := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	trimmed := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(strings.Trim(host, "[]"))), ".")
 	if trimmed == "" {
 		return false
 	}
@@ -607,9 +697,7 @@ func (b *Bridge) isTailscaleTarget(host string, peers []PeerInfo) bool {
 		}
 	}
 	for _, p := range peers {
-		if strings.EqualFold(p.TailscaleIP, trimmed) ||
-			strings.EqualFold(p.HostName, trimmed) ||
-			strings.EqualFold(strings.TrimSuffix(p.DNSName, "."), trimmed) {
+		if matchesPeerName(p, trimmed) {
 			return true
 		}
 		if addrErr == nil {

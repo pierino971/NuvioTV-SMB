@@ -51,6 +51,38 @@ data class TailscaleUiState(
 }
 
 private val IPV4_TAILSCALE_REGEX = Regex("""^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$""")
+private val PEER_NAME_SEPARATOR_REGEX = Regex("""[\s_-]+""")
+
+internal fun normalizeTailscalePeerName(name: String): String =
+    name.trim()
+        .removePrefix("[")
+        .removeSuffix("]")
+        .trimEnd('.')
+        .lowercase()
+        .removeSuffix(".local")
+        .trimEnd('.')
+        .replace(PEER_NAME_SEPARATOR_REGEX, "-")
+        .trim('-')
+
+private fun matchesTailscalePeerName(peer: TailscalePeer, cleanedHost: String): Boolean {
+    if (cleanedHost.isEmpty()) return false
+    val peerDns = peer.dnsName.trim().trimEnd('.')
+    val peerShortDns = peerDns.substringBefore('.')
+    if (peer.tailscaleIp.equals(cleanedHost, ignoreCase = true) ||
+        peer.hostName.equals(cleanedHost, ignoreCase = true) ||
+        (peerDns.isNotEmpty() && peerDns.equals(cleanedHost, ignoreCase = true)) ||
+        (peerShortDns.isNotEmpty() && peerShortDns.equals(cleanedHost, ignoreCase = true))
+    ) {
+        return true
+    }
+    if (IPV4_TAILSCALE_REGEX.matches(cleanedHost) || cleanedHost.contains(':')) return false
+    val normalizedHost = normalizeTailscalePeerName(cleanedHost)
+    if (normalizedHost.isEmpty()) return false
+    val normalizedPeerHost = normalizeTailscalePeerName(peer.hostName)
+    val normalizedPeerShortDns = normalizeTailscalePeerName(peerShortDns)
+    return (normalizedPeerHost.isNotEmpty() && normalizedPeerHost == normalizedHost) ||
+        (normalizedPeerShortDns.isNotEmpty() && normalizedPeerShortDns == normalizedHost)
+}
 
 fun isTailscaleHost(
     host: String,
@@ -74,12 +106,7 @@ fun isTailscaleHost(
     }
 
     return knownPeers.any { peer ->
-        val peerDns = peer.dnsName.trim().trimEnd('.')
-        val peerShortDns = peerDns.substringBefore('.')
-        peer.tailscaleIp.equals(cleaned, ignoreCase = true) ||
-            peer.hostName.equals(cleaned, ignoreCase = true) ||
-            (peerDns.isNotEmpty() && peerDns.equals(cleaned, ignoreCase = true)) ||
-            (peerShortDns.isNotEmpty() && peerShortDns.equals(cleaned, ignoreCase = true)) ||
+        matchesTailscalePeerName(peer, cleaned) ||
             peer.routes.any { cidr ->
                 val prefixLen = cidr.substringAfter('/', "").trim().toIntOrNull() ?: 0
                 prefixLen > 0 && ipMatchesCidr(cleaned, cidr)
@@ -106,14 +133,7 @@ fun isTailscaleOverlayHost(
             return true
         }
     }
-    return knownPeers.any { peer ->
-        val peerDns = peer.dnsName.trim().trimEnd('.')
-        val peerShortDns = peerDns.substringBefore('.')
-        peer.tailscaleIp.equals(cleaned, ignoreCase = true) ||
-            peer.hostName.equals(cleaned, ignoreCase = true) ||
-            (peerDns.isNotEmpty() && peerDns.equals(cleaned, ignoreCase = true)) ||
-            (peerShortDns.isNotEmpty() && peerShortDns.equals(cleaned, ignoreCase = true))
-    }
+    return knownPeers.any { peer -> matchesTailscalePeerName(peer, cleaned) }
 }
 
 internal fun ipMatchesCidr(ip: String, cidr: String): Boolean {
@@ -222,13 +242,7 @@ fun resolveTailscalePeerIp(
         .lowercase()
     if (cleaned.isEmpty()) return null
     if (IPV4_TAILSCALE_REGEX.matches(cleaned) || cleaned.contains(':')) return null
-    val matching = knownPeers.filter { peer ->
-        val peerDns = peer.dnsName.trim().trimEnd('.')
-        val peerShortDns = peerDns.substringBefore('.')
-        peer.hostName.equals(cleaned, ignoreCase = true) ||
-            (peerDns.isNotEmpty() && peerDns.equals(cleaned, ignoreCase = true)) ||
-            (peerShortDns.isNotEmpty() && peerShortDns.equals(cleaned, ignoreCase = true))
-    }
+    val matching = knownPeers.filter { peer -> matchesTailscalePeerName(peer, cleaned) }
     val chosen = matching.firstOrNull { it.online && it.tailscaleIp.isNotBlank() }
         ?: matching.firstOrNull { it.tailscaleIp.isNotBlank() }
     return chosen?.tailscaleIp?.trim()?.takeIf { it.isNotEmpty() }

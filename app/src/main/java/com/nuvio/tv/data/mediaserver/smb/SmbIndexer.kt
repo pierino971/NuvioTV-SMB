@@ -312,7 +312,7 @@ internal class SmbIndexer(
         }
 
         val parsedVideos = scannedVideos.map { video ->
-            video to SmbFilenameParser.parseMediaFile(video.relativeToLibrary, library.kind)
+            video to SmbFilenameParser.parseMediaFile(video.relativeToLibrary, library.kind, library.name)
         }
         // A directory is a dedicated single-movie folder if all movie videos in it belong to the same movie title
         // (e.g., 1 video or multi-version copies of the same film). Flat multi-movie folders must NOT share movie.nfo or folder.jpg.
@@ -346,16 +346,17 @@ internal class SmbIndexer(
             )
 
             if (parsed.isEpisode && parsed.season != null && parsed.episode != null) {
-                val showDir = if (SmbFilenameParser.parseSeasonFolderNumber(parentDir.substringAfterLast('/')) != null) {
-                    grandParentDir
-                } else {
-                    parentDir
-                }
+                val showDir = SmbFilenameParser.resolveShowDirRelativePath(parentDir)
                 val showNfo = directoryNfoCache["show:$showDir"] ?: directoryNfoCache["show:$parentDir"]
                 val effectiveTitle = showNfo?.title
                     ?.let(SmbFilenameParser::stripSeasonMarkersFromShowTitle)
                     ?.ifBlank { null }
-                    ?: SmbFilenameParser.stripSeasonMarkersFromShowTitle(parsed.title)
+                    ?: SmbFilenameParser.stripSeasonMarkersFromShowTitle(parsed.title).ifBlank { null }
+                    ?: library.name.takeUnless(SmbFilenameParser::isGenericLibraryDir)
+                        ?.let(SmbFilenameParser::stripSeasonMarkersFromShowTitle)
+                        ?.ifBlank { null }
+                    ?: parsed.title.takeUnless { it.isBlank() || SmbFilenameParser.isSeasonOnlyLabel(it) }
+                    ?: "Unknown Series"
                 val effectiveYear = showNfo?.year ?: parsed.year
                 val effectiveIds = (showNfo?.externalIds ?: SmbExternalIds()).mergeMissing(parsed.externalIds)
                 val seriesKey = buildSeriesGroupKey(effectiveIds, effectiveTitle, effectiveYear)
@@ -399,7 +400,10 @@ internal class SmbIndexer(
             } else {
                 val isDedicatedFolder = parentDir in dedicatedMovieDirs
                 val movieNfo = video.fileNfo ?: if (isDedicatedFolder) directoryNfoCache["movie:$parentDir"] else null
-                val effectiveTitle = movieNfo?.title ?: parsed.title
+                val effectiveTitle = movieNfo?.title?.takeUnless(SmbFilenameParser::isSeasonOnlyLabel)
+                    ?: parsed.title.takeUnless { it.isBlank() || SmbFilenameParser.isSeasonOnlyLabel(it) }
+                    ?: library.name.takeUnless { SmbFilenameParser.isGenericLibraryDir(it) || SmbFilenameParser.isSeasonOnlyLabel(it) }
+                    ?: "Unknown"
                 val effectiveYear = movieNfo?.year ?: parsed.year
                 val effectiveIds = (movieNfo?.externalIds ?: SmbExternalIds()).mergeMissing(parsed.externalIds)
                 val movieKey = buildMovieGroupKey(effectiveIds, effectiveTitle, effectiveYear)
@@ -758,8 +762,13 @@ internal class SmbIndexer(
     }
 
     private fun hasStaleSeasonTitledItem(library: SmbIndexedLibrary): Boolean =
-        library.series.any { SmbFilenameParser.parseSeasonFolderNumber(it.parsedTitle) != null } ||
-            library.movies.any { SmbFilenameParser.parseSeasonFolderNumber(it.parsedTitle) != null }
+        library.series.any {
+            SmbFilenameParser.isSeasonOnlyLabel(it.parsedTitle) ||
+                it.metadata.title?.let(SmbFilenameParser::isSeasonOnlyLabel) == true
+        } || library.movies.any {
+            SmbFilenameParser.isSeasonOnlyLabel(it.parsedTitle) ||
+                it.metadata.title?.let(SmbFilenameParser::isSeasonOnlyLabel) == true
+        }
 
     private fun externalIdsConflict(a: SmbExternalIds, b: SmbExternalIds): Boolean =
         (a.tmdb != null && b.tmdb != null && a.tmdb != b.tmdb) ||
@@ -779,7 +788,7 @@ internal class SmbIndexer(
         isSeries: Boolean,
     ): Boolean {
         if (externalIdsConflict(accIds, candidateIds)) return false
-        if (SmbFilenameParser.parseSeasonFolderNumber(candidateTitle) != null) return false
+        if (SmbFilenameParser.isSeasonOnlyLabel(candidateTitle)) return false
         if (externalIdsMatch(accIds, candidateIds)) return true
         // Allow absorbed merged movies/series (different parsedTitle resolved to the same TMDB ID)
         // to reuse cached TMDB metadata on incremental scans, while rejecting stale season-titled

@@ -297,6 +297,24 @@ class ServerRepository(
         }
     }
 
+    fun updateConnectionAndToken(
+        connectionId: String,
+        transform: (ServerConnection, String?) -> Pair<ServerConnection, String?>
+    ) {
+        ensureLoaded()
+        val current = mutableState.value.connections.firstOrNull { it.id == connectionId } ?: return
+        val currentTokens = synchronized(lock) { tokens }
+        val currentToken = currentTokens[current.credentialRef]
+        val (updatedConnection, updatedToken) = transform(current, currentToken)
+        val connections = mutableState.value.connections.map { if (it.id == connectionId) updatedConnection else it }
+        val nextTokens = if (updatedToken != null && updatedToken != currentToken) {
+            currentTokens + (updatedConnection.credentialRef to updatedToken)
+        } else {
+            currentTokens
+        }
+        save(connections, nextTokens)
+    }
+
     fun setCatalogMetadata(connectionId: String, enabled: Boolean) {
         updateConnection(connectionId) { it.copy(useCatalogMetadata = enabled) }
     }

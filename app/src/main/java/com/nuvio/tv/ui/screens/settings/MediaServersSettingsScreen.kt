@@ -35,6 +35,7 @@ import com.nuvio.tv.data.mediaserver.ServerConnection
 import com.nuvio.tv.data.mediaserver.ServerFailure
 import com.nuvio.tv.data.mediaserver.plex.PlexProvider
 import com.nuvio.tv.data.mediaserver.silo.SiloProvider
+import com.nuvio.tv.data.mediaserver.smb.SmbLocation
 import com.nuvio.tv.data.mediaserver.smb.SmbProvider
 import com.nuvio.tv.data.mediaserver.tailscale.TailscaleRepository
 import com.nuvio.tv.ui.theme.NuvioTheme
@@ -82,12 +83,14 @@ internal fun MediaServersSettingsContent(
                         }
                     }
                     items(connections, key = { "server_${it.id}" }) { connection ->
+                        val status = connection.statusText(
+                            providerName = viewModel.provider(connection)?.displayName ?: connection.providerId,
+                            failure = uiState.failures[connection.id]
+                        )
+                        val folderSummary = connection.folderSummary()
                         SettingsActionRow(
                             title = connection.name,
-                            subtitle = connection.statusText(
-                                providerName = viewModel.provider(connection)?.displayName ?: connection.providerId,
-                                failure = uiState.failures[connection.id]
-                            ),
+                            subtitle = listOfNotNull(folderSummary, status).joinToString(" · "),
                             onClick = { onOpenServer(connection.id) },
                             leadingIcon = Icons.Default.Dns,
                             modifier = if (connection == connections.first()) focusModifier else Modifier
@@ -168,6 +171,52 @@ internal fun ServerSectionLabel(text: String) {
         color = NuvioTheme.colors.TextPrimary,
         modifier = Modifier.padding(start = NuvioTheme.spacing.sm, top = NuvioTheme.spacing.sm)
     )
+}
+
+internal fun ServerConnection.folderSummary(): String? {
+    val activeLibraries = libraries.filter { it.selected || it.browseOnly }.ifEmpty { libraries }
+    if (providerId == SmbProvider.ID) {
+        val location = runCatching { SmbLocation.parse(address).location }.getOrNull()
+        val sharePath = location?.let { loc ->
+            if (loc.basePath.isNotEmpty()) "${loc.share}/${loc.basePath}" else loc.share
+        }
+        val folderLabels = activeLibraries.mapNotNull { lib ->
+            val trimmedId = lib.id.trim()
+            val trimmedName = lib.name.trim()
+            when {
+                trimmedId.isEmpty() -> {
+                    val redundant = location != null && (
+                        trimmedName.equals(location.share, ignoreCase = true) ||
+                            (location.basePath.isNotEmpty() &&
+                                trimmedName.equals(location.basePath.substringAfterLast('/'), ignoreCase = true))
+                        )
+                    trimmedName.takeIf { it.isNotEmpty() && !redundant }
+                }
+                '/' in trimmedId -> trimmedId
+                else -> trimmedName.ifEmpty { trimmedId }
+            }
+        }.distinct()
+        val formattedFolders = formatFolderLabels(folderLabels)
+        return when {
+            sharePath != null && formattedFolders != null -> "$sharePath ($formattedFolders)"
+            sharePath != null -> sharePath
+            else -> formattedFolders
+        }
+    }
+    val libraryLabels = activeLibraries
+        .map { it.name.trim() }
+        .filter { it.isNotEmpty() }
+        .distinct()
+    return formatFolderLabels(libraryLabels)
+}
+
+private fun formatFolderLabels(labels: List<String>, maxShown: Int = 3): String? {
+    if (labels.isEmpty()) return null
+    return if (labels.size > maxShown) {
+        "${labels.take(maxShown).joinToString(", ")} +${labels.size - maxShown}"
+    } else {
+        labels.joinToString(", ")
+    }
 }
 
 @Composable

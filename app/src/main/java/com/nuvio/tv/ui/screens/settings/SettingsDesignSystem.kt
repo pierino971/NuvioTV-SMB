@@ -833,6 +833,7 @@ internal fun SettingsActionRow(
     modifier: Modifier = Modifier,
     onFocused: () -> Unit = {},
     enabled: Boolean = true,
+    allowFocusWhenDisabled: Boolean = false,
     trailingIcon: ImageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
     titleTrailingIcon: ImageVector? = null,
     titleTrailingIconTint: Color = NuvioTheme.colors.TextPrimary,
@@ -849,7 +850,7 @@ internal fun SettingsActionRow(
         modifier = modifier
             .padding(top = NuvioTheme.spacing.xxs, bottom = NuvioTheme.spacing.xxs)
             .fillMaxWidth()
-            .focusProperties { canFocus = enabled }
+            .focusProperties { canFocus = enabled || allowFocusWhenDisabled }
             .semantics {
                 if (!enabled) disabled()
                 role = Role.Button

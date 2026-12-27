@@ -13,12 +13,12 @@ internal class TailscaleAwareSocketFactory(
     private val socksEndpointProvider: () -> Pair<Int, String>? = { TailscaleRepository.activeSocksEndpoint() },
     private val isTailscaleHost: (String) -> Boolean = { TailscaleRepository.isTailscaleHost(it) },
     private val directConnectTimeoutMs: Int = 10_000,
-    private val socksConnectTimeoutMs: Int = 15_000,
+    private val socksConnectTimeoutMs: Int = 22_000,
     private val awaitSocksEndpoint: ((String, Long) -> Pair<Int, String>?)? = { host, timeoutMs ->
         runBlocking { TailscaleRepository.awaitSocksEndpoint(host, timeoutMs) }
     },
     private val peerIpResolver: (String) -> String? = { TailscaleRepository.resolvePeerIp(it) },
-    private val startupWaitTimeoutMs: Long = 8_000L,
+    private val startupWaitTimeoutMs: Long = 15_000L,
     private val isOverlayHost: (String) -> Boolean = { TailscaleRepository.isTailscaleOverlayHost(it) }
 ) : SocketFactory() {
 

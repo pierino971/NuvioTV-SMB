@@ -46,7 +46,8 @@ class SiloSignInFlow(
     private val repository: ServerRepository,
     private val scope: CoroutineScope,
     private val cleanup: CoroutineScope = scope,
-    private val clock: () -> Long = System::currentTimeMillis
+    private val clock: () -> Long = System::currentTimeMillis,
+    private val onConnectionSaved: (ServerConnection) -> Unit = {}
 ) {
     private val mutableState = MutableStateFlow(SiloSignInState())
     val state: StateFlow<SiloSignInState> = mutableState.asStateFlow()
@@ -302,6 +303,7 @@ class SiloSignInFlow(
         }
         tokens = null
         mutableState.value = SiloSignInState()
+        onConnectionSaved(connection)
         onConnected(connection)
     }
 

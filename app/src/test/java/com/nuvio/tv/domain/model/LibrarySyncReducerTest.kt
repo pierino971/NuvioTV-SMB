@@ -356,6 +356,108 @@ class LibrarySyncReducerTest {
         assertEquals(listOf("old-server"), result.items.map { it.id })
     }
 
+    @Test
+    fun upsertLocalBatchUpdatesSingleRevisionAndExcludesServerIdsFromPendingUpserts() {
+        val serverId = ServerItemRef("c1", "m1").encode()
+        val staleServerKey = LibrarySyncKey(contentId = serverId, contentType = "movie")
+        val state = LibrarySyncState(
+            items = listOf(
+                libraryItem("existing", addedAt = 10L, status = TrackingListStatus.COMPLETED, statusUpdatedAt = 5L),
+                libraryItem(serverId, addedAt = 15L)
+            ),
+            pendingUpsertKeys = listOf(staleServerKey),
+            pendingDeleteKeys = listOf(LibrarySyncKey(contentId = "revived", contentType = "movie")),
+            mutationRevision = 3L
+        )
+
+        val result = LibrarySyncReducer.upsertLocalBatch(
+            state = state,
+            itemsToUpsert = listOf(
+                libraryItem("   ", addedAt = 1L),
+                libraryItem("existing", addedAt = 0L, logo = "new-logo"),
+                libraryItem("revived", addedAt = 0L),
+                libraryItem(serverId, addedAt = 0L, logo = "srv-logo"),
+                libraryItem(ServerItemRef("c1", "m2").encode(), addedAt = 20L)
+            ),
+            nowEpochMs = 99L
+        )
+
+        assertEquals(4L, result.mutationRevision)
+        assertEquals(
+            setOf("existing", "revived", serverId, ServerItemRef("c1", "m2").encode()),
+            result.items.map { it.id }.toSet()
+        )
+        val existing = result.items.first { it.id == "existing" }
+        assertEquals(99L, existing.addedAt)
+        assertEquals("new-logo", existing.logo)
+        assertEquals(TrackingListStatus.COMPLETED, existing.status)
+        assertEquals(5L, existing.statusUpdatedAt)
+        assertEquals(setOf("existing", "revived"), result.pendingUpsertKeys.map { it.contentId }.toSet())
+        assertTrue(result.pendingDeleteKeys.isEmpty())
+    }
+
+    @Test
+    fun upsertLocalBatchWithOnlyBlanksDoesNotBumpRevision() {
+        val state = LibrarySyncReducer.sanitize(LibrarySyncState(mutationRevision = 2L))
+        val result = LibrarySyncReducer.upsertLocalBatch(
+            state = state,
+            itemsToUpsert = listOf(libraryItem("  ")),
+            nowEpochMs = 50L
+        )
+
+        assertEquals(state, result)
+    }
+
+    @Test
+    fun deleteLocalBatchUpdatesSingleRevisionAndExcludesServerIdsFromPendingDeletes() {
+        val serverId1 = ServerItemRef("c1", "m1").encode()
+        val serverId2 = ServerItemRef("c1", "m2").encode()
+        val state = LibrarySyncState(
+            items = listOf(
+                libraryItem("regular"),
+                libraryItem("keep"),
+                libraryItem(serverId1),
+                libraryItem(serverId2)
+            ),
+            pendingUpsertKeys = listOf(
+                LibrarySyncKey("regular", "movie"),
+                LibrarySyncKey(serverId1, "movie")
+            ),
+            mutationRevision = 7L
+        )
+
+        val result = LibrarySyncReducer.deleteLocalBatch(
+            state = state,
+            keys = listOf(
+                LibrarySyncKey("missing", "movie"),
+                LibrarySyncKey("regular", "movie"),
+                LibrarySyncKey(serverId1, "movie"),
+                LibrarySyncKey(serverId2, "movie")
+            )
+        )
+
+        assertEquals(8L, result.mutationRevision)
+        assertEquals(listOf("keep"), result.items.map { it.id })
+        assertTrue(result.pendingUpsertKeys.isEmpty())
+        assertEquals(listOf("regular"), result.pendingDeleteKeys.map { it.contentId })
+    }
+
+    @Test
+    fun deleteLocalBatchWithMissingKeysDoesNotBumpRevision() {
+        val state = LibrarySyncReducer.sanitize(
+            LibrarySyncState(
+                items = listOf(libraryItem("keep")),
+                mutationRevision = 4L
+            )
+        )
+        val result = LibrarySyncReducer.deleteLocalBatch(
+            state = state,
+            keys = listOf(LibrarySyncKey("missing", "movie"), LibrarySyncKey(" ", "movie"))
+        )
+
+        assertEquals(state, result)
+    }
+
     private fun libraryItem(
         id: String,
         addedAt: Long = 1L,

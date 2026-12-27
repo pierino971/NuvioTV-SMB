@@ -88,10 +88,18 @@ internal fun UpdateChannelSettings(
 
     SettingsActionRow(
         title = stringResource(R.string.about_check_updates),
-        subtitle = stringResource(R.string.about_check_updates_subtitle),
+        subtitle = if (state.isChecking) {
+            stringResource(R.string.update_checking)
+        } else {
+            stringResource(R.string.about_check_updates_subtitle)
+        },
         trailingIcon = Icons.AutoMirrored.Filled.OpenInNew,
+        enabled = !state.isChecking,
+        allowFocusWhenDisabled = true,
         onClick = {
-            viewModel.checkForUpdates(force = true, showNoUpdateFeedback = true)
+            if (!state.isChecking) {
+                viewModel.checkForUpdates(force = true, showNoUpdateFeedback = true)
+            }
         }
     )
 

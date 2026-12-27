@@ -128,6 +128,7 @@ func (b *Bridge) handleSocks5Conn(client net.Conn) {
 	upstream, err := b.DialTailscaleOnly(ctx, "tcp", target)
 	cancel()
 	if err != nil {
+		b.appendLog("socks5 dial %s failed: %v", target, err)
 		_, _ = client.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
 	}

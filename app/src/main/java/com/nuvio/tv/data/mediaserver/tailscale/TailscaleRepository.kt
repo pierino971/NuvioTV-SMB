@@ -181,6 +181,14 @@ object TailscaleRepository {
     fun resolvePeerIp(host: String): String? =
         resolveTailscalePeerIp(host, _uiState.value.peers)
 
+    fun refreshStatus() {
+        val bridgeClient = client ?: return
+        scope.launch {
+            runCatching { bridgeClient.status() }
+                .onSuccess(::applySnapshot)
+        }
+    }
+
     private suspend fun ensureClient(): TailscaleBridgeClient {
         val endpoint = TailscalePlatformBridge.ensureStarted()
         val existing = client
@@ -199,7 +207,14 @@ object TailscaleRepository {
                 val bridgeClient = client ?: break
                 runCatching { bridgeClient.status() }
                     .onSuccess(::applySnapshot)
-                delay(if (_uiState.value.state == TailscaleConnectionState.CONNECTED) 15_000L else 2_000L)
+                val current = _uiState.value
+                delay(
+                    if (current.state == TailscaleConnectionState.CONNECTED && current.peers.isNotEmpty()) {
+                        15_000L
+                    } else {
+                        2_000L
+                    }
+                )
             }
         }
     }

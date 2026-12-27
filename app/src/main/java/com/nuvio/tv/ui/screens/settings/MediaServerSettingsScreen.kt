@@ -9,11 +9,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Lock
@@ -24,6 +26,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -38,11 +41,15 @@ import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import com.nuvio.tv.R
 import com.nuvio.tv.data.mediaserver.ServerCapability
+import com.nuvio.tv.data.mediaserver.ServerLibrary
 import com.nuvio.tv.data.mediaserver.messageRes
+import com.nuvio.tv.data.mediaserver.smb.SmbFolderConfig
 import com.nuvio.tv.data.mediaserver.smb.SmbProvider
 import com.nuvio.tv.data.mediaserver.supports
 import com.nuvio.tv.ui.components.NuvioDialog
 import com.nuvio.tv.ui.theme.NuvioTheme
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 
 @Composable
 internal fun MediaServerSettingsContent(
@@ -63,6 +70,7 @@ internal fun MediaServerSettingsContent(
         return
     }
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val provider = viewModel.provider(connection)
     val isSmb = connection.providerId == SmbProvider.ID
     val activeProgress = smbProgress[connection.id]
@@ -70,11 +78,19 @@ internal fun MediaServerSettingsContent(
     val providerName = provider?.displayName ?: connection.providerId
     var signIn by remember { mutableStateOf<ServerSignInRequest?>(null) }
     var confirmRemove by remember { mutableStateOf(false) }
+    var editingKindLibrary by remember { mutableStateOf<ServerLibrary?>(null) }
+    var loadingSubfolders by remember { mutableStateOf(false) }
+    var subfolderEditorState by remember { mutableStateOf<Pair<ServerLibrary, List<SmbFolderConfig>>?>(null) }
 
+    val folderSummary = connection.folderSummary()
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
         SettingsDetailHeader(
             title = connection.name,
-            subtitle = "${connection.statusText(providerName, uiState.failures[connection.id])} · ${connection.address}"
+            subtitle = listOfNotNull(
+                folderSummary,
+                connection.statusText(providerName, uiState.failures[connection.id]),
+                connection.address
+            ).joinToString(" · ")
         )
         SettingsGroupCard(
             modifier = Modifier
@@ -139,7 +155,10 @@ internal fun MediaServerSettingsContent(
                                 title = library.name,
                                 subtitle = when {
                                     library.browseOnly -> "Browse-Only (Bookshelf) — excluded from index"
-                                    isSmb -> "Indexed folder (${library.kind.name})"
+                                    isSmb -> buildString {
+                                        append("Indexed folder · ${library.kind.smbShortLabel()}")
+                                        if (library.id.isNotBlank()) append(" · ${library.id}")
+                                    }
                                     else -> null
                                 },
                                 checked = if (library.browseOnly) false else library.selected,
@@ -147,6 +166,40 @@ internal fun MediaServerSettingsContent(
                                 onToggle = { viewModel.setLibrarySelected(connection.id, library.id, !library.selected) }
                             )
                             if (isSmb) {
+                                if (!library.browseOnly) {
+                                    SettingsActionRow(
+                                        title = "${library.name}: Content Type",
+                                        subtitle = "Choose whether this folder holds films, TV series, or both",
+                                        value = library.kind.smbDisplayLabel(),
+                                        enabled = connection.enabled,
+                                        onClick = { editingKindLibrary = library }
+                                    )
+                                }
+                                SettingsActionRow(
+                                    title = "${library.name}: Configure Subfolders",
+                                    subtitle = "Split a mixed folder into subfolders (Movies / TV Series / Browse-Only)",
+                                    leadingIcon = Icons.Default.FolderOpen,
+                                    enabled = connection.enabled && !loadingSubfolders,
+                                    onClick = {
+                                        scope.launch {
+                                            loadingSubfolders = true
+                                            try {
+                                                val entries = viewModel.listSmbSubfolders(connection.id, library.id)
+                                                if (entries.isEmpty()) {
+                                                    Toast.makeText(context, "No subfolders found in ${library.name}", Toast.LENGTH_SHORT).show()
+                                                } else {
+                                                    subfolderEditorState = library to entries.toSmbFolderConfigs()
+                                                }
+                                            } catch (cancelled: CancellationException) {
+                                                throw cancelled
+                                            } catch (err: Throwable) {
+                                                Toast.makeText(context, err.message ?: "Unable to list subfolders", Toast.LENGTH_SHORT).show()
+                                            } finally {
+                                                loadingSubfolders = false
+                                            }
+                                        }
+                                    }
+                                )
                                 SettingsToggleRow(
                                     title = "${library.name}: Browse-Only (Bookshelf)",
                                     subtitle = "Skip scanning & TMDB; open directly in folder browser",
@@ -277,6 +330,41 @@ internal fun MediaServerSettingsContent(
         )
     }
 
+    editingKindLibrary?.let { library ->
+        SmbMediaKindDialog(
+            title = "Content Type: ${library.name}",
+            selectedKind = library.kind,
+            onKindSelected = { kind ->
+                viewModel.setLibraryKind(connection.id, library.id, kind)
+                editingKindLibrary = null
+                Toast.makeText(
+                    context,
+                    "${library.name} set to ${kind.smbShortLabel()}. Rescan to rebuild index.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            },
+            onDismiss = { editingKindLibrary = null }
+        )
+    }
+
+    subfolderEditorState?.let { (parentLibrary, initialSubfolders) ->
+        SmbSubfoldersDialog(
+            parentLibrary = parentLibrary,
+            initialFolders = initialSubfolders,
+            onLoadSubfolders = { relativePath -> viewModel.listSmbSubfolders(connection.id, relativePath) },
+            onApply = { configured ->
+                viewModel.replaceSmbLibraryWithSubfolders(connection.id, parentLibrary.id, configured)
+                subfolderEditorState = null
+                Toast.makeText(
+                    context,
+                    "Subfolders updated. Rescan SMB Library to index them.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            },
+            onDismiss = { subfolderEditorState = null }
+        )
+    }
+
     if (confirmRemove) {
         NuvioDialog(
             onDismiss = { confirmRemove = false },
@@ -298,5 +386,139 @@ internal fun MediaServerSettingsContent(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun SmbSubfoldersDialog(
+    parentLibrary: ServerLibrary,
+    initialFolders: List<SmbFolderConfig>,
+    onLoadSubfolders: suspend (String) -> List<com.nuvio.tv.data.mediaserver.smb.SmbFileEntry>,
+    onApply: (List<SmbFolderConfig>) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var folders by remember(parentLibrary.id) { mutableStateOf(initialFolders) }
+    var splitHistory by remember(parentLibrary.id) { mutableStateOf<List<SmbFolderConfig>>(emptyList()) }
+    var editingKindPath by remember(parentLibrary.id) { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    NuvioDialog(
+        onDismiss = { if (!busy) onDismiss() },
+        title = "Subfolders: ${parentLibrary.name}",
+        subtitle = "Set each subfolder as Movies, TV Series, Mixed, or Browse-Only.",
+        width = 740.dp
+    ) {
+        Box(modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp)) {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (splitHistory.isNotEmpty()) {
+                    val parentToRestore = splitHistory.last()
+                    item(key = "restore_${parentToRestore.path}") {
+                        SettingsActionRow(
+                            title = "Restore parent folder: ${parentToRestore.name}",
+                            subtitle = "Merge subfolders back into ${parentToRestore.path.ifBlank { "/" }}",
+                            leadingIcon = Icons.AutoMirrored.Filled.Undo,
+                            enabled = !busy,
+                            onClick = {
+                                folders = restoreSplitParent(folders, parentToRestore)
+                                splitHistory = dropRestoredSplitHistory(splitHistory, parentToRestore)
+                                error = null
+                            }
+                        )
+                    }
+                }
+                items(folders, key = { it.path.lowercase() }) { folder ->
+                    SmbFolderConfigCard(
+                        folder = folder,
+                        enabled = !busy,
+                        onToggleSelected = {
+                            folders = folders.map {
+                                if (it.path.equals(folder.path, ignoreCase = true)) {
+                                    it.copy(selected = !it.selected)
+                                } else {
+                                    it
+                                }
+                            }
+                        },
+                        onToggleBrowseOnly = {
+                            val nextBrowseOnly = !folder.browseOnly
+                            folders = folders.map {
+                                if (it.path.equals(folder.path, ignoreCase = true)) {
+                                    it.copy(
+                                        browseOnly = nextBrowseOnly,
+                                        selected = if (nextBrowseOnly) false else true
+                                    )
+                                } else {
+                                    it
+                                }
+                            }
+                        },
+                        onPickKind = { editingKindPath = folder.path },
+                        onExpandSubfolders = {
+                            scope.launch {
+                                busy = true
+                                error = null
+                                try {
+                                    val subEntries = onLoadSubfolders(folder.path)
+                                    if (subEntries.isEmpty()) {
+                                        error = "No subfolders found in ${folder.name}"
+                                    } else {
+                                        splitHistory = splitHistory + folder
+                                        folders = replaceFolderWithSubfolders(folders, folder.path, subEntries.toSmbFolderConfigs())
+                                    }
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (err: Throwable) {
+                                    error = err.message ?: "Unable to list subfolders in ${folder.name}"
+                                } finally {
+                                    busy = false
+                                }
+                            }
+                        }
+                    )
+                }
+            }
+        }
+
+        error?.let { msg ->
+            Text(
+                text = msg,
+                style = MaterialTheme.typography.bodySmall,
+                color = NuvioTheme.colors.Error
+            )
+        }
+
+        SettingsDialogActionRow {
+            SettingsDialogActionButton(
+                text = stringResource(R.string.action_cancel),
+                enabled = !busy,
+                onClick = onDismiss
+            )
+            SettingsDialogActionButton(
+                text = "Apply Subfolders",
+                enabled = !busy && folders.isNotEmpty(),
+                primary = true,
+                onClick = { onApply(folders) }
+            )
+        }
+    }
+
+    val editingKindFolder = editingKindPath?.let { path ->
+        folders.firstOrNull { it.path.equals(path, ignoreCase = true) }
+    }
+    if (editingKindFolder != null) {
+        SmbMediaKindDialog(
+            title = "Content Type: ${editingKindFolder.name}",
+            selectedKind = editingKindFolder.kind,
+            onKindSelected = { kind ->
+                val targetPath = editingKindFolder.path
+                folders = folders.map {
+                    if (it.path.equals(targetPath, ignoreCase = true)) it.copy(kind = kind) else it
+                }
+                editingKindPath = null
+            },
+            onDismiss = { editingKindPath = null }
+        )
     }
 }

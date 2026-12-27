@@ -60,6 +60,23 @@ class ReleaseSelectorTest {
         assertEquals(listOf("1.1.0"), selected.map { it.tagName })
     }
 
+    @Test
+    fun `smb fork beta releases are selected on BETA and excluded on STABLE`() {
+        val releases = listOf(
+            release("v1.2.0-smb-beta2", prerelease = true),
+            release("v1.2.0-smb-beta1", prerelease = true)
+        )
+
+        assertEquals(
+            listOf("v1.2.0-smb-beta2", "v1.2.0-smb-beta1"),
+            ReleaseSelector.eligibleReleases(releases, UpdateChannel.BETA).map { it.tagName }
+        )
+        assertEquals(
+            emptyList<String>(),
+            ReleaseSelector.eligibleReleases(releases, UpdateChannel.STABLE).map { it.tagName }
+        )
+    }
+
     private fun release(
         tag: String,
         name: String = tag,

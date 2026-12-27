@@ -3,6 +3,7 @@ package com.nuvio.tv.updater
 import com.nuvio.tv.BuildConfig
 import com.nuvio.tv.data.remote.api.GitHubReleaseApi
 import com.nuvio.tv.updater.model.AppUpdate
+import kotlinx.coroutines.CancellationException
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -23,6 +24,9 @@ class UpdateRepository @Inject constructor(
                 UpdateChannel.STABLE -> {
                     val response = gitHubReleaseApi.getLatestRelease(owner = owner, repo = repo)
                     if (!response.isSuccessful) {
+                        if (response.code() == 404) {
+                            throw NoEligibleUpdateException(channel)
+                        }
                         error("GitHub API error: ${response.code()}")
                     }
                     listOf(response.body() ?: error("Empty GitHub release response"))
@@ -58,6 +62,8 @@ class UpdateRepository @Inject constructor(
                 assetUrl = asset.browserDownloadUrl,
                 assetSizeBytes = asset.size
             )
+        }.onFailure { error ->
+            if (error is CancellationException) throw error
         }
     }
 }

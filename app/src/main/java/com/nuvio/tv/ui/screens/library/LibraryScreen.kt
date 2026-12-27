@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -32,10 +33,14 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.focusable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BookmarkBorder
+import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MenuDefaults
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
@@ -95,6 +100,8 @@ import com.nuvio.tv.domain.model.LibraryListTab
 import com.nuvio.tv.domain.model.LibrarySourceMode
 import com.nuvio.tv.domain.model.PosterShape
 import com.nuvio.tv.data.local.PlayerPreference
+import com.nuvio.tv.data.mediaserver.smb.SmbIndexPhase
+import com.nuvio.tv.data.mediaserver.smb.SmbIndexProgress
 import com.nuvio.tv.ui.components.EmptyScreenState
 import com.nuvio.tv.ui.components.GridContentCard
 import com.nuvio.tv.ui.screens.detail.requestFocusAfterFrames
@@ -110,7 +117,6 @@ import com.nuvio.tv.ui.theme.NuvioTheme
 import com.nuvio.tv.ui.util.localizedContentType
 import com.nuvio.tv.ui.util.localizedGenreLabel
 import com.nuvio.tv.ui.util.restoreGridFocus
-import kotlinx.coroutines.delay
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.TextStyle
@@ -179,6 +185,11 @@ fun LibraryScreen(
     val servers by serversViewModel.servers.collectAsState()
     val serverShelves by serversViewModel.shelves.collectAsState()
     val browseFolders by serversViewModel.browseFolders.collectAsState()
+    val isUpdatingLibrary by serversViewModel.isUpdatingLibrary.collectAsState()
+    val isCleaningLibrary by serversViewModel.isCleaningLibrary.collectAsState()
+    val smbProgress by serversViewModel.smbProgress.collectAsState()
+    val activeSmbProgress = remember(smbProgress) { smbProgress.values.firstOrNull() }
+    var showCleanLibraryConfirm by remember { mutableStateOf(false) }
     val hasServers = servers.enabledConnections.isNotEmpty() || browseFolders.isNotEmpty()
     val viewModes = remember(hasServers) {
         LibraryViewMode.entries.filter { it != LibraryViewMode.Servers || hasServers }
@@ -188,6 +199,7 @@ fun LibraryScreen(
     var pendingCloudPlayback by remember { mutableStateOf<CloudLibraryPlaybackInfo?>(null) }
     var showCloudPlayerChoice by remember { mutableStateOf(false) }
     val primaryFocusRequester = remember { FocusRequester() }
+    val maintenanceFocusRequester = remember { FocusRequester() }
     val selectorFocusRequester = remember { FocusRequester() }
     val gridState = rememberLazyGridState()
     var pendingPrimaryFocus by remember { mutableStateOf(true) }
@@ -420,6 +432,46 @@ fun LibraryScreen(
             )
         }
 
+        item(key = "library_maintenance_actions", span = { GridItemSpan(maxLineSpan) }) {
+            LibraryMaintenanceActionsRow(
+                showBrowseFolders = browseFolders.isNotEmpty(),
+                isUpdating = isUpdatingLibrary,
+                isCleaning = isCleaningLibrary,
+                primaryFocusRequester = primaryFocusRequester,
+                maintenanceFocusRequester = maintenanceFocusRequester,
+                onBrowseFolders = {
+                    if (browseFolders.size == 1) {
+                        val single = browseFolders.first()
+                        onBrowseSmbFolder(single.connection.id, single.library.id, single.library.name)
+                    } else {
+                        selectedViewMode = LibraryViewMode.Servers
+                    }
+                },
+                onUpdateLibrary = {
+                    serversViewModel.updateLibrary(
+                        pullSaved = viewModel::refreshSavedForMaintenance,
+                        isCloudEnabled = { uiState.cloudLibrary.isEnabled },
+                        refreshCloud = viewModel::refreshCloudForMaintenance,
+                        onComplete = { message, isError ->
+                            viewModel.showTransientFeedback(message, isError)
+                        }
+                    )
+                },
+                onCleanLibrary = {
+                    showCleanLibraryConfirm = true
+                }
+            )
+        }
+
+        if (isUpdatingLibrary || activeSmbProgress != null) {
+            item(key = "library_smb_progress_banner", span = { GridItemSpan(maxLineSpan) }) {
+                LibrarySmbProgressBanner(
+                    isUpdating = isUpdatingLibrary,
+                    activeProgress = activeSmbProgress
+                )
+            }
+        }
+
         if (viewMode == LibraryViewMode.Saved) {
             item(span = { GridItemSpan(maxLineSpan) }) {
                 LibrarySelectorsRow(
@@ -435,7 +487,7 @@ fun LibraryScreen(
                     selectedYear = uiState.selectedYear,
                     selectedWatchedFilter = uiState.selectedWatchedFilter,
                     primaryFocusRequester = selectorFocusRequester,
-                    upFocusRequester = primaryFocusRequester,
+                    upFocusRequester = maintenanceFocusRequester,
                     expandedPicker = expandedPicker,
                     onExpandedChange = { picker, shouldExpand ->
                         expandedPicker = if (shouldExpand) picker else null
@@ -539,6 +591,7 @@ fun LibraryScreen(
                         val isSelected = favoritesTypeFilter == key
                         Button(
                             onClick = { favoritesTypeFilter = key },
+                            modifier = Modifier.focusProperties { up = maintenanceFocusRequester },
                             colors = ButtonDefaults.colors(
                                 containerColor = if (isSelected) NuvioTheme.colors.FocusBackground else NuvioTheme.colors.BackgroundCard,
                                 contentColor = NuvioTheme.colors.TextPrimary
@@ -605,7 +658,7 @@ fun LibraryScreen(
                     typeOptions = uiState.availableCloudTypes,
                     selectedProviderId = uiState.selectedCloudProviderId,
                     selectedType = uiState.selectedCloudType,
-                    upFocusRequester = primaryFocusRequester,
+                    upFocusRequester = maintenanceFocusRequester,
                     expandedPicker = expandedPicker,
                     onExpandedChange = { picker, shouldExpand ->
                         expandedPicker = if (shouldExpand) picker else null
@@ -709,6 +762,21 @@ fun LibraryScreen(
                 viewModel.onDeleteSelectedList()
             },
             onCancel = { showDeleteConfirm = false }
+        )
+    }
+
+    if (showCleanLibraryConfirm) {
+        ConfirmCleanLibraryDialog(
+            isCleaning = isCleaningLibrary,
+            onConfirm = {
+                serversViewModel.cleanLibrary { message, isError ->
+                    showCleanLibraryConfirm = false
+                    viewModel.showTransientFeedback(message, isError)
+                }
+            },
+            onCancel = {
+                if (!isCleaningLibrary) showCleanLibraryConfirm = false
+            }
         )
     }
 
@@ -1599,6 +1667,181 @@ private fun LibraryActionsRow(
             )
         ) {
             Text(if (isSyncing) stringResource(R.string.library_syncing_btn) else stringResource(R.string.library_sync_btn))
+        }
+    }
+}
+
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+private fun LibraryMaintenanceActionsRow(
+    showBrowseFolders: Boolean,
+    isUpdating: Boolean,
+    isCleaning: Boolean,
+    primaryFocusRequester: FocusRequester,
+    maintenanceFocusRequester: FocusRequester,
+    onBrowseFolders: () -> Unit,
+    onUpdateLibrary: () -> Unit,
+    onCleanLibrary: () -> Unit
+) {
+    val isBusy = isUpdating || isCleaning
+    val actionContentColor = if (isBusy) NuvioTheme.colors.TextSecondary else NuvioTheme.colors.TextPrimary
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.md),
+        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+    ) {
+        if (showBrowseFolders) {
+            Button(
+                onClick = { if (!isBusy) onBrowseFolders() },
+                modifier = Modifier.focusProperties { up = primaryFocusRequester },
+                colors = ButtonDefaults.colors(
+                    containerColor = NuvioTheme.colors.BackgroundCard,
+                    contentColor = actionContentColor
+                )
+            ) {
+                Icon(
+                    imageVector = Icons.Default.FolderOpen,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                    tint = actionContentColor
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(stringResource(R.string.library_action_browse_folders))
+            }
+        }
+        Button(
+            onClick = { if (!isBusy) onUpdateLibrary() },
+            modifier = Modifier
+                .focusRequester(maintenanceFocusRequester)
+                .focusProperties { up = primaryFocusRequester },
+            colors = ButtonDefaults.colors(
+                containerColor = NuvioTheme.colors.BackgroundCard,
+                contentColor = actionContentColor
+            )
+        ) {
+            Icon(
+                imageVector = Icons.Default.Refresh,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+                tint = actionContentColor
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                stringResource(
+                    if (isUpdating) R.string.library_action_updating else R.string.library_action_update
+                )
+            )
+        }
+        Button(
+            onClick = { if (!isBusy) onCleanLibrary() },
+            modifier = Modifier.focusProperties { up = primaryFocusRequester },
+            colors = ButtonDefaults.colors(
+                containerColor = NuvioTheme.colors.BackgroundCard,
+                contentColor = actionContentColor
+            )
+        ) {
+            Icon(
+                imageVector = Icons.Default.DeleteSweep,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+                tint = actionContentColor
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                stringResource(
+                    if (isCleaning) R.string.library_action_cleaning else R.string.library_action_clean
+                )
+            )
+        }
+    }
+}
+
+@Composable
+private fun LibrarySmbProgressBanner(
+    isUpdating: Boolean,
+    activeProgress: SmbIndexProgress?
+) {
+    val label = when {
+        activeProgress != null && activeProgress.phase == SmbIndexPhase.SCANNING ->
+            stringResource(R.string.library_smb_scanning, activeProgress.scannedDirs, activeProgress.foundVideos)
+        activeProgress != null && activeProgress.phase == SmbIndexPhase.ENRICHING ->
+            stringResource(R.string.library_smb_enriching, activeProgress.enrichedItems, activeProgress.totalToEnrich)
+        isUpdating ->
+            stringResource(R.string.library_updating_progress)
+        else -> return
+    }
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = NuvioTheme.colors.Primary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        if (activeProgress != null && activeProgress.phase == SmbIndexPhase.ENRICHING && activeProgress.totalToEnrich > 0) {
+            val fraction = (activeProgress.enrichedItems.toFloat() / activeProgress.totalToEnrich.toFloat()).coerceIn(0f, 1f)
+            LinearProgressIndicator(
+                progress = { fraction },
+                modifier = Modifier.fillMaxWidth(),
+                color = NuvioTheme.colors.Primary,
+                trackColor = NuvioTheme.colors.BackgroundCard
+            )
+        } else {
+            LinearProgressIndicator(
+                modifier = Modifier.fillMaxWidth(),
+                color = NuvioTheme.colors.Primary,
+                trackColor = NuvioTheme.colors.BackgroundCard
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+private fun ConfirmCleanLibraryDialog(
+    isCleaning: Boolean,
+    onConfirm: () -> Unit,
+    onCancel: () -> Unit
+) {
+    NuvioDialog(
+        onDismiss = onCancel,
+        title = stringResource(R.string.library_clean_confirm_title),
+        subtitle = stringResource(R.string.library_clean_confirm_message),
+        width = 520.dp
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.md)
+        ) {
+            Button(
+                onClick = onCancel,
+                enabled = !isCleaning,
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.colors(
+                    containerColor = NuvioTheme.colors.BackgroundCard,
+                    contentColor = NuvioTheme.colors.TextPrimary
+                )
+            ) {
+                Text(stringResource(R.string.action_cancel))
+            }
+            Button(
+                onClick = onConfirm,
+                enabled = !isCleaning,
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.colors(
+                    containerColor = NuvioTheme.colors.FocusBackground,
+                    contentColor = NuvioTheme.colors.TextPrimary
+                )
+            ) {
+                Text(
+                    stringResource(
+                        if (isCleaning) R.string.library_action_cleaning else R.string.library_clean_confirm_action
+                    )
+                )
+            }
         }
     }
 }

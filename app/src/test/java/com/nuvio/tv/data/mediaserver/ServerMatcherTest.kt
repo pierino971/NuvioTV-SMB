@@ -458,4 +458,22 @@ class ServerMatcherTest {
         assertEquals(0, provider.indexRequests)
         verify(exactly = 0) { metaRepository.getMetaFromAllAddons(any(), any(), any()) }
     }
+
+    @Test
+    fun clearDropsCachedLookupsSoNextMatchQueriesProviderAgain() = runBlocking {
+        val provider = FakeServerProvider().apply {
+            titleLookup = { _, query -> listOf(ServerIndexEntry("42", query.ids)) }
+        }
+        val (matcher, _, connection) = matcher(provider)
+        val request = matcher.request("movie", "tt0078788", null, null)!!
+
+        assertEquals(listOf(ServerItemRef(connection.id, "42")), matcher.match(connection, request, forceRefresh = false))
+        assertEquals(listOf(ServerItemRef(connection.id, "42")), matcher.match(connection, request, forceRefresh = false))
+        assertEquals(1, provider.titleQueries.size)
+
+        matcher.clear()
+
+        assertEquals(listOf(ServerItemRef(connection.id, "42")), matcher.match(connection, request, forceRefresh = false))
+        assertEquals(2, provider.titleQueries.size)
+    }
 }

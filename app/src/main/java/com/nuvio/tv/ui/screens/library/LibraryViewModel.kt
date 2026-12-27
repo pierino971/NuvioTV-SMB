@@ -511,6 +511,57 @@ class LibraryViewModel @Inject constructor(
         }
     }
 
+    suspend fun refreshSavedForMaintenance() {
+        libraryRepository.refreshNow()
+    }
+
+    suspend fun refreshCloudForMaintenance() {
+        _uiState.update { state ->
+            state.copy(
+                cloudLibrary = state.cloudLibrary.copy(
+                    isRefreshing = true,
+                    providers = state.cloudLibrary.providers.map { provider ->
+                        provider.copy(isLoading = true, errorMessage = null)
+                    }
+                )
+            )
+        }
+        try {
+            val refreshed = cloudLibraryRepository.refresh()
+            _uiState.update { state ->
+                state.copy(cloudLibrary = refreshed).withVisibleCloudItems()
+            }
+        } catch (cancelled: CancellationException) {
+            _uiState.update { state ->
+                state.copy(cloudLibrary = state.cloudLibrary.copy(isRefreshing = false))
+            }
+            throw cancelled
+        } catch (error: Throwable) {
+            _uiState.update { state ->
+                state.copy(
+                    cloudLibrary = state.cloudLibrary.copy(
+                        isLoaded = true,
+                        isRefreshing = false
+                    )
+                ).withVisibleCloudItems()
+            }
+            throw error
+        }
+    }
+
+    fun showTransientFeedback(message: String, isError: Boolean = false) {
+        if (isError) {
+            _uiState.update { it.copy(errorMessage = message, transientMessage = message) }
+            messageClearJob?.cancel()
+            messageClearJob = viewModelScope.launch {
+                delay(4500L)
+                _uiState.update { it.copy(transientMessage = null) }
+            }
+        } else {
+            setTransientMessage(message)
+        }
+    }
+
     fun onOpenManageLists() {
         val current = _uiState.value
         if (current.listManagement == null || !current.isSourceAvailable) return

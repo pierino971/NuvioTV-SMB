@@ -11,6 +11,7 @@ import com.nuvio.tv.domain.model.StreamDebridCacheState
 import com.nuvio.tv.domain.model.StreamDebridCacheStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class StreamAutoPlaySelectorTest {
@@ -595,6 +596,56 @@ class StreamAutoPlaySelectorTest {
         assertEquals(plugin, select(StreamAutoPlaySource.ALL_SOURCES, addons = setOf("AddonA")))
         assertEquals(usenet, select(StreamAutoPlaySource.ALL_SOURCES,
             addons = setOf(com.nuvio.tv.core.usenet.BuiltInUsenetService.GROUP_NAME), plugins = setOf("Other")))
+    }
+
+    @Test
+    fun `SINGLE_STREAM auto-plays only when exactly one playable stream exists`() {
+        val playableA = stream(addonName = "AddonA", url = "https://example.com/a.mkv")
+        val playableB = stream(addonName = "AddonA", url = "https://example.com/b.mkv")
+        val externalLink = stream(addonName = "AddonA", externalUrl = "https://example.com/page")
+        val uncachedTorrent = stream(
+            addonName = "AddonA",
+            infoHash = "deadbeef",
+            cacheState = StreamDebridCacheState.NOT_CACHED
+        )
+        val serverStream = stream(addonName = "SMB", url = null).copy(
+            serverTarget = com.nuvio.tv.data.mediaserver.ServerPlaybackTarget(
+                item = com.nuvio.tv.data.mediaserver.ServerItemRef("c1", "m1"),
+                mediaSourceId = null
+            )
+        )
+
+        fun select(streams: List<Stream>) = StreamAutoPlaySelector.selectAutoPlayStream(
+            streams = streams,
+            mode = StreamAutoPlayMode.SINGLE_STREAM,
+            regexPattern = "",
+            source = StreamAutoPlaySource.ALL_SOURCES,
+            installedAddonNames = setOf("AddonA"),
+            selectedAddons = emptySet(),
+            selectedPlugins = emptySet()
+        )
+
+        assertNull(select(emptyList()))
+        assertNull(select(listOf(externalLink, uncachedTorrent)))
+        assertEquals(playableA, select(listOf(playableA)))
+        assertEquals(playableA, select(listOf(externalLink, uncachedTorrent, playableA)))
+        assertNull(select(listOf(playableA, playableB)))
+        assertEquals(serverStream, select(listOf(serverStream)))
+        assertNull(select(listOf(serverStream, playableA)))
+        assertTrue(
+            StreamAutoPlayPolicy.isEffectivelyEnabled(
+                com.nuvio.tv.data.local.PlayerSettings(
+                    streamAutoPlayMode = StreamAutoPlayMode.SINGLE_STREAM,
+                    streamReuseLastLinkEnabled = false,
+                    streamAutoPlayReuseBingeGroup = false,
+                    streamAutoPlayPreferBingeGroupForNextEpisode = false
+                )
+            )
+        )
+        assertEquals(
+            StreamAutoPlayMode.SINGLE_STREAM,
+            com.nuvio.tv.data.local.PlayerSettings().streamAutoPlayMode
+        )
     }
 
     private fun stream(
