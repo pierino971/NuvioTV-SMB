@@ -25,6 +25,21 @@ import java.util.concurrent.atomic.AtomicInteger
 
 internal interface SmbByteReader : Closeable {
     fun readAt(offset: Long, buffer: ByteArray, length: Int): Int
+
+    fun readSequential(
+        expectedOffset: Long,
+        buffer: ByteArray,
+        bufferOffset: Int,
+        length: Int,
+    ): Int {
+        if (bufferOffset == 0) return readAt(expectedOffset, buffer, length)
+        val tmp = ByteArray(length)
+        val read = readAt(expectedOffset, tmp, length)
+        if (read > 0) {
+            tmp.copyInto(buffer, bufferOffset, 0, read)
+        }
+        return read
+    }
 }
 
 internal interface SmbRandomAccessSource {
@@ -363,12 +378,17 @@ internal class SmbHttpStreamServer(
                         readAheadSlots = READ_AHEAD_SLOTS,
                         executor = readAheadPool,
                     ).use { readAhead ->
+                        var firstChunkFlushed = false
                         while (true) {
                             val chunk = readAhead.takeNext()
                             chunk.error?.let { throw it }
                             if (chunk.length <= 0) break
                             try {
                                 output.write(chunk.buffer, 0, chunk.length)
+                                if (!firstChunkFlushed) {
+                                    output.flush()
+                                    firstChunkFlushed = true
+                                }
                             } finally {
                                 readAhead.recycle(chunk.buffer)
                             }
@@ -467,12 +487,12 @@ internal class SmbHttpStreamServer(
     companion object {
         private const val MAX_WORKER_THREADS = 8
         private const val MAX_PREFETCH_THREADS = MAX_WORKER_THREADS
-        private const val OUTPUT_BUFFER_SIZE = 64 * 1024
+        private const val OUTPUT_BUFFER_SIZE = 128 * 1024
         private const val SMALL_STREAM_CHUNK_SIZE = 64 * 1024
         private const val SMALL_ASSET_THRESHOLD_BYTES = 1024L * 1024L
         private const val DESKTOP_STREAM_CHUNK_SIZE = 1024 * 1024
         internal const val ANDROID_STREAM_CHUNK_SIZE = 512 * 1024
-        internal const val READ_AHEAD_SLOTS = 2
+        internal const val READ_AHEAD_SLOTS = 6
         private const val MAX_HEADER_LINE_LENGTH = 8192
         private const val MAX_HEADER_COUNT = 100
         private const val HEX_CHARS = "0123456789abcdef"
@@ -579,28 +599,53 @@ internal class SmbSequentialReadAhead(
             var remaining = length
             var failure: Throwable? = null
             try {
+                var isFirstChunk = true
                 while (!cancelled.get() && remaining > 0L && offset < totalSize) {
                     val buf = freeBuffers.take()
                     if (buf.isEmpty() || cancelled.get()) {
                         if (buf.isNotEmpty()) freeBuffers.offer(buf)
                         break
                     }
-                    val toRead = minOf(remaining, chunkSize.toLong(), totalSize - offset).toInt()
-                    var read = reader.readAt(offset, buf, toRead)
-                    if (read == 0 && offset < totalSize && !cancelled.get()) {
-                        read = reader.readAt(offset, buf, toRead)
+                    val targetBytes = minOf(remaining, chunkSize.toLong(), totalSize - offset).toInt()
+                    var filled = 0
+                    var reachedEof = false
+                    if (isFirstChunk) {
+                        var read = reader.readSequential(offset, buf, 0, targetBytes)
+                        if (read == 0 && offset < totalSize && !cancelled.get()) {
+                            read = reader.readSequential(offset, buf, 0, targetBytes)
+                        }
+                        if (read > 0) {
+                            filled = read
+                            offset += read
+                            remaining -= read
+                        } else {
+                            reachedEof = true
+                        }
+                        isFirstChunk = false
+                    } else {
+                        // Pack steady-state slots to full chunkSize even when the server negotiates
+                        // smaller SMB2 maxReadSize (e.g., 64 KB), preserving full read-ahead depth.
+                        while (filled < targetBytes && remaining > 0L && offset < totalSize && !cancelled.get()) {
+                            val toRead = minOf(targetBytes - filled, remaining.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+                            var read = reader.readSequential(offset, buf, filled, toRead)
+                            if (read == 0 && offset < totalSize && !cancelled.get()) {
+                                read = reader.readSequential(offset, buf, filled, toRead)
+                            }
+                            if (read <= 0) {
+                                reachedEof = true
+                                break
+                            }
+                            filled += read
+                            offset += read
+                            remaining -= read
+                        }
                     }
-                    if (read <= 0 || cancelled.get()) {
+                    if (filled <= 0 || cancelled.get()) {
                         freeBuffers.offer(buf)
                         break
                     }
-                    offset += read
-                    remaining -= read
-                    if (cancelled.get()) {
-                        freeBuffers.offer(buf)
-                        break
-                    }
-                    readyChunks.put(PrefetchChunk(buf, read, null))
+                    readyChunks.put(PrefetchChunk(buf, filled, null))
+                    if (reachedEof) break
                 }
             } catch (_: InterruptedException) {
                 // Cancelled during seek or socket disconnect.

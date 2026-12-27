@@ -5,10 +5,15 @@ import com.nuvio.tv.data.mediaserver.ServerLibrary
 import com.nuvio.tv.data.mediaserver.ServerMediaKind
 import com.nuvio.tv.data.mediaserver.ServerSession
 import java.io.IOException
+import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
+import java.net.URL
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -94,6 +99,131 @@ class SmbHttpAndProviderTest {
         assertTrue(provider.supportsManualAdd)
         assertFalse(provider.preservesLibrarySelectionOnReconnect)
         assertFalse(SmbCredentials.fromInputs("", "", "", guest = true).autoAddToSaved)
+    }
+
+    @Test
+    fun readAheadUsesSixSlotsPacksShortReadsAndStreamsFullRange() {
+        assertEquals(6, SmbHttpStreamServer.READ_AHEAD_SLOTS)
+
+        val totalSize = 3 * 1024 * 1024 // 3 MB
+        val maxRead = 64 * 1024 // Simulate NAS negotiating 64 KB SMB2 maxReadSize
+        val chunkSize = SmbHttpStreamServer.ANDROID_STREAM_CHUNK_SIZE // 512 KB
+        val payload = ByteArray(totalSize) { idx -> ((idx * 31 + 7) and 0xFF).toByte() }
+        val sequentialCalls = AtomicInteger(0)
+        val readAtCalls = AtomicInteger(0)
+
+        val reader = object : SmbByteReader {
+            override fun readAt(offset: Long, buffer: ByteArray, length: Int): Int {
+                readAtCalls.incrementAndGet()
+                val start = offset.toInt()
+                if (start >= payload.size) return -1
+                val count = minOf(length, maxRead, payload.size - start)
+                System.arraycopy(payload, start, buffer, 0, count)
+                return count
+            }
+
+            override fun readSequential(
+                expectedOffset: Long,
+                buffer: ByteArray,
+                bufferOffset: Int,
+                length: Int,
+            ): Int {
+                sequentialCalls.incrementAndGet()
+                val start = expectedOffset.toInt()
+                if (start >= payload.size) return -1
+                val count = minOf(length, maxRead, payload.size - start)
+                System.arraycopy(payload, start, buffer, bufferOffset, count)
+                return count
+            }
+
+            override fun close() = Unit
+        }
+
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val chunks = mutableListOf<Int>()
+            val collected = ByteArray(totalSize)
+            var pos = 0
+            SmbSequentialReadAhead(
+                reader = reader,
+                startOffset = 0L,
+                length = totalSize.toLong(),
+                totalSize = totalSize.toLong(),
+                chunkSize = chunkSize,
+                readAheadSlots = SmbHttpStreamServer.READ_AHEAD_SLOTS,
+                executor = executor,
+            ).use { readAhead ->
+                while (true) {
+                    val chunk = readAhead.takeNext()
+                    chunk.error?.let { throw it }
+                    if (chunk.length <= 0) break
+                    chunks += chunk.length
+                    System.arraycopy(chunk.buffer, 0, collected, pos, chunk.length)
+                    pos += chunk.length
+                    readAhead.recycle(chunk.buffer)
+                }
+            }
+            assertEquals(totalSize, pos)
+            assertArrayEquals(payload, collected)
+            assertTrue("Expected readSequential to be used", sequentialCalls.get() > 0)
+            assertEquals("Expected readAt not to be used during sequential read-ahead", 0, readAtCalls.get())
+            assertEquals("First chunk should emit immediately after 1 short read", maxRead, chunks.first())
+            assertEquals("Second chunk should be packed to full chunkSize", chunkSize, chunks[1])
+            assertTrue("Expected all middle chunks packed to full chunkSize, got $chunks", chunks.drop(1).dropLast(1).all { it == chunkSize })
+        } finally {
+            executor.shutdownNow()
+        }
+
+        val server = SmbHttpStreamServer()
+        try {
+            val handle = server.register(
+                connectionId = "c1",
+                fileName = "movie.mkv",
+                source = object : SmbRandomAccessSource {
+                    override fun sizeBytes(): Long = totalSize.toLong()
+                    override fun openReader(): SmbByteReader = object : SmbByteReader {
+                        override fun readAt(offset: Long, buffer: ByteArray, length: Int): Int {
+                            val start = offset.toInt()
+                            if (start >= payload.size) return -1
+                            val count = minOf(length, maxRead, payload.size - start)
+                            System.arraycopy(payload, start, buffer, 0, count)
+                            return count
+                        }
+
+                        override fun readSequential(
+                            expectedOffset: Long,
+                            buffer: ByteArray,
+                            bufferOffset: Int,
+                            length: Int,
+                        ): Int {
+                            val start = expectedOffset.toInt()
+                            if (start >= payload.size) return -1
+                            val count = minOf(length, maxRead, payload.size - start)
+                            System.arraycopy(payload, start, buffer, bufferOffset, count)
+                            return count
+                        }
+
+                        override fun close() = Unit
+                    }
+                },
+            )
+            val rangeStart = 1024
+            val rangeEnd = 2 * 1024 * 1024 + 511
+            val conn = (URL(handle.url).openConnection() as HttpURLConnection).apply {
+                setRequestProperty("Range", "bytes=$rangeStart-$rangeEnd")
+                connectTimeout = 5_000
+                readTimeout = 5_000
+            }
+            try {
+                assertEquals(206, conn.responseCode)
+                val body = conn.inputStream.use { it.readBytes() }
+                assertArrayEquals(payload.copyOfRange(rangeStart, rangeEnd + 1), body)
+            } finally {
+                conn.disconnect()
+            }
+        } finally {
+            server.shutdown()
+        }
     }
 
     private object EmptySmbDiscovery : SmbNetworkDiscovery {

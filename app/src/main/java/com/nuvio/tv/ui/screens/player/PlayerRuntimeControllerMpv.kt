@@ -2,6 +2,7 @@ package com.nuvio.tv.ui.screens.player
 
 import android.util.Log
 import androidx.media3.exoplayer.SeekParameters
+import com.nuvio.tv.data.local.FrameRateMatchingMode
 import com.nuvio.tv.data.local.InternalPlayerEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -363,6 +364,19 @@ internal fun PlayerRuntimeController.markMpvChaptersStale() {
  */
 internal fun PlayerRuntimeController.updateMpvTracksOnTick() {
     updateMpvHdrVideoState()
+    if (afrAppliedStreamUrl != currentStreamUrl &&
+        _uiState.value.frameRateMatchingMode != FrameRateMatchingMode.OFF &&
+        !_uiState.value.afrProbeRunning
+    ) {
+        mpvView?.readVideoFrameRate()?.let { fps ->
+            val dims = mpvView?.readVideoDimensions()
+            maybeApplyRuntimeFrameRate(
+                rawFrameRate = fps,
+                videoWidth = dims?.first,
+                videoHeight = dims?.second
+            )
+        }
+    }
     if (mpvTrackRefreshGate.isStale) {
         updateMpvAvailableTracks()
         return

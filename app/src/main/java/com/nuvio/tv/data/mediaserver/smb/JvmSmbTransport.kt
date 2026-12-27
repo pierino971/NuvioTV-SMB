@@ -766,6 +766,37 @@ internal class JvmSmbTransport(
             val readerLock = Any()
             var currentPooled = initial.first
             var currentFile = initial.second
+            var seqStream: java.io.InputStream? = null
+            var seqOffset = -1L
+
+            fun ensureSeqStream(targetOffset: Long): java.io.InputStream {
+                val existing = seqStream
+                if (existing != null && seqOffset == targetOffset) {
+                    return existing
+                }
+                runCatching { existing?.close() }
+                val fresh = currentFile.getInputStream()
+                if (targetOffset > 0L) {
+                    // SMBJ FileInputStream.skip() is O(1) before the first read (sets offset directly).
+                    fresh.skip(targetOffset)
+                }
+                seqStream = fresh
+                seqOffset = targetOffset
+                return fresh
+            }
+
+            fun reopenFileAfterStaleSession() {
+                runCatching { seqStream?.close() }
+                seqStream = null
+                seqOffset = -1L
+                evictPooledShare(key, currentPooled)
+                runCatching { currentFile.close() }
+                releasePooledShare(currentPooled)
+                val reopened = openFileOnPooledShare()
+                currentPooled = reopened.first
+                currentFile = reopened.second
+            }
+
             return object : SmbByteReader {
                 override fun readAt(offset: Long, buffer: ByteArray, length: Int): Int {
                     synchronized(readerLock) {
@@ -778,13 +809,39 @@ internal class JvmSmbTransport(
                                 !readerClosed.get() &&
                                 !Thread.currentThread().isInterrupted
                             ) {
-                                evictPooledShare(key, currentPooled)
-                                runCatching { currentFile.close() }
-                                releasePooledShare(currentPooled)
-                                val reopened = openFileOnPooledShare()
-                                currentPooled = reopened.first
-                                currentFile = reopened.second
+                                reopenFileAfterStaleSession()
                                 currentFile.read(buffer, offset, 0, length)
+                            } else {
+                                throw error
+                            }
+                        }
+                    }
+                }
+
+                override fun readSequential(
+                    expectedOffset: Long,
+                    buffer: ByteArray,
+                    bufferOffset: Int,
+                    length: Int,
+                ): Int {
+                    synchronized(readerLock) {
+                        if (readerClosed.get()) return -1
+                        return try {
+                            val stream = ensureSeqStream(expectedOffset)
+                            val read = stream.read(buffer, bufferOffset, length)
+                            if (read > 0) seqOffset += read
+                            read
+                        } catch (error: Throwable) {
+                            if (
+                                isStaleSessionError(error) &&
+                                !readerClosed.get() &&
+                                !Thread.currentThread().isInterrupted
+                            ) {
+                                reopenFileAfterStaleSession()
+                                val stream = ensureSeqStream(expectedOffset)
+                                val read = stream.read(buffer, bufferOffset, length)
+                                if (read > 0) seqOffset += read
+                                read
                             } else {
                                 throw error
                             }
@@ -795,6 +852,9 @@ internal class JvmSmbTransport(
                 override fun close() {
                     if (readerClosed.compareAndSet(false, true)) {
                         synchronized(readerLock) {
+                            runCatching { seqStream?.close() }
+                            seqStream = null
+                            seqOffset = -1L
                             runCatching { currentFile.close() }
                             releasePooledShare(currentPooled)
                         }

@@ -16,6 +16,7 @@ object Tx3MiniPlaybackPolicy {
     const val LOW_RAM_BYTES_THRESHOLD: Long = 2_300L * 1024L * 1024L
     const val LOW_RAM_SAFE_NATIVE_LIMIT_MB = 64
     const val LOW_RAM_COMPACT_BUFFER_BYTES: Int = 24 * 1024 * 1024
+    const val LOW_RAM_NATIVE_COMPACT_BUFFER_BYTES: Int = 32 * 1024 * 1024
     const val STANDARD_LOOPBACK_BUFFER_BYTES: Int = 32 * 1024 * 1024
     const val MPV_LOW_RAM_DEMUXER_MAX_BYTES: Int = 24 * 1024 * 1024
     const val MPV_LOW_RAM_DEMUXER_BACK_BYTES: Int = 8 * 1024 * 1024
@@ -134,13 +135,23 @@ object Tx3MiniPlaybackPolicy {
         sdkInt: Int = Build.VERSION.SDK_INT
     ): Boolean = isLoopbackOrSmb || isLowRam || sdkInt <= 28
 
-    fun compactLoadControlParams(isLowRam: Boolean): CompactLoadControlParams =
+    fun shouldUseNativeCompactAllocator(sdkInt: Int = Build.VERSION.SDK_INT): Boolean =
+        sdkInt >= Build.VERSION_CODES.O
+
+    fun compactLoadControlParams(
+        isLowRam: Boolean,
+        useNativeAllocator: Boolean = false
+    ): CompactLoadControlParams =
         CompactLoadControlParams(
             minBufferMs = 15_000,
             maxBufferMs = 30_000,
             bufferForPlaybackMs = 1_500,
-            bufferForPlaybackAfterRebufferMs = 3_000,
-            targetBufferBytes = if (isLowRam) LOW_RAM_COMPACT_BUFFER_BYTES else STANDARD_LOOPBACK_BUFFER_BYTES,
+            bufferForPlaybackAfterRebufferMs = 2_000,
+            targetBufferBytes = when {
+                isLowRam && useNativeAllocator -> LOW_RAM_NATIVE_COMPACT_BUFFER_BYTES
+                isLowRam -> LOW_RAM_COMPACT_BUFFER_BYTES
+                else -> STANDARD_LOOPBACK_BUFFER_BYTES
+            },
             backBufferDurationMs = 0,
             prioritizeTimeOverSizeThresholds = false
         )

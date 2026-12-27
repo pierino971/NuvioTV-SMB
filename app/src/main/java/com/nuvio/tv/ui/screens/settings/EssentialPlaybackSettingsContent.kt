@@ -22,6 +22,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nuvio.tv.R
 import com.nuvio.tv.data.local.AudioLanguageOption
+import com.nuvio.tv.data.local.FrameRateMatchingMode
 import com.nuvio.tv.data.local.StreamAutoPlayMode
 import com.nuvio.tv.data.local.SubtitleLanguageOption
 import com.nuvio.tv.ui.components.P2pConsentDialog
@@ -105,6 +106,26 @@ fun EssentialPlaybackSettingsContent(
                             coroutineScope.launch {
                                 viewModel.setPostPlayRecommendationsEnabled(!current.postPlayRecommendationsEnabled)
                             }
+                        },
+                        enabled = settings != null
+                    )
+                    SettingsActionRow(
+                        title = stringResource(R.string.playback_afr_mode),
+                        subtitle = null,
+                        value = when (settings?.frameRateMatchingMode) {
+                            FrameRateMatchingMode.START_STOP -> stringResource(R.string.playback_afr_on_start_stop)
+                            FrameRateMatchingMode.START -> stringResource(R.string.playback_afr_on_start)
+                            FrameRateMatchingMode.OFF -> stringResource(R.string.playback_afr_off)
+                            null -> ""
+                        },
+                        onClick = {
+                            val current = settings?.frameRateMatchingMode ?: FrameRateMatchingMode.START_STOP
+                            val next = when (current) {
+                                FrameRateMatchingMode.START_STOP -> FrameRateMatchingMode.START
+                                FrameRateMatchingMode.START -> FrameRateMatchingMode.OFF
+                                FrameRateMatchingMode.OFF -> FrameRateMatchingMode.START_STOP
+                            }
+                            coroutineScope.launch { viewModel.setFrameRateMatchingMode(next) }
                         },
                         enabled = settings != null
                     )

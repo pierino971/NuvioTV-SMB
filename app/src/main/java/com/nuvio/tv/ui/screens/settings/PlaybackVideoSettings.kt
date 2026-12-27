@@ -57,9 +57,11 @@ internal fun PlaybackVideoSection(
     val enabled = settings.playerPreference != PlayerPreference.EXTERNAL
     val displayCapabilities = rememberDisplayCapabilities()
     val frameRateFocusRequester = remember { FocusRequester() }
+    val afrSupported = !displayCapabilities.apiSupported ||
+        displayCapabilities.supportsFrameRateSwitching
     val resolutionSwitchingSupported = !displayCapabilities.apiSupported ||
         displayCapabilities.supportsResolutionSwitching
-    val showAfrWarning = settings.frameRateMatchingMode != FrameRateMatchingMode.OFF ||
+    val showAfrWarning = (settings.frameRateMatchingMode != FrameRateMatchingMode.OFF && !afrSupported) ||
         (settings.resolutionMatchingEnabled && !resolutionSwitchingSupported)
 
     SettingsSectionLabel(text = stringResource(R.string.playback_auto_frame_rate))

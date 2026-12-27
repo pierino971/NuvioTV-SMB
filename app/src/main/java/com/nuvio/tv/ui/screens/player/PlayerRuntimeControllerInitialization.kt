@@ -575,8 +575,9 @@ internal fun PlayerRuntimeController.initializePlayer(
             )
             val isHlsStream = isHls || resolvedStreamMime == MimeTypes.APPLICATION_M3U8
             val isDashStream = resolvedStreamMime == MimeTypes.APPLICATION_MPD
+            val isLoopbackOrSmbUrl = com.nuvio.tv.core.player.Tx3MiniPlaybackPolicy.isLoopbackOrSmbUrl(url)
             val parallelActive = playerSettings.parallelNetworkEnabled && playerSettings.useParallelConnections
-            val useChunkSessionSource = parallelActive && !isHlsStream && !isDashStream
+            val useChunkSessionSource = parallelActive && !isHlsStream && !isDashStream && !isLoopbackOrSmbUrl
 
             val parallelOverheadMb = if (useChunkSessionSource) {
                 val chunkMb = Math.ceil(playerSettings.parallelChunkSizeKb / 1024.0)
@@ -648,22 +649,33 @@ internal fun PlayerRuntimeController.initializePlayer(
                     allocator = allocator
                 ).also { currentBitrateAwareLoadControl = it }
             } else {
-                val isLoopbackOrSmb = com.nuvio.tv.core.player.Tx3MiniPlaybackPolicy.isLoopbackOrSmbUrl(url)
                 if (com.nuvio.tv.core.player.Tx3MiniPlaybackPolicy.shouldUseCompactLoadControl(
-                        isLoopbackOrSmb = isLoopbackOrSmb,
+                        isLoopbackOrSmb = isLoopbackOrSmbUrl,
                         isLowRam = isLowRamDevice
                     )
                 ) {
-                    val compact = com.nuvio.tv.core.player.Tx3MiniPlaybackPolicy.compactLoadControlParams(isLowRamDevice)
+                    val useNativeCompactAllocator =
+                        com.nuvio.tv.core.player.Tx3MiniPlaybackPolicy.shouldUseNativeCompactAllocator()
+                    val compact = com.nuvio.tv.core.player.Tx3MiniPlaybackPolicy.compactLoadControlParams(
+                        isLowRam = isLowRamDevice,
+                        useNativeAllocator = useNativeCompactAllocator
+                    )
                     effectiveBackBufferDurationMs = compact.backBufferDurationMs
                     currentBitrateAwareLoadControl = null
                     Log.i(
                         PlayerRuntimeController.TAG,
-                        "BUFFER_GATE: engine=exo-compact loopbackOrSmb=$isLoopbackOrSmb lowRam=$isLowRamDevice " +
-                            "targetBytes=${compact.targetBufferBytes} backBufferMs=${compact.backBufferDurationMs}"
+                        "BUFFER_GATE: engine=exo-compact loopbackOrSmb=$isLoopbackOrSmbUrl lowRam=$isLowRamDevice " +
+                            "nativeAlloc=$useNativeCompactAllocator targetBytes=${compact.targetBufferBytes} backBufferMs=${compact.backBufferDurationMs}"
                     )
+                    val compactAllocator = androidx.media3.exoplayer.upstream.DefaultAllocator(
+                        /* trimOnReset = */ true,
+                        C.DEFAULT_BUFFER_SEGMENT_SIZE,
+                        /* initialAllocationCount = */ if (useNativeCompactAllocator) 0 else 64,
+                        /* forceNativeAllocation = */ useNativeCompactAllocator
+                    )
+                    NuvioExoPlayerPerformanceHelper.liveAllocator = compactAllocator
                     DefaultLoadControl.Builder()
-                        .setAllocator(androidx.media3.exoplayer.upstream.DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE, 64))
+                        .setAllocator(compactAllocator)
                         .setBufferDurationsMs(
                             compact.minBufferMs,
                             compact.maxBufferMs,
@@ -701,7 +713,7 @@ internal fun PlayerRuntimeController.initializePlayer(
             mediaSourceFactory.nativeEngineEnabled = playerSettings.nuvioPerformanceModeEnabled
 
             mediaSourceFactory.nuvioPerformanceModeEnabled = playerSettings.nuvioPerformanceModeEnabled
-            if (playerSettings.parallelNetworkEnabled && !isTorrentStream) {
+            if (playerSettings.parallelNetworkEnabled && !isTorrentStream && !isLoopbackOrSmbUrl) {
                 mediaSourceFactory.useParallelConnections = playerSettings.useParallelConnections
                 mediaSourceFactory.parallelConnectionCount = playerSettings.parallelConnectionCount
                 mediaSourceFactory.parallelChunkSizeKb = playerSettings.parallelChunkSizeKb
@@ -2012,6 +2024,7 @@ internal fun PlayerRuntimeController.initializePlayer(
                             reuseEvaluation = decoderReuseEvaluation
                         )
                         onVideoInputFormatForHdr(format)
+                        maybeApplyRuntimeTrackFrameRate(format)
                     }
 
                     override fun onVideoSizeChanged(eventTime: AnalyticsListener.EventTime, videoSize: androidx.media3.common.VideoSize) {
@@ -2335,6 +2348,7 @@ internal fun PlayerRuntimeController.buildStartupSubtitleConfigurations(startupS
 }
 
 internal fun PlayerRuntimeController.resetLoadingOverlayForNewStream() {
+    afrAppliedStreamUrl = null
     cancelFirstFrameWatchdog()
     cancelStallWatchdog()
     scheduleSourceStartupTimeout()

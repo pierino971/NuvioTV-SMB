@@ -384,7 +384,7 @@ data class PlayerSettings(
     val mpvHi10pGnextSoftwareFallbackEnabled: Boolean = false,
     val mpvHardwareDecodeMode: MpvHardwareDecodeMode = MpvHardwareDecodeMode.HARDWARE_DIRECT,
     // Display settings
-    val frameRateMatchingMode: FrameRateMatchingMode = FrameRateMatchingMode.OFF,
+    val frameRateMatchingMode: FrameRateMatchingMode = FrameRateMatchingMode.START_STOP,
     val resolutionMatchingEnabled: Boolean = false,
     // Stream selection settings
     val streamAutoPlayMode: StreamAutoPlayMode = StreamAutoPlayMode.SINGLE_STREAM,
@@ -849,6 +849,7 @@ class PlayerSettingsDataStore @Inject constructor(
     private val migrationBufferBudgetManagedExoDoneKey = booleanPreferencesKey("migration_buffer_budget_managed_exo_done")
     private val migrationVodCacheBackBufferZeroedDoneKey = booleanPreferencesKey("migration_vod_cache_back_buffer_zeroed_done")
     private val migrationAutoPlaySingleStreamDoneKey = booleanPreferencesKey("migration_auto_play_single_stream_done")
+    private val migrationAfrDefaultStartStopDoneKey = booleanPreferencesKey("migration_afr_default_start_stop_done")
     init {
         ioScope.launch {
             profileManager.activeProfileId.collect { pid ->
@@ -1014,6 +1015,14 @@ class PlayerSettingsDataStore @Inject constructor(
                     prefs[migrationAutoPlaySingleStreamDoneKey] = true
                 }
 
+                val afrDefaultMigrated = prefs[migrationAfrDefaultStartStopDoneKey] ?: false
+                if (!afrDefaultMigrated) {
+                    if (prefs[frameRateMatchingModeKey] == null && prefs[frameRateMatchingKey] != false) {
+                        prefs[frameRateMatchingModeKey] = FrameRateMatchingMode.START_STOP.name
+                    }
+                    prefs[migrationAfrDefaultStartStopDoneKey] = true
+                }
+
                 val min = prefs[minBufferMsKey]
                 val max = prefs[maxBufferMsKey]
                 if (min != null && max != null && max < min) prefs[maxBufferMsKey] = min
@@ -1168,7 +1177,7 @@ class PlayerSettingsDataStore @Inject constructor(
                 mpvHardwareDecodeMode = parseMpvHardwareDecodeMode(prefs[mpvHardwareDecodeModeKey]),
                 frameRateMatchingMode = prefs[frameRateMatchingModeKey]?.let {
                     runCatching { FrameRateMatchingMode.valueOf(it) }.getOrNull()
-                } ?: if (prefs[frameRateMatchingKey] == true) FrameRateMatchingMode.START_STOP else FrameRateMatchingMode.OFF,
+                } ?: if (prefs[frameRateMatchingKey] == false) FrameRateMatchingMode.OFF else FrameRateMatchingMode.START_STOP,
                 resolutionMatchingEnabled = prefs[resolutionMatchingEnabledKey] ?: false,
                 streamAutoPlayMode = prefs[streamAutoPlayModeKey]?.let {
                     runCatching { StreamAutoPlayMode.valueOf(it) }.getOrDefault(StreamAutoPlayMode.SINGLE_STREAM)

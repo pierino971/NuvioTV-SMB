@@ -272,7 +272,12 @@ internal class PlayerMediaSourceFactory(private val context: Context) {
                 "safeNativeMb=${NuvioExoPlayerPerformanceHelper.getSafeNativeMemoryLimitMb(context)} " +
                 "parallel=${if (useParallelConnections) parallelConnectionCount else 0} chunkKb=$parallelChunkSizeKb"
         )
-        val useChunkSessionSource = !nativeUsenet && useParallelConnections && !isHls && !isDash
+        val useChunkSessionSource = shouldUseParallelChunkSession(
+            url = url,
+            useParallelConnections = useParallelConnections && !nativeUsenet,
+            isHls = isHls,
+            isDash = isDash
+        )
         parallelStartupPrefetchUnlocked.set(!useChunkSessionSource)
         val networkProgressiveFactory: DataSource.Factory = if (useChunkSessionSource) {
             val sessionConnections = parallelConnectionCount
@@ -510,11 +515,7 @@ internal class PlayerMediaSourceFactory(private val context: Context) {
             })
     }
 
-    private fun shouldUseVodCache(url: String): Boolean {
-        if (com.nuvio.tv.core.usenet.UsenetSidecar.isSessionUrl(url)) return false
-        val scheme = Uri.parse(url).scheme?.lowercase()
-        return scheme == "https" || scheme == "http"
-    }
+    private fun shouldUseVodCache(url: String): Boolean = shouldUseVodCacheForUrl(url)
 
     private fun resolveVodCacheMaxBytes(): Long {
         val minBytes = PlayerSettings.MIN_VOD_CACHE_SIZE_MB.toLong() * 1024L * 1024L
@@ -738,6 +739,21 @@ internal class PlayerMediaSourceFactory(private val context: Context) {
         internal fun isLoopbackUrl(url: String): Boolean {
             val host = url.toHttpUrlOrNull()?.host ?: return false
             return host == "127.0.0.1" || host == "::1" || host.equals("localhost", ignoreCase = true)
+        }
+
+        internal fun shouldUseParallelChunkSession(
+            url: String,
+            useParallelConnections: Boolean,
+            isHls: Boolean,
+            isDash: Boolean
+        ): Boolean = useParallelConnections && !isHls && !isDash && !isLoopbackUrl(url)
+
+        internal fun shouldUseVodCacheForUrl(url: String): Boolean {
+            if (com.nuvio.tv.core.usenet.UsenetSidecar.isSessionUrl(url)) return false
+            if (isLoopbackUrl(url)) return false
+            val scheme = runCatching { Uri.parse(url).scheme?.lowercase() }.getOrNull()
+                ?: url.substringBefore(':', "").lowercase().takeIf { it.isNotBlank() }
+            return scheme == "https" || scheme == "http"
         }
 
         fun parseHeaders(headers: String?): Map<String, String> {

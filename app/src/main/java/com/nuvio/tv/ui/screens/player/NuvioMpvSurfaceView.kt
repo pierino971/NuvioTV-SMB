@@ -1098,6 +1098,23 @@ class NuvioMpvSurfaceView @JvmOverloads constructor(
         return width.toFloat() / height.toFloat()
     }
 
+    fun readVideoFrameRate(): Float? {
+        if (!initialized) return null
+        val fps = runCatching {
+            mpv.getPropertyDouble("container-fps")
+                ?: mpv.getPropertyDouble("estimated-vf-fps")
+        }.getOrNull() ?: return null
+        val floatFps = fps.toFloat()
+        return floatFps.takeIf { it.isFinite() && it in 10f..120f }
+    }
+
+    fun readVideoDimensions(): Pair<Int, Int>? {
+        if (!initialized) return null
+        val w = runCatching { mpv.getPropertyInt("video-params/w") }.getOrNull()?.takeIf { it > 0 } ?: return null
+        val h = runCatching { mpv.getPropertyInt("video-params/h") }.getOrNull()?.takeIf { it > 0 } ?: return null
+        return w to h
+    }
+
     companion object {
         private const val TAG = "NuvioMpvSurfaceView"
         private const val MPV_SUBTITLE_REFERENCE_HEIGHT = 720f

@@ -139,8 +139,8 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         minSdk = 24
         targetSdk = 36
-        versionCode = 1091
-        versionName = "1.2.0-smb-beta2"
+        versionCode = 1092
+        versionName = "1.2.0-smb-beta3"
         providers.gradleProperty("nuvioVersionName").orNull?.trim()?.takeIf { it.isNotEmpty() }?.let {
             versionName = it
         }

@@ -219,6 +219,34 @@ object FrameRateUtils {
         return weight
     }
 
+    internal fun resolveActivityDisplay(activity: Activity): Display? {
+        activity.window?.decorView?.display?.let { return it }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching { activity.display }.getOrNull()?.let { return it }
+        }
+        @Suppress("DEPRECATION")
+        return runCatching { activity.windowManager?.defaultDisplay }.getOrNull()
+    }
+
+    internal fun isLoopbackProbeUrl(url: String): Boolean {
+        val rawHost = parseUriHost(url).trim().lowercase(Locale.ROOT)
+        val normalizedHost = when {
+            rawHost.startsWith('[') -> {
+                val close = rawHost.indexOf(']')
+                if (close > 0) rawHost.substring(1, close) else rawHost
+            }
+            rawHost.count { it == ':' } == 1 -> rawHost.substringBefore(':')
+            else -> rawHost
+        }
+        return normalizedHost == "127.0.0.1" || normalizedHost == "localhost" || normalizedHost == "::1"
+    }
+
+    internal fun isLoopbackSmbUrl(url: String): Boolean {
+        if (!isLoopbackProbeUrl(url)) return false
+        val path = parseUriPath(url)
+        return path.startsWith("/smb/")
+    }
+
     private fun recordOriginalMode(display: Display) {
         if (originalModeId == null) {
             originalModeId = display.mode.modeId
@@ -238,8 +266,7 @@ object FrameRateUtils {
         if (detectedFps !in 23.5f..24.5f) return detectedFps
 
         return try {
-            val window = activity.window ?: return detectedFps
-            val display = window.decorView.display ?: return detectedFps
+            val display = resolveActivityDisplay(activity) ?: return detectedFps
             val activeMode = display.mode
             val sameSizeModes = display.supportedModes.filter {
                 it.physicalWidth == activeMode.physicalWidth &&
@@ -370,7 +397,7 @@ object FrameRateUtils {
 
         val switchPlan = withContext(Dispatchers.Main) {
             val window = activity.window ?: return@withContext null
-            val display = window.decorView.display ?: return@withContext null
+            val display = resolveActivityDisplay(activity) ?: return@withContext null
             val activeMode = display.mode
             val supportedModes = display.supportedModes.toList()
 
@@ -423,7 +450,7 @@ object FrameRateUtils {
 
         while (System.currentTimeMillis() - start < SWITCH_TIMEOUT_MS) {
             val mode = withContext(Dispatchers.Main) {
-                activity.window?.decorView?.display?.mode
+                resolveActivityDisplay(activity)?.mode
             } ?: break
 
             lastMode = mode
@@ -467,7 +494,7 @@ object FrameRateUtils {
 
         return try {
             val window = activity.window ?: return false
-            val display = window.decorView.display ?: return false
+            val display = resolveActivityDisplay(activity) ?: return false
             if (display.mode.modeId == targetModeId) {
                 originalModeId = null
                 true
@@ -787,40 +814,66 @@ object FrameRateUtils {
         val fileLength = file.length()
         return runCatching {
             java.io.RandomAccessFile(file, "r").use { raf ->
-                // Check head (first 4 MB)
-                val headLen = fileLength.coerceAtMost(4_194_304L).toInt()
-                val headBytes = ByteArray(headLen)
-                raf.seek(0L)
-                raf.readFully(headBytes)
-                for (i in 0 until headBytes.size - 3) {
-                    if (headBytes[i] == 0x6d.toByte() &&
-                        headBytes[i + 1] == 0x6f.toByte() &&
-                        headBytes[i + 2] == 0x6f.toByte() &&
-                        headBytes[i + 3] == 0x76.toByte()
-                    ) {
-                        return@use true
-                    }
+                // Check head (first 4 MB) using bounded 64 KB buffer to avoid heap spikes on 2 GB TV boxes.
+                val headLen = fileLength.coerceAtMost(4_194_304L)
+                if (scanRangeForAscii4(raf, 0L, headLen, 0x6d, 0x6f, 0x6f, 0x76)) {
+                    return@use true
                 }
 
-                // Check tail (last 32 MB) if file is larger than 4 MB
+                // Check tail (last 32 MB) if file is larger than 4 MB.
                 if (fileLength > 4_194_304L) {
-                    val tailSize = (fileLength - 4_194_304L).coerceAtMost(33_554_432L).toInt()
-                    val tailBytes = ByteArray(tailSize)
-                    raf.seek(fileLength - tailSize)
-                    raf.readFully(tailBytes)
-                    for (i in 0 until tailBytes.size - 3) {
-                        if (tailBytes[i] == 0x6d.toByte() &&
-                            tailBytes[i + 1] == 0x6f.toByte() &&
-                            tailBytes[i + 2] == 0x6f.toByte() &&
-                            tailBytes[i + 3] == 0x76.toByte()
-                        ) {
-                            return@use true
-                        }
+                    val tailSize = (fileLength - 4_194_304L).coerceAtMost(33_554_432L)
+                    if (scanRangeForAscii4(raf, fileLength - tailSize, tailSize, 0x6d, 0x6f, 0x6f, 0x76)) {
+                        return@use true
                     }
                 }
                 false
             }
         }.getOrDefault(false)
+    }
+
+    private fun scanRangeForAscii4(
+        raf: java.io.RandomAccessFile,
+        startOffset: Long,
+        length: Long,
+        b0: Int,
+        b1: Int,
+        b2: Int,
+        b3: Int
+    ): Boolean {
+        if (length < 4L) return false
+        val t0 = b0.toByte()
+        val t1 = b1.toByte()
+        val t2 = b2.toByte()
+        val t3 = b3.toByte()
+        val buffer = ByteArray(65_536)
+        raf.seek(startOffset)
+        var remaining = length
+        var carry = 0
+        while (remaining > 0L) {
+            val toRead = minOf((buffer.size - carry).toLong(), remaining).toInt()
+            val read = raf.read(buffer, carry, toRead)
+            if (read <= 0) break
+            val available = carry + read
+            val lastStart = available - 4
+            var i = 0
+            while (i <= lastStart) {
+                if (buffer[i] == t0 &&
+                    buffer[i + 1] == t1 &&
+                    buffer[i + 2] == t2 &&
+                    buffer[i + 3] == t3
+                ) {
+                    return true
+                }
+                i++
+            }
+            carry = minOf(3, available)
+            if (carry > 0) {
+                System.arraycopy(buffer, available - carry, buffer, 0, carry)
+            }
+            remaining -= read
+        }
+        return false
     }
 
     fun detectFrameRateWithOkHttpProbe(
@@ -865,7 +918,10 @@ object FrameRateUtils {
         try {
             // Pay cold debrid/CDN TTFB on a tiny Range so the real 4 MB head + moov/Tracks tail
             // run on a warmed origin/connection instead of racing the preflight budget.
-            warmHttpOriginForAfrProbe(targetUrl, headers, isCancelled)
+            // Skip for loopback SMB proxy URLs to avoid an extra open/read/close cycle.
+            if (!isLoopbackSmbUrl(targetUrl)) {
+                warmHttpOriginForAfrProbe(targetUrl, headers, isCancelled)
+            }
 
             // Pass 1: Head Range Probe (first 4 MB - bytes=0-4194303)
             val headMaxBytes = 4_194_304L + 65_536L
@@ -912,11 +968,12 @@ object FrameRateUtils {
                     return null
                 }
 
-                if (!isMp4Detected || hasMoovAtom(tempFile)) {
+                val mp4HasMoov = isMp4Detected && hasMoovAtom(tempFile)
+                if (!isMp4Detected || mp4HasMoov) {
                     val detection = detectFrameRateFromLocalFile(
                         context = context,
                         file = tempFile,
-                        allowTimestampSampling = false
+                        allowTimestampSampling = mp4HasMoov
                     )
                     if (detection != null) {
                         Log.d(TAG, "OkHttp AFR probe Pass 1 (head 4MB) succeeded: FPS=${detection.snapped}")
@@ -1349,7 +1406,7 @@ object FrameRateUtils {
                         if (fileOffset > 0L) {
                             raf.seek(fileOffset)
                         }
-                        val buffer = ByteArray(8192)
+                        val buffer = ByteArray(65_536)
                         var totalRead = 0L
                         while (totalRead < maxBytes) {
                             if (isCancelled()) {
@@ -1593,10 +1650,7 @@ object FrameRateUtils {
                 ?.takeIf { it > 0 }
             val interlaced = videoFormat?.let(::mediaFormatInterlaced) == true
 
-            val declaredFrameRate = videoFormat
-                ?.takeIf { it.containsKey(android.media.MediaFormat.KEY_FRAME_RATE) }
-                ?.runCatching { getFloat(android.media.MediaFormat.KEY_FRAME_RATE) }
-                ?.getOrNull()
+            val declaredFrameRate = videoFormat?.let(::readDeclaredFrameRateFromMediaFormat)
             if (declaredFrameRate != null && isValidVideoFrameRate(declaredFrameRate)) {
                 return FrameRateDetection(
                     raw = declaredFrameRate,
@@ -2994,6 +3048,23 @@ object FrameRateUtils {
         return candidate.lowercase(Locale.ROOT)
     }
 
+    internal fun readDeclaredFrameRateFromMediaFormat(format: android.media.MediaFormat): Float? {
+        if (!format.containsKey(android.media.MediaFormat.KEY_FRAME_RATE)) return null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching { format.getNumber(android.media.MediaFormat.KEY_FRAME_RATE)?.toFloat() }
+                .getOrNull()
+                ?.takeIf { it.isFinite() && it > 0f }
+                ?.let { return it }
+        }
+        runCatching { format.getFloat(android.media.MediaFormat.KEY_FRAME_RATE) }
+            .getOrNull()
+            ?.takeIf { it.isFinite() && it > 0f }
+            ?.let { return it }
+        return runCatching { format.getInteger(android.media.MediaFormat.KEY_FRAME_RATE).toFloat() }
+            .getOrNull()
+            ?.takeIf { it.isFinite() && it > 0f }
+    }
+
     /** Host extraction that tolerates missing/stub Android Uri in JVM unit tests. */
     private fun parseUriHost(url: String): String {
         val fromUri = try {
@@ -3007,6 +3078,21 @@ object FrameRateUtils {
         if (afterScheme.isEmpty()) return ""
         val authority = afterScheme.substringBefore('/').substringBefore('?')
         return authority.substringAfter('@')
+    }
+
+    /** Path extraction that tolerates missing/stub Android Uri in JVM unit tests. */
+    private fun parseUriPath(url: String): String {
+        val fromUri = try {
+            Uri.parse(url).path
+        } catch (_: Throwable) {
+            null
+        }
+        if (!fromUri.isNullOrBlank()) return fromUri
+        val afterScheme = url.substringAfter("://", missingDelimiterValue = "")
+        if (afterScheme.isEmpty()) return ""
+        val slash = afterScheme.indexOf('/')
+        if (slash < 0) return ""
+        return afterScheme.substring(slash).substringBefore('?').substringBefore('#')
     }
 
     private fun isResolveProxyUrl(sourceUrl: String): Boolean {

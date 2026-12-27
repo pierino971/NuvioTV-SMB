@@ -42,7 +42,9 @@ object DisplayCapabilities {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
             return Snapshot.Unknown
         }
-        val display = activity.window?.decorView?.display ?: return Snapshot.Unknown
+        val display = activity.window?.decorView?.display
+            ?: FrameRateUtils.resolveActivityDisplay(activity)
+            ?: return Snapshot.Unknown
         val modes = display.supportedModes.toList()
         val current = display.mode
         val (afr, res) = deriveSupport(modes, current.modeId)

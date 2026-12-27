@@ -2,6 +2,7 @@ package com.nuvio.tv.ui.screens.player
 
 import com.nuvio.tv.core.player.FrameRateUtils
 import com.nuvio.tv.data.local.FrameRateMatchingMode
+import com.nuvio.tv.data.local.PlayerSettings
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -161,5 +162,89 @@ class AfrPreflightPolicyTest {
         assertTrue(shouldSkipDuplicate(false, FrameRateSource.PROBE))
         assertTrue(shouldSkipDuplicate(false, FrameRateSource.TRACK))
         assertTrue(shouldSkipDuplicate(true, FrameRateSource.PROBE))
+    }
+
+    @Test
+    fun `default frame rate matching mode is START_STOP`() {
+        assertEquals(FrameRateMatchingMode.START_STOP, PlayerSettings().frameRateMatchingMode)
+        assertEquals(FrameRateMatchingMode.START_STOP, PlayerUiState().frameRateMatchingMode)
+    }
+
+    @Test
+    fun `shouldTriggerRuntimeTrackAfr gates runtime fallback safely`() {
+        val url = "http://127.0.0.1:12345/smb/tok/movie.mkv"
+        assertTrue(
+            shouldTriggerRuntimeTrackAfr(
+                frameRateMatchingMode = FrameRateMatchingMode.START_STOP,
+                afrProbeRunning = false,
+                afrAppliedStreamUrl = null,
+                currentStreamUrl = url,
+                runtimeAfrJobActive = false,
+                rawFrameRate = 23.976f
+            )
+        )
+        assertTrue(
+            shouldTriggerRuntimeTrackAfr(
+                frameRateMatchingMode = FrameRateMatchingMode.START,
+                afrProbeRunning = false,
+                afrAppliedStreamUrl = "http://127.0.0.1:12345/smb/other/prev.mkv",
+                currentStreamUrl = url,
+                runtimeAfrJobActive = false,
+                rawFrameRate = 50f
+            )
+        )
+        assertFalse(
+            shouldTriggerRuntimeTrackAfr(
+                frameRateMatchingMode = FrameRateMatchingMode.OFF,
+                afrProbeRunning = false,
+                afrAppliedStreamUrl = null,
+                currentStreamUrl = url,
+                runtimeAfrJobActive = false,
+                rawFrameRate = 23.976f
+            )
+        )
+        assertFalse(
+            shouldTriggerRuntimeTrackAfr(
+                frameRateMatchingMode = FrameRateMatchingMode.START_STOP,
+                afrProbeRunning = true,
+                afrAppliedStreamUrl = null,
+                currentStreamUrl = url,
+                runtimeAfrJobActive = false,
+                rawFrameRate = 23.976f
+            )
+        )
+        assertFalse(
+            shouldTriggerRuntimeTrackAfr(
+                frameRateMatchingMode = FrameRateMatchingMode.START_STOP,
+                afrProbeRunning = false,
+                afrAppliedStreamUrl = url,
+                currentStreamUrl = url,
+                runtimeAfrJobActive = false,
+                rawFrameRate = 23.976f
+            )
+        )
+        assertFalse(
+            shouldTriggerRuntimeTrackAfr(
+                frameRateMatchingMode = FrameRateMatchingMode.START_STOP,
+                afrProbeRunning = false,
+                afrAppliedStreamUrl = null,
+                currentStreamUrl = url,
+                runtimeAfrJobActive = true,
+                rawFrameRate = 23.976f
+            )
+        )
+        for (badFps in listOf(0f, -24f, 5f, 240f, Float.NaN, Float.POSITIVE_INFINITY)) {
+            assertFalse(
+                "Expected false for rawFrameRate=$badFps",
+                shouldTriggerRuntimeTrackAfr(
+                    frameRateMatchingMode = FrameRateMatchingMode.START_STOP,
+                    afrProbeRunning = false,
+                    afrAppliedStreamUrl = null,
+                    currentStreamUrl = url,
+                    runtimeAfrJobActive = false,
+                    rawFrameRate = badFps
+                )
+            )
+        }
     }
 }

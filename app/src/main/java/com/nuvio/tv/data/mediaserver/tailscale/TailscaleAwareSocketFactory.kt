@@ -22,7 +22,7 @@ internal class TailscaleAwareSocketFactory(
     private val isOverlayHost: (String) -> Boolean = { TailscaleRepository.isTailscaleOverlayHost(it) }
 ) : SocketFactory() {
 
-    override fun createSocket(): Socket = Socket().apply { tcpNoDelay = true }
+    override fun createSocket(): Socket = configureSocket(Socket())
 
     override fun createSocket(host: String, port: Int): Socket =
         connectWithRouting(host, port)
@@ -52,7 +52,7 @@ internal class TailscaleAwareSocketFactory(
             if (socks != null) {
                 return connectViaSocks5(socks.first, socks.second, effectiveHost, port, socksConnectTimeoutMs)
             }
-            val directSocket = Socket().apply { tcpNoDelay = true }
+            val directSocket = configureSocket(Socket())
             return try {
                 directSocket.connect(InetSocketAddress(effectiveHost, port), directConnectTimeoutMs)
                 directSocket
@@ -70,7 +70,7 @@ internal class TailscaleAwareSocketFactory(
         )
         var directSocket: Socket? = null
         val directErr: IOException = try {
-            directSocket = Socket().apply { tcpNoDelay = true }
+            directSocket = configureSocket(Socket())
             directSocket.connect(InetSocketAddress(effectiveHost, port), probeTimeoutMs)
             return directSocket
         } catch (err: IOException) {
@@ -103,6 +103,13 @@ internal class TailscaleAwareSocketFactory(
     }
 
     internal companion object {
+        private const val SMB_SOCKET_RECEIVE_BUFFER_BYTES = 512 * 1024
+
+        private fun configureSocket(socket: Socket): Socket = socket.apply {
+            tcpNoDelay = true
+            runCatching { receiveBufferSize = SMB_SOCKET_RECEIVE_BUFFER_BYTES }
+        }
+
         fun connectViaSocks5(
             proxyPort: Int,
             authToken: String,
@@ -116,7 +123,7 @@ internal class TailscaleAwareSocketFactory(
             val userBytes = "nuvio".encodeToByteArray()
             require(tokenBytes.size in 1..255) { "Invalid SOCKS5 auth token length" }
 
-            val socket = Socket().apply { tcpNoDelay = true }
+            val socket = configureSocket(Socket())
             try {
                 socket.connect(InetSocketAddress("127.0.0.1", proxyPort), connectTimeoutMs)
                 socket.soTimeout = connectTimeoutMs

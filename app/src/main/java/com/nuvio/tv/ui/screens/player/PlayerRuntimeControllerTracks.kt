@@ -93,6 +93,7 @@ internal fun PlayerRuntimeController.updateAvailableTracks(tracks: Tracks) {
                             }
                         }
                         matchFieldRateForInterlacedTrack(format)
+                        maybeApplyRuntimeTrackFrameRate(format)
                     }
                     // Extract video codec, resolution, and bitrate for stream info
                     currentVideoCodec = CustomDefaultTrackNameProvider.resolveCodecName(format.sampleMimeType, format.codecs)

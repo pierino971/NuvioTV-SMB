@@ -27,9 +27,29 @@ internal const val AFR_PREFLIGHT_TOTAL_TIMEOUT_MS = 18_000L
 /** Minimum remaining time to attempt NextLib / extractor after OkHttp. */
 internal const val AFR_PREFLIGHT_MIN_STAGE_MS = 2_000L
 
+internal fun shouldTriggerRuntimeTrackAfr(
+    frameRateMatchingMode: FrameRateMatchingMode,
+    afrProbeRunning: Boolean,
+    afrAppliedStreamUrl: String?,
+    currentStreamUrl: String,
+    runtimeAfrJobActive: Boolean,
+    rawFrameRate: Float
+): Boolean = frameRateMatchingMode != FrameRateMatchingMode.OFF &&
+    !afrProbeRunning &&
+    currentStreamUrl.isNotBlank() &&
+    afrAppliedStreamUrl != currentStreamUrl &&
+    !runtimeAfrJobActive &&
+    rawFrameRate.isFinite() &&
+    rawFrameRate in 10f..120f
+
 /** A stream switch or a player release: a preflight still running for the old stream stands down. */
 internal fun PlayerRuntimeController.cancelAfrPreflight() {
     afrPreflightGate.cancel()
+    runtimeAfrSwitchJob?.cancel()
+    runtimeAfrSwitchJob = null
+    fieldRateSwitchJob?.cancel()
+    fieldRateSwitchJob = null
+    afrAppliedStreamUrl = null
     _uiState.update { it.copy(afrProbeRunning = false) }
 }
 
@@ -46,6 +66,7 @@ internal suspend fun PlayerRuntimeController.runAfrPreflightIfEnabled(
     mpvDelayStartAfterAfrSwitch = false
 
     if (frameRateMatchingMode == FrameRateMatchingMode.OFF) {
+        afrAppliedStreamUrl = null
         _uiState.update {
             it.clearFrameRateDetection().copy(afrProbeRunning = false)
         }
@@ -101,7 +122,7 @@ internal suspend fun PlayerRuntimeController.runAfrPreflightIfEnabled(
             )
             val initialDisplayModeId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 withContext(Dispatchers.Main) {
-                    activity.window?.decorView?.display?.mode?.modeId
+                    FrameRateUtils.resolveActivityDisplay(activity)?.mode?.modeId
                 }
             } else {
                 null
@@ -118,6 +139,7 @@ internal suspend fun PlayerRuntimeController.runAfrPreflightIfEnabled(
             if (isStale()) return
 
             if (result != null) {
+                afrAppliedStreamUrl = url
                 val switchedDisplayMode = initialDisplayModeId != null &&
                     initialDisplayModeId != result.appliedMode.modeId
                 mpvDelayStartAfterAfrSwitch = switchedDisplayMode
@@ -240,7 +262,7 @@ internal suspend fun PlayerRuntimeController.runAfrPreflightIfEnabled(
         )
         val initialDisplayModeId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             withContext(Dispatchers.Main) {
-                activity.window?.decorView?.display?.mode?.modeId
+                FrameRateUtils.resolveActivityDisplay(activity)?.mode?.modeId
             }
         } else {
             null
@@ -257,6 +279,7 @@ internal suspend fun PlayerRuntimeController.runAfrPreflightIfEnabled(
         if (isStale()) return
 
         if (result != null) {
+            afrAppliedStreamUrl = url
             val switchedDisplayMode = initialDisplayModeId != null &&
                 initialDisplayModeId != result.appliedMode.modeId
             mpvDelayStartAfterAfrSwitch = switchedDisplayMode
@@ -296,7 +319,7 @@ internal fun PlayerRuntimeController.matchFieldRateForInterlacedTrack(format: an
     if (fieldRate == frameRate) return
     if (fieldRateSwitchJob?.isActive == true) return
     val activity = currentHostActivity() ?: return
-    val refresh = activity.window?.decorView?.display?.mode?.refreshRate ?: return
+    val refresh = FrameRateUtils.resolveActivityDisplay(activity)?.mode?.refreshRate ?: return
     if (!FrameRateUtils.isFrameRateNotFieldRate(refresh, frameRate)) return
     Log.i(PlayerRuntimeController.TAG, "AFR: track is interlaced at ${frameRate}fps, display at ${refresh}Hz; switching to field rate")
     val resolutionMatching = currentPlayerSettingsForReport.resolutionMatchingEnabled
@@ -319,4 +342,87 @@ internal fun PlayerRuntimeController.matchFieldRateForInterlacedTrack(format: an
             )
         }
     }
+}
+
+/**
+ * Runtime AFR fallback for ExoPlayer and libmpv when preflight timed out, skipped, or failed
+ * to read the frame rate from the container header (common on Android 9 / large MKVs over SMB).
+ */
+internal fun PlayerRuntimeController.maybeApplyRuntimeFrameRate(
+    rawFrameRate: Float,
+    videoWidth: Int?,
+    videoHeight: Int?,
+    interlaced: Boolean = false
+) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+    val state = _uiState.value
+    val streamUrlAtStart = currentStreamUrl
+    if (!shouldTriggerRuntimeTrackAfr(
+            frameRateMatchingMode = state.frameRateMatchingMode,
+            afrProbeRunning = state.afrProbeRunning,
+            afrAppliedStreamUrl = afrAppliedStreamUrl,
+            currentStreamUrl = streamUrlAtStart,
+            runtimeAfrJobActive = runtimeAfrSwitchJob?.isActive == true,
+            rawFrameRate = rawFrameRate
+        )
+    ) {
+        return
+    }
+    val activity = currentHostActivity() ?: return
+    val headersAtStart = currentHeaders
+    val filenameAtStart = currentFilename
+    val snapped = FrameRateUtils.snapToStandardRate(rawFrameRate)
+    val targetFrameRate = FrameRateUtils.displayRateFor(
+        frameRate = FrameRateUtils.refineFrameRateForDisplay(
+            activity = activity,
+            detectedFps = snapped,
+            prefer23976Near24 = rawFrameRate in 23.95f..23.999f
+        ),
+        interlaced = interlaced
+    )
+    FrameRateUtils.cacheFrameRate(
+        url = streamUrlAtStart,
+        headers = headersAtStart,
+        detection = FrameRateUtils.FrameRateDetection(
+            raw = rawFrameRate,
+            snapped = snapped,
+            videoWidth = videoWidth,
+            videoHeight = videoHeight,
+            interlaced = interlaced
+        ),
+        filename = filenameAtStart
+    )
+    val resolutionMatching = currentPlayerSettingsForReport.resolutionMatchingEnabled
+    runtimeAfrSwitchJob = scope.launch {
+        val result = FrameRateUtils.matchFrameRateAndWait(
+            activity = activity,
+            frameRate = targetFrameRate,
+            videoWidth = videoWidth,
+            videoHeight = videoHeight,
+            resolutionMatchingEnabled = resolutionMatching
+        )
+        if (currentStreamUrl != streamUrlAtStart) return@launch
+        afrAppliedStreamUrl = streamUrlAtStart
+        if (result != null) {
+            _uiState.update {
+                it.copy(
+                    displayModeInfo = DisplayModeInfo(
+                        width = result.appliedMode.physicalWidth,
+                        height = result.appliedMode.physicalHeight,
+                        refreshRate = result.appliedMode.refreshRate
+                    ),
+                    showDisplayModeInfo = true
+                )
+            }
+        }
+    }
+}
+
+internal fun PlayerRuntimeController.maybeApplyRuntimeTrackFrameRate(format: androidx.media3.common.Format) {
+    maybeApplyRuntimeFrameRate(
+        rawFrameRate = format.frameRate,
+        videoWidth = format.width.takeIf { it > 0 },
+        videoHeight = format.height.takeIf { it > 0 },
+        interlaced = com.nuvio.tv.core.player.VideoInterlace.isInterlaced(format)
+    )
 }

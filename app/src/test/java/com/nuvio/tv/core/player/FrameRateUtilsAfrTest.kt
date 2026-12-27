@@ -1133,6 +1133,37 @@ class FrameRateUtilsAfrTest {
     }
 
     @Test
+    fun `hasMoovAtom detects moov split across 64KB chunk boundary`() {
+        val temp = java.io.File.createTempFile("moov_boundary_", ".tmp")
+        try {
+            val data = ByteArray(131_072) { 0x41 }
+            // Split "moov" across byte 65534..65537 (spanning the 64 KB buffer boundary)
+            data[65_534] = 'm'.code.toByte()
+            data[65_535] = 'o'.code.toByte()
+            data[65_536] = 'o'.code.toByte()
+            data[65_537] = 'v'.code.toByte()
+            temp.writeBytes(data)
+
+            assertTrue("Must detect moov split across 64 KB boundary", FrameRateUtils.hasMoovAtom(temp))
+        } finally {
+            temp.delete()
+        }
+    }
+
+    @Test
+    fun `isLoopbackProbeUrl and isLoopbackSmbUrl classify loopback and SMB URLs accurately`() {
+        assertTrue(FrameRateUtils.isLoopbackProbeUrl("http://127.0.0.1:45678/smb/tok/movie.mkv"))
+        assertTrue(FrameRateUtils.isLoopbackProbeUrl("http://localhost:8080/video.mp4"))
+        assertTrue(FrameRateUtils.isLoopbackProbeUrl("http://[::1]:8080/smb/tok/movie.mkv"))
+        assertFalse(FrameRateUtils.isLoopbackProbeUrl("https://cdn.example.com/smb/tok/movie.mkv"))
+
+        assertTrue(FrameRateUtils.isLoopbackSmbUrl("http://127.0.0.1:45678/smb/tok/movie.mkv"))
+        assertTrue(FrameRateUtils.isLoopbackSmbUrl("http://[::1]:45678/smb/tok/movie.mkv"))
+        assertFalse(FrameRateUtils.isLoopbackSmbUrl("http://127.0.0.1:45678/stream/movie.mkv"))
+        assertFalse(FrameRateUtils.isLoopbackSmbUrl("https://cdn.example.com/smb/tok/movie.mkv"))
+    }
+
+    @Test
     fun `snapToStandardRate preserves 23_976 accurately`() {
         val snapped = FrameRateUtils.snapToStandardRate(23.976025f)
         assertNear(24000f / 1001f, snapped)

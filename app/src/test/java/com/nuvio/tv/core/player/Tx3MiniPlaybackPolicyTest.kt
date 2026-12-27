@@ -64,8 +64,19 @@ class Tx3MiniPlaybackPolicyTest {
     fun enforcesCompactBuffersLowRamLimitsAnd224MbHeapBudget() {
         val compact = Tx3MiniPlaybackPolicy.compactLoadControlParams(isLowRam = true)
         assertEquals(24 * 1024 * 1024, compact.targetBufferBytes)
+        assertEquals(2_000, compact.bufferForPlaybackAfterRebufferMs)
         assertEquals(0, compact.backBufferDurationMs)
         assertFalse(compact.prioritizeTimeOverSizeThresholds)
+
+        val compactNative = Tx3MiniPlaybackPolicy.compactLoadControlParams(isLowRam = true, useNativeAllocator = true)
+        assertEquals(32 * 1024 * 1024, compactNative.targetBufferBytes)
+        assertEquals(2_000, compactNative.bufferForPlaybackAfterRebufferMs)
+        assertEquals(0, compactNative.backBufferDurationMs)
+        assertFalse(compactNative.prioritizeTimeOverSizeThresholds)
+
+        assertTrue(Tx3MiniPlaybackPolicy.shouldUseNativeCompactAllocator(sdkInt = 28))
+        assertTrue(Tx3MiniPlaybackPolicy.shouldUseNativeCompactAllocator(sdkInt = 26))
+        assertFalse(Tx3MiniPlaybackPolicy.shouldUseNativeCompactAllocator(sdkInt = 25))
 
         val ram2Gb = 2L * 1024 * 1024 * 1024
         assertEquals(64, Tx3MiniPlaybackPolicy.safeNativeMemoryLimitMb(ram2Gb))

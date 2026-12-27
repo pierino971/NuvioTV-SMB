@@ -266,6 +266,31 @@ class PlayerMediaSourceFactoryTest {
         assertFalse(PlayerMediaSourceFactory.isLoopbackUrl(""))
     }
 
+    @Test
+    fun `loopback SMB urls disable parallel chunk sessions and vod cache while remote urls remain eligible`() {
+        val smbUrl = "http://127.0.0.1:12345/smb/tok/movie.mkv"
+        val remoteUrl = "https://cdn.example.com/movies/movie.mkv"
+
+        assertFalse(
+            PlayerMediaSourceFactory.shouldUseParallelChunkSession(
+                url = smbUrl,
+                useParallelConnections = true,
+                isHls = false,
+                isDash = false
+            )
+        )
+        assertTrue(
+            PlayerMediaSourceFactory.shouldUseParallelChunkSession(
+                url = remoteUrl,
+                useParallelConnections = true,
+                isHls = false,
+                isDash = false
+            )
+        )
+        assertFalse(PlayerMediaSourceFactory.shouldUseVodCacheForUrl(smbUrl))
+        assertTrue(PlayerMediaSourceFactory.shouldUseVodCacheForUrl(remoteUrl))
+    }
+
     private fun String.basicAuthHeader(): String =
         "Basic " + Base64.getEncoder().encodeToString(toByteArray(Charsets.UTF_8))
 }
