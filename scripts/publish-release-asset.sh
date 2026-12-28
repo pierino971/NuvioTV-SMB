@@ -77,9 +77,15 @@ ensure_release() {
       --notes-file "${notes_file}" || return 1
   fi
   local release_state
-  release_state="$(gh release view "${tag}" --repo "${repo}" --json isPrerelease,isLatest --jq '"\(.isPrerelease) \(.isLatest)"')" || return 1
-  if [[ "${release_state}" != "false true" ]]; then
-    echo "Release ${tag} promotion verification failed: expected 'false true' (isPrerelease isLatest), got '${release_state}'" >&2
+  release_state="$(gh release view "${tag}" --repo "${repo}" --json isPrerelease,isDraft --jq '"\(.isPrerelease) \(.isDraft)"')" || return 1
+  if [[ "${release_state}" != "false false" ]]; then
+    echo "Release ${tag} promotion verification failed: expected 'false false' (isPrerelease isDraft), got '${release_state}'" >&2
+    return 1
+  fi
+  local latest_tag
+  latest_tag="$(gh release view --repo "${repo}" --json tagName --jq '.tagName')" || return 1
+  if [[ "${latest_tag}" != "${tag}" ]]; then
+    echo "Release ${tag} promotion verification failed: latest release is '${latest_tag}', expected '${tag}'" >&2
     return 1
   fi
 }
