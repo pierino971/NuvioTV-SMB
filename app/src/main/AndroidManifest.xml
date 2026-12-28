@@ -55,6 +55,13 @@
             android:name="io.sentry.tombstone.enable"
             android:value="true" />
 
+        <uses-library
+            android:name="droidlogic.software.core"
+            android:required="false" />
+        <uses-library
+            android:name="droidlogic.tv.software.core"
+            android:required="false" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

@@ -27,6 +27,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -354,9 +355,29 @@ internal fun HdmiCecPermissionDialog(
 @Composable
 private fun rememberDisplayCapabilities(): DisplayCapabilities.Snapshot {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val activity = remember(context) { context.findActivity() }
     var snapshot by remember { mutableStateOf(DisplayCapabilities.Snapshot.Unknown) }
-    LaunchedEffect(activity) {
+    var probeTrigger by remember { mutableIntStateOf(0) }
+
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                probeTrigger += 1
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        val displayListener = DisplayCapabilities.registerDisplayListener(
+            context = context,
+            onDisplayChanged = { probeTrigger += 1 }
+        )
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            DisplayCapabilities.unregisterDisplayListener(context, displayListener)
+        }
+    }
+
+    LaunchedEffect(activity, probeTrigger) {
         if (activity != null) {
             snapshot = DisplayCapabilities.detectWithVendorProbe(activity)
             DisplayCapabilities.logSummary(snapshot)
@@ -414,10 +435,18 @@ private fun AfrCapabilityWarningCard(
     val resProblem = resolutionMatchingOn && !snapshot.supportsResolutionSwitching
     if (!afrProblem && !resProblem) return
 
+    val amlogicRestricted = snapshot.amlogicHardwareDetected || snapshot.amlogicDispCapMultiRate
     val bodyRes = when {
-        afrProblem && resProblem -> R.string.playback_afr_capability_both_problem_body
-        afrProblem -> R.string.playback_afr_capability_only_afr_unsupported_body
-        else -> R.string.playback_afr_capability_only_res_unsupported_body
+        afrProblem && resProblem && amlogicRestricted ->
+            R.string.playback_afr_capability_amlogic_both_restricted_body
+        afrProblem && resProblem ->
+            R.string.playback_afr_capability_both_problem_body
+        afrProblem && amlogicRestricted ->
+            R.string.playback_afr_capability_amlogic_restricted_body
+        afrProblem ->
+            R.string.playback_afr_capability_only_afr_unsupported_body
+        else ->
+            R.string.playback_afr_capability_only_res_unsupported_body
     }
     val buttonRes = when {
         afrProblem && resProblem -> R.string.playback_afr_capability_disable_both_button

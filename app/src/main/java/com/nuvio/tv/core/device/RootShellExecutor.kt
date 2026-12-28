@@ -25,28 +25,123 @@ object RootShellExecutor {
     private const val POLL_INTERVAL_MS = 25L
     private const val MAX_OUTPUT_BYTES = 64 * 1024
     private const val READER_JOIN_TIMEOUT_MS = 250L
+    internal const val NEGATIVE_CACHE_TTL_MS = 15_000L
+    private const val ROOT_CHECK_TIMEOUT_MS = 1_500L
+    private val UID_ZERO_REGEX = Regex("""\buid=0\b""")
 
-    private val SU_CANDIDATE_PATHS = listOf(
+    internal val SU_CANDIDATE_PATHS = listOf(
         "/system/xbin/su",
         "/system/bin/su",
         "/sbin/su",
-        "/su/bin/su"
+        "/su/bin/su",
+        "/vendor/bin/su",
+        "/debug_ramdisk/su",
+        "/sbin/.magisk/bin/su",
+        "/data/local/bin/su"
     )
 
-    fun findSuBinary(): File? =
-        SU_CANDIDATE_PATHS.asSequence()
-            .map(::File)
-            .firstOrNull { it.exists() && it.canExecute() }
+    private val rootVerifyLock = Any()
 
-    fun isSuAvailable(): Boolean = findSuBinary() != null
+    @Volatile
+    private var verifiedRootCached: Boolean? = null
+
+    @Volatile
+    private var verifiedRootTimestampMs: Long = 0L
+
+    fun resolveSuCommand(pathEnv: String? = System.getenv("PATH")): String? =
+        resolveSuCommandWithCandidates(pathEnv = pathEnv, candidatePaths = SU_CANDIDATE_PATHS)
+
+    internal fun resolveSuCommandWithCandidates(
+        pathEnv: String?,
+        candidatePaths: List<String>
+    ): String? {
+        for (path in candidatePaths) {
+            val file = File(path)
+            if (file.exists() && !file.isDirectory && file.canExecute()) {
+                return file.absolutePath
+            }
+        }
+        val dirs = pathEnv?.split(File.pathSeparator).orEmpty()
+        for (dir in dirs) {
+            val trimmedDir = dir.trim()
+            if (trimmedDir.isEmpty()) continue
+            val file = File(trimmedDir, "su")
+            if (file.exists() && !file.isDirectory && file.canExecute()) {
+                return file.absolutePath
+            }
+        }
+        return null
+    }
+
+    fun findSuBinary(): File? = resolveSuCommand()?.let(::File)
+
+    fun isSuAvailable(): Boolean = resolveSuCommand() != null
+
+    fun hasVerifiedRoot(
+        forceRefresh: Boolean = false,
+        nowMsProvider: () -> Long = System::currentTimeMillis
+    ): Boolean = hasVerifiedRootInternal(
+        forceRefresh = forceRefresh,
+        nowMsProvider = nowMsProvider,
+        suResolver = { resolveSuCommand() },
+        commandRunner = { cmd, timeoutMs -> exec(cmd, timeoutMs) }
+    )
+
+    internal fun hasVerifiedRootInternal(
+        forceRefresh: Boolean = false,
+        nowMsProvider: () -> Long = System::currentTimeMillis,
+        suResolver: () -> String?,
+        commandRunner: (String, Long) -> RootCommandResult
+    ): Boolean {
+        if (suResolver() == null) {
+            return false
+        }
+        synchronized(rootVerifyLock) {
+            if (!forceRefresh) {
+                val cached = verifiedRootCached
+                if (cached == true) return true
+                if (cached == false && (nowMsProvider() - verifiedRootTimestampMs) < NEGATIVE_CACHE_TTL_MS) {
+                    return false
+                }
+            }
+            val idU = commandRunner("id -u", ROOT_CHECK_TIMEOUT_MS)
+            var isRoot = idU.succeeded && idU.output.trim() == "0"
+            if (!isRoot) {
+                val fallback = commandRunner("id", ROOT_CHECK_TIMEOUT_MS)
+                if (fallback.succeeded && UID_ZERO_REGEX.containsMatchIn(fallback.output)) {
+                    isRoot = true
+                }
+            }
+            verifiedRootCached = isRoot
+            verifiedRootTimestampMs = nowMsProvider()
+            return isRoot
+        }
+    }
+
+    internal fun recordVerifiedRoot(
+        verified: Boolean,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        synchronized(rootVerifyLock) {
+            verifiedRootCached = verified
+            verifiedRootTimestampMs = nowMs
+        }
+    }
+
+    internal fun resetVerifiedRootCacheForTest() {
+        synchronized(rootVerifyLock) {
+            verifiedRootCached = null
+            verifiedRootTimestampMs = 0L
+        }
+    }
 
     fun exec(command: String, timeoutMs: Long = 2_000L): RootCommandResult {
-        val su = findSuBinary() ?: return RootCommandResult(exitCode = -1, output = "", timedOut = false)
+        val suPath = resolveSuCommand() ?: return RootCommandResult(exitCode = -1, output = "", timedOut = false)
         var proc: Process? = null
         var reader: Thread? = null
         val outputBytes = ByteArrayOutputStream()
         return try {
-            val started = ProcessBuilder(su.absolutePath, "-c", command)
+            val started = ProcessBuilder(suPath, "-c", command)
                 .redirectErrorStream(true)
                 .start()
             proc = started

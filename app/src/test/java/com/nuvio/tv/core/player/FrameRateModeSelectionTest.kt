@@ -2,7 +2,9 @@ package com.nuvio.tv.core.player
 
 import com.nuvio.tv.core.player.FrameRateUtils.DisplayModeSpec
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class FrameRateModeSelectionTest {
@@ -206,6 +208,50 @@ class FrameRateModeSelectionTest {
     @Test
     fun `a single mode leaves the display alone`() {
         assertNull(pickRate(listOf(60f), 24f))
+    }
+
+    @Test
+    fun `vendor backend is tried before integer Android modes for fractional video rates`() {
+        assertTrue(FrameRateUtils.shouldTryVendorBeforeAndroidMode(24f, film))
+        assertTrue(FrameRateUtils.shouldTryVendorBeforeAndroidMode(30f, ntsc30))
+        assertTrue(FrameRateUtils.shouldTryVendorBeforeAndroidMode(60f, ntsc60))
+        assertTrue(FrameRateUtils.shouldTryVendorBeforeAndroidMode(120f, film))
+    }
+
+    @Test
+    fun `exact fractional and exact non-fractional Android modes bypass vendor override`() {
+        assertFalse(FrameRateUtils.shouldTryVendorBeforeAndroidMode(23.976f, film))
+        assertFalse(FrameRateUtils.shouldTryVendorBeforeAndroidMode(23.976025f, film))
+        assertFalse(FrameRateUtils.shouldTryVendorBeforeAndroidMode(119.88013f, film))
+        assertFalse(FrameRateUtils.shouldTryVendorBeforeAndroidMode(29.97003f, ntsc30))
+        assertFalse(FrameRateUtils.shouldTryVendorBeforeAndroidMode(59.94006f, ntsc60))
+        assertFalse(FrameRateUtils.shouldTryVendorBeforeAndroidMode(24f, 24f))
+        assertFalse(FrameRateUtils.shouldTryVendorBeforeAndroidMode(50f, 25f))
+        assertFalse(FrameRateUtils.shouldTryVendorBeforeAndroidMode(60f, 60f))
+        assertFalse(FrameRateUtils.shouldTryVendorBeforeAndroidMode(120f, 24f))
+    }
+
+    @Test
+    fun `unclean Android pulldown or mismatched mode triggers vendor check`() {
+        assertTrue(FrameRateUtils.shouldTryVendorBeforeAndroidMode(60f, film))
+        assertTrue(FrameRateUtils.shouldTryVendorBeforeAndroidMode(60f, 24f))
+        assertTrue(FrameRateUtils.shouldTryVendorBeforeAndroidMode(60f, 50f))
+    }
+
+    @Test
+    fun `vendor plan acceptance requires exact fractional match over clean Android or clean improvement over pulldown`() {
+        assertTrue(FrameRateUtils.shouldAcceptVendorPlanOverAndroid(24f, film, 24000f / 1001f))
+        assertFalse(FrameRateUtils.shouldAcceptVendorPlanOverAndroid(24f, film, 24f))
+
+        assertTrue(FrameRateUtils.shouldAcceptVendorPlanOverAndroid(60f, ntsc60, 60000f / 1001f))
+        assertFalse(FrameRateUtils.shouldAcceptVendorPlanOverAndroid(60f, ntsc60, 60f))
+        assertTrue(FrameRateUtils.shouldAcceptVendorPlanOverAndroid(60f, 30000f / 1001f, 60000f / 1001f))
+        assertTrue(FrameRateUtils.shouldAcceptVendorPlanOverAndroid(120f, film, 120000f / 1001f))
+
+        // Over unclean 60Hz pulldown for 23.976fps, vendor 23.976Hz or 24Hz is accepted, while 60Hz is rejected.
+        assertTrue(FrameRateUtils.shouldAcceptVendorPlanOverAndroid(60f, film, 24000f / 1001f))
+        assertTrue(FrameRateUtils.shouldAcceptVendorPlanOverAndroid(60f, film, 24f))
+        assertFalse(FrameRateUtils.shouldAcceptVendorPlanOverAndroid(60f, film, 60f))
     }
 
     private fun pickRate(rates: List<Float>, frameRate: Float): Float? {

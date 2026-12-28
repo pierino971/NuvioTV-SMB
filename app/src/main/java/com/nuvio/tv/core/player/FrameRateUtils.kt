@@ -2,6 +2,7 @@ package com.nuvio.tv.core.player
 
 import android.app.Activity
 import android.content.Context
+import android.hardware.display.DisplayManager
 import android.media.MediaExtractor
 import android.net.Uri
 import android.os.Build
@@ -202,10 +203,47 @@ object FrameRateUtils {
         }
     }
 
+    private fun isExactFrameRateMultiple(refreshRate: Float, frameRate: Float): Boolean {
+        if (refreshRate <= 0f || frameRate <= 0f) return false
+        if (abs(refreshRate - frameRate) <= 0.01f) return true
+        if (abs(refreshRate - frameRate * 2f) <= 0.01f) return true
+        return CLEAN_REFRESH_MULTIPLES.any { multiple ->
+            abs(refreshRate - frameRate * multiple) <= 0.01f
+        }
+    }
+
+    internal fun shouldTryVendorBeforeAndroidMode(
+        androidRefreshRate: Float,
+        frameRate: Float
+    ): Boolean {
+        if (frameRate <= 0f || androidRefreshRate <= 0f) return false
+        if (!isCleanRefreshMatch(androidRefreshRate, frameRate)) return true
+        if (AmlogicDisplayModeController.isFractionalRate(frameRate)) {
+            return !isExactFrameRateMultiple(androidRefreshRate, frameRate)
+        }
+        return false
+    }
+
+    internal fun shouldAcceptVendorPlanOverAndroid(
+        androidRefreshRate: Float,
+        frameRate: Float,
+        vendorEffectiveRefreshRate: Float
+    ): Boolean {
+        if (frameRate <= 0f || vendorEffectiveRefreshRate <= 0f) return false
+        if (!isCleanRefreshMatch(androidRefreshRate, frameRate)) {
+            return isCleanRefreshMatch(vendorEffectiveRefreshRate, frameRate)
+        }
+        return isExactFrameRateMultiple(vendorEffectiveRefreshRate, frameRate)
+    }
+
     private sealed class DisplaySwitchPlan {
         data class Immediate(val result: DisplayModeSwitchResult) : DisplaySwitchPlan()
         data class SwitchAndroid(val mode: Display.Mode) : DisplaySwitchPlan()
-        data class TryVendor(val fallbackIfUnavailable: DisplayModeSwitchResult?) : DisplaySwitchPlan()
+        data class TryVendor(
+            val fallbackIfUnavailable: DisplayModeSwitchResult?,
+            val androidFallbackMode: Display.Mode? = null,
+            val androidRefreshRate: Float? = null
+        ) : DisplaySwitchPlan()
     }
 
     private fun pickBestForTarget(modes: List<DisplayModeSpec>, target: Float): DisplayModeSpec? {
@@ -250,7 +288,21 @@ object FrameRateUtils {
             runCatching { activity.display }.getOrNull()?.let { return it }
         }
         @Suppress("DEPRECATION")
-        return runCatching { activity.windowManager?.defaultDisplay }.getOrNull()
+        runCatching { activity.windowManager?.defaultDisplay }.getOrNull()?.let { return it }
+        val displayManager = runCatching {
+            activity.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        }.getOrNull()
+        return runCatching { displayManager?.getDisplay(Display.DEFAULT_DISPLAY) }.getOrNull()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applyWindowModeHint(window: android.view.Window, mode: Display.Mode) {
+        val layoutParams = window.attributes
+        layoutParams.preferredDisplayModeId = mode.modeId
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            layoutParams.preferredRefreshRate = mode.refreshRate
+        }
+        window.attributes = layoutParams
     }
 
     internal fun isLoopbackProbeUrl(url: String): Boolean {
@@ -474,16 +526,30 @@ object FrameRateUtils {
             }
             recordOriginalMode(display)
             if (modeBest.modeId == activeMode.modeId) {
-                if (isCleanRefreshMatch(activeMode.refreshRate, frameRate)) {
+                if (!shouldTryVendorBeforeAndroidMode(activeMode.refreshRate, frameRate)) {
                     Log.d(TAG, "Display already at optimal rate ${activeMode.refreshRate}Hz for ${frameRate}fps")
                     return@withContext DisplaySwitchPlan.Immediate(DisplayModeSwitchResult(activeMode, switched = false))
                 }
                 Log.d(
                     TAG,
-                    "Android mode stays at suboptimal ${activeMode.refreshRate}Hz for ${frameRate}fps; trying vendor backend"
+                    "Android mode stays at ${activeMode.refreshRate}Hz for ${frameRate}fps; trying vendor backend"
                 )
                 return@withContext DisplaySwitchPlan.TryVendor(
-                    fallbackIfUnavailable = DisplayModeSwitchResult(activeMode, switched = false)
+                    fallbackIfUnavailable = DisplayModeSwitchResult(activeMode, switched = false),
+                    androidFallbackMode = null,
+                    androidRefreshRate = activeMode.refreshRate
+                )
+            }
+
+            if (shouldTryVendorBeforeAndroidMode(modeBest.refreshRate, frameRate)) {
+                Log.d(
+                    TAG,
+                    "Android mode ${modeBest.refreshRate}Hz is not an exact match for ${frameRate}fps; trying vendor backend first"
+                )
+                return@withContext DisplaySwitchPlan.TryVendor(
+                    fallbackIfUnavailable = null,
+                    androidFallbackMode = modeBest,
+                    androidRefreshRate = modeBest.refreshRate
                 )
             }
 
@@ -493,9 +559,7 @@ object FrameRateUtils {
                     "(video ${frameRate}fps)"
             )
 
-            val layoutParams = window.attributes
-            layoutParams.preferredDisplayModeId = modeBest.modeId
-            window.attributes = layoutParams
+            applyWindowModeHint(window, modeBest)
             DisplaySwitchPlan.SwitchAndroid(modeBest)
         } ?: return null
 
@@ -503,9 +567,8 @@ object FrameRateUtils {
             is DisplaySwitchPlan.Immediate -> return switchPlan.result
             is DisplaySwitchPlan.SwitchAndroid -> switchPlan.mode
             is DisplaySwitchPlan.TryVendor -> {
-                // Android Display.supportedModes has no clean matching mode; try Amlogic sysfs / DroidLogic fallback.
                 val fallbackActive = activeModeSnapshot ?: return switchPlan.fallbackIfUnavailable
-                val requireClean = switchPlan.fallbackIfUnavailable != null
+                val requireClean = switchPlan.fallbackIfUnavailable != null || switchPlan.androidFallbackMode != null
                 val amlogicPlan = withContext(Dispatchers.IO) {
                     AmlogicDisplayModeController.switchForFrameRate(
                         context = activity.applicationContext,
@@ -515,12 +578,21 @@ object FrameRateUtils {
                         resolutionMatchingEnabled = resolutionMatchingEnabled,
                         requireCleanMatch = requireClean
                     )
-                } ?: return switchPlan.fallbackIfUnavailable
-                if (!amlogicPlan.switched) {
-                    return if (requireClean) {
-                        switchPlan.fallbackIfUnavailable
-                    } else {
-                        DisplayModeSwitchResult(
+                }
+                val acceptedVendor = amlogicPlan != null && (
+                    switchPlan.androidRefreshRate == null ||
+                        shouldAcceptVendorPlanOverAndroid(
+                            androidRefreshRate = switchPlan.androidRefreshRate,
+                            frameRate = frameRate,
+                            vendorEffectiveRefreshRate = amlogicPlan.effectiveRefreshRate
+                        )
+                    )
+                if (acceptedVendor && amlogicPlan != null) {
+                    if (!amlogicPlan.switched) {
+                        if (requireClean && switchPlan.androidRefreshRate == null) {
+                            return switchPlan.fallbackIfUnavailable
+                        }
+                        return DisplayModeSwitchResult(
                             appliedMode = fallbackActive,
                             effectiveWidth = amlogicPlan.width,
                             effectiveHeight = amlogicPlan.height,
@@ -529,16 +601,30 @@ object FrameRateUtils {
                             viaVendorBackend = true
                         )
                     }
+                    delay(350L)
+                    return DisplayModeSwitchResult(
+                        appliedMode = fallbackActive,
+                        effectiveWidth = amlogicPlan.width,
+                        effectiveHeight = amlogicPlan.height,
+                        effectiveRefreshRate = amlogicPlan.effectiveRefreshRate,
+                        switched = true,
+                        viaVendorBackend = true
+                    )
                 }
-                delay(350L)
-                return DisplayModeSwitchResult(
-                    appliedMode = fallbackActive,
-                    effectiveWidth = amlogicPlan.width,
-                    effectiveHeight = amlogicPlan.height,
-                    effectiveRefreshRate = amlogicPlan.effectiveRefreshRate,
-                    switched = true,
-                    viaVendorBackend = true
-                )
+
+                val androidFallback = switchPlan.androidFallbackMode
+                    ?: return switchPlan.fallbackIfUnavailable
+                val appliedFallback = withContext(Dispatchers.Main) {
+                    val window = activity.window ?: return@withContext false
+                    Log.d(
+                        TAG,
+                        "Falling back to Android display mode ${androidFallback.refreshRate}Hz (video ${frameRate}fps)"
+                    )
+                    applyWindowModeHint(window, androidFallback)
+                    true
+                }
+                if (!appliedFallback) return switchPlan.fallbackIfUnavailable
+                androidFallback
             }
         }
         var stablePolls = 0
@@ -591,10 +677,15 @@ object FrameRateUtils {
         val hasVendorRestore = AmlogicDisplayModeController.hasPendingRestore()
         if (hasVendorRestore) {
             val appContext = activity.applicationContext
+            val restoreGen = AmlogicDisplayModeController.currentSwitchGeneration()
             runCatching {
                 vendorRestoreExecutor.execute {
-                    runCatching { AmlogicDisplayModeController.restoreOriginalMode(appContext) }
-                        .onFailure { Log.w(TAG, "Async Amlogic mode restore failed: ${it.message}") }
+                    runCatching {
+                        AmlogicDisplayModeController.restoreOriginalMode(
+                            context = appContext,
+                            expectedGeneration = restoreGen
+                        )
+                    }.onFailure { Log.w(TAG, "Async Amlogic mode restore failed: ${it.message}") }
                 }
             }.onFailure {
                 Log.w(TAG, "Failed to schedule Amlogic mode restore: ${it.message}")
@@ -606,12 +697,25 @@ object FrameRateUtils {
             val window = activity.window ?: return hasVendorRestore
             val display = resolveActivityDisplay(activity) ?: return hasVendorRestore
             if (display.mode.modeId == targetModeId) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                    val layoutParams = window.attributes
+                    @Suppress("DEPRECATION")
+                    if (layoutParams.preferredRefreshRate != 0f) {
+                        @Suppress("DEPRECATION")
+                        layoutParams.preferredRefreshRate = 0f
+                        window.attributes = layoutParams
+                    }
+                }
                 originalModeId = null
                 true
             } else {
                 cleanupDisplayListener()
                 val layoutParams = window.attributes
                 layoutParams.preferredDisplayModeId = targetModeId
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                    @Suppress("DEPRECATION")
+                    layoutParams.preferredRefreshRate = 0f
+                }
                 window.attributes = layoutParams
                 originalModeId = null
                 true

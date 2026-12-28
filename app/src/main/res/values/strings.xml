@@ -852,6 +852,8 @@
     <string name="playback_afr_capability_unsupported_title">Some settings may not work</string>
     <string name="playback_afr_capability_both_problem_body">Auto Frame Rate and resolution matching are both enabled, but your display reports only one refresh rate and one resolution. Neither may take effect, and it is recommended to disable both.</string>
     <string name="playback_afr_capability_only_afr_unsupported_body">Auto Frame Rate is enabled but your display reports only one refresh rate. Switching may have no effect, and it is recommended to disable.</string>
+    <string name="playback_afr_capability_amlogic_restricted_body">Auto Frame Rate is enabled, but this Amlogic device firmware restricts app-level refresh-rate switching without root (su) or system permission. Hardware or firmware-level AFR may still run automatically; disable AFR if switching has no effect.</string>
+    <string name="playback_afr_capability_amlogic_both_restricted_body">Auto Frame Rate and resolution matching are enabled, but this Amlogic device firmware restricts app-level display mode switching without root (su) or system permission. Hardware or firmware-level AFR may still run automatically; disable both if switching has no effect.</string>
     <string name="playback_afr_capability_only_res_unsupported_body">Resolution matching is enabled but your display reports only one resolution. Matching may have no effect, and it is recommended to disable.</string>
     <string name="playback_afr_capability_disable_button">Disable AFR</string>
     <string name="playback_afr_capability_disable_resolution_button">Disable resolution matching</string>
