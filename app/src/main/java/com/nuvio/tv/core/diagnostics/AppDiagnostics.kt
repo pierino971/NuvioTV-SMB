@@ -5,9 +5,11 @@ import com.nuvio.tv.BuildConfig
 import com.nuvio.tv.core.branding.AppBrandingRepository
 import com.nuvio.tv.data.backup.BackupFileResult
 import com.nuvio.tv.data.mediaserver.ServerException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
 
 data class DiagnosticErrorEntry(
     val timestampEpochMs: Long,
@@ -159,6 +161,14 @@ object AppDiagnostics {
             appendLine("Platform: $platform")
             appendLine("Memory: $memory")
             appendLine()
+            val displaySummary = runCatching {
+                com.nuvio.tv.core.player.DisplayCapabilities.lastDiagnosticSummary()
+            }.getOrNull()
+            if (!displaySummary.isNullOrBlank()) {
+                appendLine("--- Display / AFR Capabilities ---")
+                appendLine(displaySummary.trim())
+                appendLine()
+            }
             appendLine("--- Last Recorded Crash ---")
             if (lastCrash.isNullOrBlank()) {
                 appendLine("None")
@@ -181,7 +191,7 @@ object AppDiagnostics {
 
     suspend fun exportReportToFile(): BackupFileResult {
         val now = nowMsProvider()
-        val content = buildFullReport()
+        val content = withContext(Dispatchers.IO) { buildFullReport() }
         val brandSlug = runCatching { AppBrandingRepository.effectiveAppName() }
             .getOrDefault("nuvio")
             .lowercase()

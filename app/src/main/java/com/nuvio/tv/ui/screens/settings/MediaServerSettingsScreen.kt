@@ -16,6 +16,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Lock
@@ -64,6 +65,8 @@ internal fun MediaServerSettingsContent(
     val refreshing by viewModel.refreshing.collectAsStateWithLifecycle()
     val smbProgress by viewModel.smbProgress.collectAsStateWithLifecycle()
     val smbSummaries by viewModel.smbSummaries.collectAsStateWithLifecycle()
+    val favoriteBrowseFolder by viewModel.favoriteBrowseFolder.collectAsStateWithLifecycle()
+    val activeRefreshOp by viewModel.activeRefreshOp.collectAsStateWithLifecycle()
     val connection = uiState.connections.firstOrNull { it.id == connectionId }
     if (connection == null) {
         LaunchedEffect(Unit) { onBack() }
@@ -208,11 +211,31 @@ internal fun MediaServerSettingsContent(
                                     onToggle = { viewModel.setLibraryBrowseOnly(connection.id, library.id, !library.browseOnly) }
                                 )
                                 if (library.browseOnly) {
+                                    val isPinned = favoriteBrowseFolder?.connectionId == connection.id &&
+                                        favoriteBrowseFolder?.libraryId == library.id
                                     SettingsActionRow(
                                         title = "Browse ${library.name}",
                                         subtitle = "Open unindexed SMB folder browser",
                                         leadingIcon = Icons.Default.FolderOpen,
                                         onClick = { onBrowseSmbFolder(connection.id, library.id, library.name) }
+                                    )
+                                    SettingsToggleRow(
+                                        title = "Pin ${library.name} to Home",
+                                        subtitle = if (isPinned) {
+                                            "Pinned as your Home favorite folder"
+                                        } else {
+                                            "Show a shortcut to this browse-only folder on Modern Home"
+                                        },
+                                        checked = isPinned,
+                                        enabled = connection.enabled,
+                                        onToggle = {
+                                            viewModel.toggleFavoriteBrowseFolder(
+                                                connectionId = connection.id,
+                                                libraryId = library.id,
+                                                libraryName = library.name,
+                                                serverName = connection.name
+                                            )
+                                        }
                                     )
                                 }
                             }
@@ -235,36 +258,71 @@ internal fun MediaServerSettingsContent(
                             )
                         }
                         item(key = "smb_rescan") {
+                            val isThisScanning = refreshing == connection.id &&
+                                activeRefreshOp == ServerRefreshOperation.RESCAN_INCREMENTAL
                             SettingsActionRow(
-                                title = "Rescan SMB Library",
-                                subtitle = "Incrementally scan changed files & update Home shelves",
-                                value = if (refreshing == connection.id) "Scanning…" else null,
-                                enabled = connection.enabled && refreshing == null,
-                                leadingIcon = Icons.Default.Sync,
+                                title = if (isThisScanning) "Stop SMB Library Scan" else "Rescan SMB Library",
+                                subtitle = if (isThisScanning) {
+                                    "Tap to stop — scanned items will be kept"
+                                } else {
+                                    "Incrementally scan changed files & update Home shelves"
+                                },
+                                value = if (isThisScanning) "Stop Scan" else null,
+                                enabled = connection.enabled && (refreshing == null || isThisScanning),
+                                leadingIcon = if (isThisScanning) Icons.Default.Close else Icons.Default.Sync,
                                 onClick = {
-                                    viewModel.rescanSmb(connection.id, forceRebuildMetadata = false) { result ->
-                                        result.onSuccess {
-                                            Toast.makeText(context, "SMB scan complete: ${it.movieCount}M / ${it.seriesCount}S", Toast.LENGTH_SHORT).show()
-                                        }.onFailure { err ->
-                                            Toast.makeText(context, err.message ?: "SMB scan failed", Toast.LENGTH_SHORT).show()
-                                        }
+                                    if (isThisScanning) {
+                                        viewModel.stopRescanSmb(connection.id)
+                                    } else {
+                                        viewModel.rescanSmb(
+                                            connectionId = connection.id,
+                                            forceRebuildMetadata = false,
+                                            onDone = { result ->
+                                                result.onSuccess {
+                                                    Toast.makeText(context, "SMB scan complete: ${it.movieCount}M / ${it.seriesCount}S", Toast.LENGTH_SHORT).show()
+                                                }.onFailure { err ->
+                                                    Toast.makeText(context, err.message ?: "SMB scan failed", Toast.LENGTH_SHORT).show()
+                                                }
+                                            },
+                                            onStopped = {
+                                                Toast.makeText(context, "SMB scan stopped. Scanned items were saved.", Toast.LENGTH_SHORT).show()
+                                            }
+                                        )
                                     }
                                 }
                             )
                         }
                         item(key = "smb_force_rebuild") {
+                            val isThisRebuilding = refreshing == connection.id &&
+                                activeRefreshOp == ServerRefreshOperation.RESCAN_FORCE_REBUILD
                             SettingsActionRow(
-                                title = "Force Rebuild TMDB Metadata",
-                                subtitle = "Re-fetch metadata & covers for all indexed files",
-                                enabled = connection.enabled && refreshing == null,
-                                leadingIcon = Icons.Default.Refresh,
+                                title = if (isThisRebuilding) "Stop Metadata Rebuild" else "Force Rebuild TMDB Metadata",
+                                subtitle = if (isThisRebuilding) {
+                                    "Tap to stop — fetched items will be kept"
+                                } else {
+                                    "Re-fetch metadata & covers for all indexed files"
+                                },
+                                value = if (isThisRebuilding) "Stop Scan" else null,
+                                enabled = connection.enabled && (refreshing == null || isThisRebuilding),
+                                leadingIcon = if (isThisRebuilding) Icons.Default.Close else Icons.Default.Refresh,
                                 onClick = {
-                                    viewModel.rescanSmb(connection.id, forceRebuildMetadata = true) { result ->
-                                        result.onSuccess {
-                                            Toast.makeText(context, "Metadata rebuilt: ${it.movieCount}M / ${it.seriesCount}S", Toast.LENGTH_SHORT).show()
-                                        }.onFailure { err ->
-                                            Toast.makeText(context, err.message ?: "Rebuild failed", Toast.LENGTH_SHORT).show()
-                                        }
+                                    if (isThisRebuilding) {
+                                        viewModel.stopRescanSmb(connection.id)
+                                    } else {
+                                        viewModel.rescanSmb(
+                                            connectionId = connection.id,
+                                            forceRebuildMetadata = true,
+                                            onDone = { result ->
+                                                result.onSuccess {
+                                                    Toast.makeText(context, "Metadata rebuilt: ${it.movieCount}M / ${it.seriesCount}S", Toast.LENGTH_SHORT).show()
+                                                }.onFailure { err ->
+                                                    Toast.makeText(context, err.message ?: "Rebuild failed", Toast.LENGTH_SHORT).show()
+                                                }
+                                            },
+                                            onStopped = {
+                                                Toast.makeText(context, "Metadata rebuild stopped. Scanned items were saved.", Toast.LENGTH_SHORT).show()
+                                            }
+                                        )
                                     }
                                 }
                             )
@@ -282,7 +340,7 @@ internal fun MediaServerSettingsContent(
                         SettingsActionRow(
                             title = stringResource(R.string.servers_refresh_libraries),
                             subtitle = null,
-                            value = if (refreshing == connection.id) "…" else null,
+                            value = if (refreshing == connection.id && activeRefreshOp == ServerRefreshOperation.REFRESH_LIBRARIES) "…" else null,
                             enabled = connection.enabled && refreshing == null,
                             leadingIcon = Icons.Default.Sync,
                             onClick = {

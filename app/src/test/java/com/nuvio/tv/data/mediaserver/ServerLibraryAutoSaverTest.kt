@@ -241,6 +241,27 @@ class ServerLibraryAutoSaverTest {
         assertEquals(1, added)
     }
 
+    @Test
+    fun `skips already existing identities and makes zero importItems calls on unchanged rescan`() = runBlocking {
+        val conn = connection(
+            libraries = listOf(ServerLibrary("movies", "Movies", ServerMediaKind.MOVIE))
+        )
+        var importCalls = 0
+        val added = syncServerLibraryItemsToSaved(
+            connection = conn,
+            isStillActive = { true },
+            loadFirstPage = { row("movies", listOf(meta("m1", "movie"), meta("m2", "movie"))) },
+            loadNextPage = { _, _ -> row("movies", emptyList()) },
+            existingIdentities = { setOf("movie:m1", "movie:m2") },
+            importItems = {
+                importCalls++
+                it.size
+            }
+        )
+        assertEquals(0, added)
+        assertEquals(0, importCalls)
+    }
+
     @Test(expected = CancellationException::class)
     fun `rethrows CancellationException`() = runBlocking {
         val conn = connection(

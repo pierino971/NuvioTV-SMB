@@ -1,24 +1,43 @@
 package com.nuvio.tv.data.mediaserver.smb
 
+import android.os.Build
 import android.util.Log
+import com.nuvio.tv.core.memory.AppMemoryPressure
 import com.nuvio.tv.domain.model.TmdbApiKeyHolder
+import java.io.IOException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.decodeFromStream
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 
 internal data class SmbEnrichedResult(
     val externalIds: SmbExternalIds,
@@ -50,15 +69,16 @@ internal class SmbMetadataEnricher(
     private val httpGet: (suspend (String) -> String)? = null,
     private val apiKeyProvider: () -> String = { TmdbApiKeyHolder.effectiveApiKey() },
     private val languageProvider: () -> String = { TmdbApiKeyHolder.language.ifBlank { "en" } },
-    private val httpRawGet: suspend (String) -> SmbHttpResponse = ::defaultHttpRawGet,
+    private val httpRawGet: suspend (String) -> SmbHttpResponse = DEFAULT_HTTP_RAW_GET,
     private val minRequestIntervalMs: Long = DEFAULT_MIN_REQUEST_INTERVAL_MS,
     private val requestTimeoutMs: Long = DEFAULT_REQUEST_TIMEOUT_MS,
     private val delayFn: suspend (Long) -> Unit = { delay(it) },
-    private val nowMs: () -> Long = System::currentTimeMillis
+    private val nowMs: () -> Long = System::currentTimeMillis,
+    private val maxConcurrency: Int = defaultMaxConcurrency()
 ) {
     private val tag = "SmbMetadataEnricher"
     private val json = Json { ignoreUnknownKeys = true }
-    private val semaphore = Semaphore(6)
+    private val semaphore = Semaphore(maxConcurrency.coerceAtLeast(1))
     private val paceMutex = Mutex()
     private var lastRequestAtMs = 0L
 
@@ -398,19 +418,89 @@ internal class SmbMetadataEnricher(
         )
     }
 
+    @OptIn(ExperimentalSerializationApi::class)
     private suspend inline fun <reified T> fetch(
         endpoint: String,
         apiKey: String,
         query: Map<String, String> = emptyMap()
     ): T? {
         val url = buildTmdbUrl(endpoint = endpoint, apiKey = apiKey, query = query)
+        if (httpGet == null && httpRawGet === DEFAULT_HTTP_RAW_GET) {
+            return performGetStreaming(endpoint, url) { stream ->
+                json.decodeFromStream<T>(stream)
+            }
+        }
         val body = performGet(url) ?: return null
         if (body.isBlank()) throw TmdbTransientHttpException("TMDB empty body for $endpoint")
         return try {
             json.decodeFromString<T>(body)
-        } catch (error: Throwable) {
+        } catch (error: Exception) {
             if (error is CancellationException) throw error
             throw TmdbTransientHttpException("TMDB JSON decode failed for $endpoint: ${error.message}")
+        }
+    }
+
+    private sealed interface StreamOutcome<out T> {
+        data class Value<T>(val value: T) : StreamOutcome<T>
+        data object NotFound : StreamOutcome<Nothing>
+        data class RetryAfter(val delayMs: Long) : StreamOutcome<Nothing>
+        data class RetryDelay(val delayMs: Long) : StreamOutcome<Nothing>
+    }
+
+    internal suspend fun <T> performGetStreaming(
+        endpoint: String,
+        url: String,
+        decoder: (java.io.InputStream) -> T
+    ): T? {
+        var attempt = 0
+        while (true) {
+            paceRequest()
+            val outcome = withContext(Dispatchers.IO) {
+                withTimeout(requestTimeoutMs) {
+                    val (call, response) = enqueueCancellable(url)
+                    withCancellableResponse(call, response) { resp ->
+                        when (resp.code) {
+                            in 200..299 -> {
+                                val body = resp.body
+                                val decoded = try {
+                                    body.byteStream().use(decoder)
+                                } catch (error: Exception) {
+                                    if (error is CancellationException) throw error
+                                    coroutineContext.ensureActive()
+                                    throw TmdbTransientHttpException("TMDB JSON decode failed for $endpoint: ${error.message}")
+                                }
+                                StreamOutcome.Value(decoded)
+                            }
+                            404 -> StreamOutcome.NotFound
+                            429 -> {
+                                if (attempt >= MAX_RATE_LIMIT_RETRIES) {
+                                    throw TmdbTransientHttpException("TMDB rate limited (429)")
+                                }
+                                val headers = resp.headers.names().associateWith { resp.header(it).orEmpty() }
+                                StreamOutcome.RetryAfter(parseRetryAfterMs(headers, attempt))
+                            }
+                            in 500..599 -> {
+                                val status = resp.code
+                                if (attempt >= 1) throw TmdbTransientHttpException("TMDB server error ($status)")
+                                StreamOutcome.RetryDelay(SERVER_ERROR_RETRY_DELAY_MS)
+                            }
+                            else -> throw TmdbTransientHttpException("TMDB HTTP ${resp.code}")
+                        }
+                    }
+                }
+            }
+            when (outcome) {
+                is StreamOutcome.Value -> return outcome.value
+                StreamOutcome.NotFound -> return null
+                is StreamOutcome.RetryAfter -> {
+                    waitRateLimitBackoff(outcome.delayMs)
+                    attempt++
+                }
+                is StreamOutcome.RetryDelay -> {
+                    delayFn(outcome.delayMs)
+                    attempt++
+                }
+            }
         }
     }
 
@@ -512,6 +602,12 @@ internal class SmbMetadataEnricher(
         private const val MAX_RETRY_AFTER_MS = 5_000L
         private const val SERVER_ERROR_RETRY_DELAY_MS = 500L
 
+        internal fun defaultMaxConcurrency(): Int = when {
+            AppMemoryPressure.isConstrainedHeap() -> 2
+            Build.VERSION.SDK_INT in 1..28 -> 3
+            else -> 4
+        }
+
         private val httpClient by lazy {
             OkHttpClient.Builder()
                 .connectTimeout(10, TimeUnit.SECONDS)
@@ -520,20 +616,87 @@ internal class SmbMetadataEnricher(
                 .build()
         }
 
-        private suspend fun defaultHttpRawGet(url: String): SmbHttpResponse = withContext(Dispatchers.IO) {
-            val request = Request.Builder()
-                .url(url)
-                .header("Accept", "application/json")
-                .build()
-            httpClient.newCall(request).execute().use { response ->
-                val headers = response.headers.names().associateWith { name -> response.header(name).orEmpty() }
-                SmbHttpResponse(
-                    status = response.code,
-                    body = response.body?.string().orEmpty(),
-                    headers = headers
-                )
+        internal val DEFAULT_HTTP_RAW_GET: suspend (String) -> SmbHttpResponse = ::defaultHttpRawGet
+
+        private suspend fun enqueueCancellable(url: String): Pair<Call, Response> =
+            suspendCancellableCoroutine { continuation ->
+                val request = Request.Builder()
+                    .url(url)
+                    .header("Accept", "application/json")
+                    .build()
+                val call = httpClient.newCall(request)
+                val pendingResponse = AtomicReference<Response?>()
+                continuation.invokeOnCancellation {
+                    runCatching { call.cancel() }
+                    pendingResponse.getAndSet(null)?.let { runCatching { it.close() } }
+                }
+                call.enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        if (continuation.isActive) {
+                            continuation.resumeWithException(e)
+                        }
+                    }
+
+                    override fun onResponse(call: Call, response: Response) {
+                        pendingResponse.set(response)
+                        if (continuation.isActive) {
+                            continuation.resume(call to response)
+                            if (continuation.isCancelled) {
+                                pendingResponse.getAndSet(null)?.let { runCatching { it.close() } }
+                            } else {
+                                pendingResponse.set(null)
+                            }
+                        } else {
+                            pendingResponse.getAndSet(null)?.let { runCatching { it.close() } }
+                        }
+                    }
+                })
+            }
+
+        private suspend fun <R> withCancellableResponse(
+            call: Call,
+            response: Response,
+            block: kotlinx.coroutines.CoroutineScope.(Response) -> R
+        ): R = coroutineScope {
+            val completed = AtomicBoolean(false)
+            val cancelWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    awaitCancellation()
+                } finally {
+                    if (!completed.get()) {
+                        runCatching { call.cancel() }
+                        runCatching { response.close() }
+                    }
+                }
+            }
+            try {
+                currentCoroutineContext().ensureActive()
+                block(response)
+            } finally {
+                completed.set(true)
+                cancelWatcher.cancel()
+                runCatching { response.close() }
             }
         }
+
+        private suspend fun defaultHttpRawGet(url: String): SmbHttpResponse =
+            withContext(Dispatchers.IO) {
+                val (call, response) = enqueueCancellable(url)
+                withCancellableResponse(call, response) { resp ->
+                    try {
+                        val headers = resp.headers.names().associateWith { name -> resp.header(name).orEmpty() }
+                        val bodyString = resp.body.string()
+                        SmbHttpResponse(
+                            status = resp.code,
+                            body = bodyString,
+                            headers = headers
+                        )
+                    } catch (error: IOException) {
+                        coroutineContext.ensureActive()
+                        throw error
+                    }
+                }
+            }
     }
 }
 

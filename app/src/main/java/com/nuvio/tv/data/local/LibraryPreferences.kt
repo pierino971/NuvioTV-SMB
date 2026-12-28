@@ -25,6 +25,7 @@ import com.nuvio.tv.domain.model.librarySyncIdentity
 import com.nuvio.tv.domain.model.toLibrarySyncKey
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
@@ -62,9 +63,30 @@ class LibraryPreferences @Inject constructor(
         profileManager.activeProfileId.flatMapLatest(::observeItems)
 
     fun observeItems(profileId: Int): Flow<List<SavedLibraryItem>> =
-        factory.get(profileId, FEATURE).data.map { preferences ->
-            preferences.toLibrarySyncState().items
-        }
+        factory.get(profileId, FEATURE).data
+            .map { preferences ->
+                Triple(
+                    preferences[libraryItemsKey].orEmpty(),
+                    preferences[pendingUpsertKeysKey].orEmpty(),
+                    preferences[pendingDeleteKeysKey].orEmpty()
+                )
+            }
+            .distinctUntilChanged()
+            .map { (rawItems, rawUpserts, rawDeletes) ->
+                LibrarySyncReducer.sanitize(
+                    LibrarySyncState(
+                        items = rawItems.mapNotNull { value ->
+                            runCatching { gson.fromJson(value, SavedLibraryItem::class.java) }.getOrNull()
+                        },
+                        pendingUpsertKeys = rawUpserts.mapNotNull { value ->
+                            runCatching { gson.fromJson(value, LibrarySyncKey::class.java) }.getOrNull()
+                        },
+                        pendingDeleteKeys = rawDeletes.mapNotNull { value ->
+                            runCatching { gson.fromJson(value, LibrarySyncKey::class.java) }.getOrNull()
+                        }
+                    )
+                ).items
+            }
 
     suspend fun setSortOption(key: String) {
         store().edit { preferences ->
@@ -128,11 +150,26 @@ class LibraryPreferences @Inject constructor(
         }
     }
 
+    suspend fun getExistingItemIdentities(
+        profileId: Int = profileManager.activeProfileId.value
+    ): Set<String> {
+        val items = getSyncState(profileId).items
+        if (items.isEmpty()) return emptySet()
+        val ids = HashSet<String>(items.size)
+        items.forEach { item ->
+            if (item.id.isNotBlank() && item.type.isNotBlank()) {
+                ids.add(librarySyncIdentity(item.id, item.type))
+            }
+        }
+        return ids
+    }
+
     suspend fun importItems(
         items: List<SavedLibraryItem>,
         replace: Boolean,
         profileId: Int = profileManager.activeProfileId.value
     ): Int {
+        if (items.isEmpty() && !replace) return 0
         var added = 0
         val nowEpochMs = System.currentTimeMillis()
         store(profileId).edit { preferences ->

@@ -6,6 +6,7 @@ import com.nuvio.tv.data.local.LibraryPreferences
 import com.nuvio.tv.domain.model.CatalogRow
 import com.nuvio.tv.domain.model.MetaPreview
 import com.nuvio.tv.domain.model.SavedLibraryItem
+import com.nuvio.tv.domain.model.librarySyncIdentity
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -13,11 +14,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-internal const val SERVER_AUTO_SAVE_BATCH_SIZE = 200
+internal const val SERVER_AUTO_SAVE_BATCH_SIZE = 2000
 
 internal fun MetaPreview.toServerSavedLibraryItem(addonBaseUrl: String): SavedLibraryItem? {
     val itemId = id.trim()
@@ -51,6 +54,7 @@ internal suspend fun syncServerLibraryItemsToSaved(
     loadNextPage: suspend (row: CatalogRow, skip: Int) -> CatalogRow,
     importItems: suspend (List<SavedLibraryItem>) -> Int,
     batchSize: Int = SERVER_AUTO_SAVE_BATCH_SIZE,
+    existingIdentities: suspend () -> Set<String> = { emptySet() },
     onLibraryError: (library: ServerLibrary, error: Throwable) -> Unit = { _, _ -> }
 ): Int {
     if (!connection.enabled || !isStillActive()) return 0
@@ -59,17 +63,22 @@ internal suspend fun syncServerLibraryItemsToSaved(
 
     val addonBaseUrl = ServerCatalog.baseUrl(connection.id)
     val safeBatchSize = batchSize.coerceAtLeast(1)
+    val knownIdentities = existingIdentities().toMutableSet()
+    val buffer = ArrayList<SavedLibraryItem>()
     var totalAdded = 0
 
     for (library in targetLibraries) {
+        currentCoroutineContext().ensureActive()
         if (!isStillActive()) break
         try {
             var row = loadFirstPage(library.id)
             var previousSkip = 0
-            val buffer = ArrayList<SavedLibraryItem>(minOf(safeBatchSize, row.items.size.coerceAtLeast(1)))
             while (isStillActive()) {
+                currentCoroutineContext().ensureActive()
                 for (item in row.items) {
                     val saved = item.toServerSavedLibraryItem(addonBaseUrl) ?: continue
+                    val identity = librarySyncIdentity(saved.id, saved.type)
+                    if (!knownIdentities.add(identity)) continue
                     buffer.add(saved)
                     if (buffer.size >= safeBatchSize) {
                         if (!isStillActive()) break
@@ -144,6 +153,9 @@ class ServerLibraryAutoSaver @Inject constructor(
                 loadNextPage = { row, skip -> serverCatalog.page(row, skip) },
                 importItems = { items ->
                     libraryPreferences.importItems(items = items, replace = false, profileId = profileId)
+                },
+                existingIdentities = {
+                    libraryPreferences.getExistingItemIdentities(profileId)
                 },
                 onLibraryError = { library, error ->
                     AppDiagnostics.recordError(

@@ -140,6 +140,7 @@ fun ModernHomeContent(
     isCatalogItemWatched: (MetaPreview) -> Boolean = { false },
     onCatalogItemLongPress: (MetaPreview, String) -> Unit = { _, _ -> },
     onNavigateToFolderDetail: (String, String) -> Unit = { _, _ -> },
+    onNavigateToSmbFolder: (String, String, String) -> Unit = { _, _, _ -> },
     onItemFocus: (MetaPreview) -> Unit = {},
     onPreloadAdjacentItem: (MetaPreview) -> Unit = {},
     onSaveFocusState: (Int, Int, String?, Map<String, String>, Map<String, Int>, Map<String, String>, Int, Int) -> Unit,
@@ -472,6 +473,11 @@ fun ModernHomeContent(
                 is ModernPayload.CollectionFolder -> carouselRows.list.none { row ->
                     row.items.list.any { item ->
                         (item.payload as? ModernPayload.CollectionFolder)?.focusKey == selection.focusKey
+                    }
+                }
+                is ModernPayload.FavoriteBrowseFolder -> carouselRows.list.none { row ->
+                    row.items.list.any { item ->
+                        (item.payload as? ModernPayload.FavoriteBrowseFolder)?.focusKey == selection.focusKey
                     }
                 }
                 is ModernPayload.ContinueWatching -> true
@@ -1155,6 +1161,7 @@ fun ModernHomeContent(
                 onRowItemFocusedInternal = onRowItemFocusedInternalLambda,
                 onNavigateToDetail = onNavigateToDetail,
                 onNavigateToFolderDetail = onNavigateToFolderDetail,
+                onNavigateToSmbFolder = onNavigateToSmbFolder,
                 onLoadMoreCatalog = onLoadMoreCatalog,
                 onContinueWatchingClick = onContinueWatchingClick,
                 onContinueWatchingOptions = onContinueWatchingOptionsLambda,

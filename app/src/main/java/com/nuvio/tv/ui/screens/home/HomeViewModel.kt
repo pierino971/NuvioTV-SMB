@@ -23,6 +23,7 @@ import com.nuvio.tv.data.local.TmdbSettingsDataStore
 import com.nuvio.tv.data.local.TraktSettingsDataStore
 import com.nuvio.tv.data.local.ContinueWatchingEnrichmentCache
 import com.nuvio.tv.data.mediaserver.ServerCatalog
+import com.nuvio.tv.data.mediaserver.resolvePinnedBrowseFolder
 import com.nuvio.tv.data.trailer.TrailerService
 import com.nuvio.tv.domain.model.Addon
 import com.nuvio.tv.domain.model.CatalogDescriptor
@@ -443,6 +444,16 @@ class HomeViewModel @Inject constructor(
         observeStartupAuthNotice()
         viewModelScope.launch {
             profileManager.activeProfileReady.first { it }
+            viewModelScope.launch {
+                combine(
+                    layoutPreferenceDataStore.favoriteBrowseFolder,
+                    serverCatalog.browseOnlyLibrariesFlow
+                ) { pinned, available ->
+                    resolvePinnedBrowseFolder(pinned, available)
+                }.distinctUntilChanged().collect { resolved ->
+                    _uiState.update { it.copy(favoriteBrowseFolder = resolved) }
+                }
+            }
             observeLayoutPreferences()
             observeModernHomePresentation()
             loadContinueWatching(allowZeroInitialDebounce = true)

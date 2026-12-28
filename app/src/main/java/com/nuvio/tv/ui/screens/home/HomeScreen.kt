@@ -75,7 +75,8 @@ fun HomeScreen(
     onContinueWatchingStartFromBeginning: (ContinueWatchingItem) -> Unit = onContinueWatchingClick,
     onContinueWatchingPlayManually: (ContinueWatchingItem) -> Unit = onContinueWatchingClick,
     onNavigateToCatalogSeeAll: (String, String, String) -> Unit = { _, _, _ -> },
-    onNavigateToFolderDetail: (String, String) -> Unit = { _, _ -> }
+    onNavigateToFolderDetail: (String, String) -> Unit = { _, _ -> },
+    onNavigateToSmbFolder: (String, String, String) -> Unit = { _, _, _ -> }
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
 
@@ -166,19 +167,21 @@ fun HomeScreen(
     val onContinueWatchingPlayManuallyStable = remember(onContinueWatchingPlayManually) { onContinueWatchingPlayManually }
     val onNavigateToCatalogSeeAllStable = remember(onNavigateToCatalogSeeAll) { onNavigateToCatalogSeeAll }
     val onNavigateToFolderDetailStable = remember(onNavigateToFolderDetail) { onNavigateToFolderDetail }
+    val onNavigateToSmbFolderStable = remember(onNavigateToSmbFolder) { onNavigateToSmbFolder }
     val onRemoveContinueWatchingStable = remember(viewModel) {
         { contentId: String, season: Int?, episode: Int?, isNextUp: Boolean ->
             viewModel.onEvent(HomeEvent.OnRemoveContinueWatching(contentId, season, episode, isNextUp))
         }
     }
 
-    val effectiveCatalogLoadingStarted = catalogLoadingStarted || uiState.installedAddonsCount > 0
+    val hasFavoriteBrowseFolder = uiState.homeLayout == HomeLayout.MODERN && uiState.favoriteBrowseFolder != null
+    val effectiveCatalogLoadingStarted = catalogLoadingStarted || uiState.installedAddonsCount > 0 || hasFavoriteBrowseFolder
     val effectiveGateReleased = homeStableGateReleased || (
         effectiveCatalogLoadingStarted &&
             !uiState.isLoading &&
             initialCwResolved &&
             modernPresentationReady &&
-            (hasCatalogContent || uiState.installedAddonsCount == 0)
+            (hasCatalogContent || uiState.installedAddonsCount == 0 || hasFavoriteBrowseFolder)
         )
     SideEffect {
         if (effectiveCatalogLoadingStarted && !catalogLoadingStarted) {
@@ -221,13 +224,14 @@ fun HomeScreen(
     val hasAnyContent = uiState.catalogRows.isNotEmpty() ||
         (uiState.continueWatchingEnabled && uiState.continueWatchingItems.isNotEmpty()) ||
         uiState.heroItems.isNotEmpty() ||
-        hasCollectionContent
+        hasCollectionContent ||
+        hasFavoriteBrowseFolder
     val showStartupLoader = when {
         !uiState.layoutPreferencesReady -> true
         uiState.isLoading && !hasAnyContent -> true
-        uiState.error == noAddonsError && uiState.catalogRows.isEmpty() -> !effectiveGateReleased
-        uiState.error == noCatalogAddonsError && uiState.catalogRows.isEmpty() && !hasCollectionContent && !hasHeroContent -> !effectiveGateReleased
-        uiState.error != null && uiState.catalogRows.isEmpty() -> false
+        uiState.error == noAddonsError && uiState.catalogRows.isEmpty() && !hasFavoriteBrowseFolder -> !effectiveGateReleased
+        uiState.error == noCatalogAddonsError && uiState.catalogRows.isEmpty() && !hasCollectionContent && !hasHeroContent && !hasFavoriteBrowseFolder -> !effectiveGateReleased
+        uiState.error != null && uiState.catalogRows.isEmpty() && !hasFavoriteBrowseFolder -> false
         !uiState.isLoading && !hasAnyContent -> !effectiveGateReleased
         else -> !effectiveGateReleased || !modernPresentationReady || !homeRevealState.targetState
     }
@@ -259,7 +263,7 @@ fun HomeScreen(
                 Unit
             }
 
-            uiState.error == noAddonsError && uiState.catalogRows.isEmpty() -> {
+            uiState.error == noAddonsError && uiState.catalogRows.isEmpty() && !hasFavoriteBrowseFolder -> {
                 if (!effectiveGateReleased) {
                     Unit
                 } else {
@@ -276,7 +280,7 @@ fun HomeScreen(
                 }
             }
 
-            uiState.error == noCatalogAddonsError && uiState.catalogRows.isEmpty() && !hasCollectionContent && !hasHeroContent -> {
+            uiState.error == noCatalogAddonsError && uiState.catalogRows.isEmpty() && !hasCollectionContent && !hasHeroContent && !hasFavoriteBrowseFolder -> {
                 if (!effectiveGateReleased) {
                     Unit
                 } else {
@@ -293,7 +297,7 @@ fun HomeScreen(
                 }
             }
 
-            uiState.error != null && uiState.catalogRows.isEmpty() -> {
+            uiState.error != null && uiState.catalogRows.isEmpty() && !hasFavoriteBrowseFolder -> {
                 ErrorState(
                     message = uiState.error ?: stringResource(R.string.error_generic),
                     onRetry = { viewModel.onEvent(HomeEvent.OnRetry) }
@@ -391,6 +395,7 @@ fun HomeScreen(
                                 onContinueWatchingPlayManually = onContinueWatchingPlayManuallyStable,
                                 showContinueWatchingManualPlayOption = effectiveAutoplayEnabled,
                                 onNavigateToFolderDetail = onNavigateToFolderDetailStable,
+                                onNavigateToSmbFolder = onNavigateToSmbFolderStable,
                                 isCatalogItemWatched = isCatalogItemWatched,
                                 onCatalogItemLongPress = onCatalogItemLongPress
                             )
@@ -671,6 +676,7 @@ private fun ModernHomeRoute(
     onContinueWatchingPlayManually: (ContinueWatchingItem) -> Unit,
     showContinueWatchingManualPlayOption: Boolean,
     onNavigateToFolderDetail: (String, String) -> Unit = { _, _ -> },
+    onNavigateToSmbFolder: (String, String, String) -> Unit = { _, _, _ -> },
     isCatalogItemWatched: (MetaPreview) -> Boolean,
     onCatalogItemLongPress: (MetaPreview, String) -> Unit
 ) {
@@ -803,6 +809,7 @@ private fun ModernHomeRoute(
         isCatalogItemWatched = isCatalogItemWatched,
         onCatalogItemLongPress = onCatalogItemLongPress,
         onNavigateToFolderDetail = onNavigateToFolderDetail,
+        onNavigateToSmbFolder = onNavigateToSmbFolder,
         onItemFocus = remember(viewModel) {
             { item -> viewModel.onItemFocus(item) }
         },

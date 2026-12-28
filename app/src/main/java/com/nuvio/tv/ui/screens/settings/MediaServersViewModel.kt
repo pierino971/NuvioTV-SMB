@@ -3,7 +3,10 @@ package com.nuvio.tv.ui.screens.settings
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.nuvio.tv.core.diagnostics.AppDiagnostics
+import com.nuvio.tv.core.memory.AppMemoryPressure
+import com.nuvio.tv.data.local.LayoutPreferenceDataStore
 import com.nuvio.tv.data.mediaserver.ServerConnection
+import com.nuvio.tv.domain.model.FavoriteBrowseFolderRef
 import com.nuvio.tv.data.mediaserver.ServerException
 import com.nuvio.tv.data.mediaserver.ServerFailure
 import com.nuvio.tv.data.mediaserver.ServerLibrary
@@ -20,25 +23,36 @@ import com.nuvio.tv.data.mediaserver.smb.SmbIndexSummary
 import com.nuvio.tv.data.mediaserver.smb.SmbProvider
 import com.nuvio.tv.data.mediaserver.smb.normalizeSmbRelativePath
 import dagger.hilt.android.lifecycle.HiltViewModel
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class ServerSignInState(
     val connecting: Boolean = false,
     val error: ServerFailure? = null
 )
 
+enum class ServerRefreshOperation {
+    REFRESH_LIBRARIES,
+    RESCAN_INCREMENTAL,
+    RESCAN_FORCE_REBUILD
+}
+
 @HiltViewModel
 class MediaServersViewModel @Inject constructor(
     private val repository: ServerRepository,
-    private val serverLibraryAutoSaver: ServerLibraryAutoSaver
+    private val serverLibraryAutoSaver: ServerLibraryAutoSaver,
+    private val layoutPreferenceDataStore: LayoutPreferenceDataStore
 ) : ViewModel() {
     val uiState: StateFlow<ServersUiState> = repository.uiState
 
@@ -78,11 +92,45 @@ class MediaServersViewModel @Inject constructor(
     private val _smbSummaries = MutableStateFlow<Map<String, SmbIndexSummary>>(emptyMap())
     val smbSummaries: StateFlow<Map<String, SmbIndexSummary>> = _smbSummaries.asStateFlow()
 
+    private val _favoriteBrowseFolder = MutableStateFlow<FavoriteBrowseFolderRef?>(null)
+    val favoriteBrowseFolder: StateFlow<FavoriteBrowseFolderRef?> = _favoriteBrowseFolder.asStateFlow()
+
+    private val _activeRefreshOp = MutableStateFlow<ServerRefreshOperation?>(null)
+    val activeRefreshOp: StateFlow<ServerRefreshOperation?> = _activeRefreshOp.asStateFlow()
+
+    private var rescanJob: Job? = null
+    private val userRequestedStop = AtomicBoolean(false)
+
     init {
         repository.ensureLoaded()
+        viewModelScope.launch {
+            layoutPreferenceDataStore.favoriteBrowseFolder.collect { _favoriteBrowseFolder.value = it }
+        }
         smbProvider?.let { smb ->
             viewModelScope.launch { smb.progress.collect { _smbProgress.value = it } }
             viewModelScope.launch { smb.summaries.collect { _smbSummaries.value = it } }
+        }
+    }
+
+    fun toggleFavoriteBrowseFolder(
+        connectionId: String,
+        libraryId: String,
+        libraryName: String,
+        serverName: String
+    ) {
+        val current = _favoriteBrowseFolder.value
+        val next = if (current?.connectionId == connectionId && current.libraryId == libraryId) {
+            null
+        } else {
+            FavoriteBrowseFolderRef(
+                connectionId = connectionId,
+                libraryId = libraryId,
+                title = libraryName,
+                serverName = serverName
+            )
+        }
+        viewModelScope.launch {
+            layoutPreferenceDataStore.setFavoriteBrowseFolder(next)
         }
     }
 
@@ -187,11 +235,37 @@ class MediaServersViewModel @Inject constructor(
         }
     }
 
-    fun rescanSmb(connectionId: String, forceRebuildMetadata: Boolean, onDone: (Result<SmbIndexSummary>) -> Unit) {
+    fun stopRescanSmb(connectionId: String? = null) {
+        val op = _activeRefreshOp.value
+        val activeConnectionId = mutableRefreshing.value
+        if (activeConnectionId == null ||
+            (connectionId != null && activeConnectionId != connectionId) ||
+            (op != ServerRefreshOperation.RESCAN_INCREMENTAL && op != ServerRefreshOperation.RESCAN_FORCE_REBUILD)
+        ) {
+            return
+        }
+        userRequestedStop.set(true)
+        rescanJob?.cancel()
+        smbProvider?.cancelActiveScans(connectionId)
+    }
+
+    fun rescanSmb(
+        connectionId: String,
+        forceRebuildMetadata: Boolean,
+        onDone: (Result<SmbIndexSummary>) -> Unit,
+        onStopped: () -> Unit = {}
+    ) {
         val smb = smbProvider ?: return
         if (mutableRefreshing.value != null) return
         mutableRefreshing.value = connectionId
-        viewModelScope.launch {
+        _activeRefreshOp.value = if (forceRebuildMetadata) {
+            ServerRefreshOperation.RESCAN_FORCE_REBUILD
+        } else {
+            ServerRefreshOperation.RESCAN_INCREMENTAL
+        }
+        userRequestedStop.set(false)
+        AppMemoryPressure.trimNow(aggressive = false)
+        rescanJob = viewModelScope.launch {
             try {
                 val summary = smb.reindex(
                     connectionId = connectionId,
@@ -207,16 +281,32 @@ class MediaServersViewModel @Inject constructor(
                 }
                 onDone(Result.success(summary))
             } catch (cancelled: CancellationException) {
-                throw cancelled
+                if (userRequestedStop.compareAndSet(true, false)) {
+                    withContext(NonCancellable) {
+                        repository.notifyIndexUpdated()
+                    }
+                    onStopped()
+                } else {
+                    throw cancelled
+                }
             } catch (err: Throwable) {
                 onDone(Result.failure(err))
             } finally {
+                rescanJob = null
+                userRequestedStop.set(false)
+                _activeRefreshOp.value = null
                 mutableRefreshing.value = null
             }
         }
     }
 
     fun setLibraryBrowseOnly(connectionId: String, libraryId: String, browseOnly: Boolean) {
+        if (!browseOnly) {
+            val pinned = _favoriteBrowseFolder.value
+            if (pinned?.connectionId == connectionId && pinned.libraryId == libraryId) {
+                viewModelScope.launch { layoutPreferenceDataStore.setFavoriteBrowseFolder(null) }
+            }
+        }
         updateConnectionLibraries(connectionId) { connection ->
             val toggled = connection.libraries.map { lib ->
                 if (lib.id == libraryId) {
@@ -268,6 +358,7 @@ class MediaServersViewModel @Inject constructor(
     fun refreshLibraries(connectionId: String, onFailure: (ServerFailure) -> Unit) {
         if (mutableRefreshing.value != null) return
         mutableRefreshing.value = connectionId
+        _activeRefreshOp.value = ServerRefreshOperation.REFRESH_LIBRARIES
         viewModelScope.launch {
             try {
                 repository.refreshLibraries(connectionId)
@@ -276,6 +367,7 @@ class MediaServersViewModel @Inject constructor(
             } catch (error: Exception) {
                 onFailure(error.serverFailure())
             } finally {
+                _activeRefreshOp.value = null
                 mutableRefreshing.value = null
             }
         }
@@ -301,7 +393,12 @@ class MediaServersViewModel @Inject constructor(
         }
     }
 
-    fun remove(connectionId: String) = repository.remove(connectionId)
+    fun remove(connectionId: String) {
+        if (_favoriteBrowseFolder.value?.connectionId == connectionId) {
+            viewModelScope.launch { layoutPreferenceDataStore.setFavoriteBrowseFolder(null) }
+        }
+        repository.remove(connectionId)
+    }
 
     override fun onCleared() {
         plexSignIn.close()

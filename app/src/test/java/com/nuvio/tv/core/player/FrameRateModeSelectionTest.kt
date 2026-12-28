@@ -117,6 +117,24 @@ class FrameRateModeSelectionTest {
     }
 
     @Test
+    fun `resolution matching off allows 1080p+ cross-resolution AFR fallback`() {
+        val modes = listOf(mode(1, 1920, 1080, 60f), mode(2, 3840, 2160, 23.976f))
+        assertEquals(2, pick(modes, film, 1920, 1080, resolutionMatching = false, activeId = 1))
+        assertEquals(1, pick(modes, 60f, 3840, 2160, resolutionMatching = false, activeId = 2))
+
+        val cinema24Modes = listOf(mode(1, 1920, 1080, 60f), mode(2, 3840, 2160, 24f))
+        assertEquals(2, pick(cinema24Modes, 24f, 1920, 1080, resolutionMatching = false, activeId = 1))
+
+        val ntscModes = listOf(mode(1, 1920, 1080, 59.94f), mode(2, 3840, 2160, 23.976f))
+        assertEquals(2, pick(ntscModes, film, 1920, 1080, resolutionMatching = false, activeId = 1))
+
+        // Active mode already matching exact or 2x stays on the active resolution.
+        val matchingActiveModes = listOf(mode(1, 1920, 1080, 60f), mode(2, 3840, 2160, 60f))
+        assertEquals(1, pick(matchingActiveModes, 60f, 1920, 1080, resolutionMatching = false, activeId = 1))
+        assertEquals(1, pick(matchingActiveModes, 30f, 1920, 1080, resolutionMatching = false, activeId = 1))
+    }
+
+    @Test
     fun `unknown video size uses the same-size modes`() {
         assertEquals(9, pick(stick, 25f, null, null))
     }

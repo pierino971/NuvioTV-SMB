@@ -1,5 +1,7 @@
 package com.nuvio.tv.ui.components
 
+import android.os.Build
+import com.nuvio.tv.ui.screens.settings.MemoryBudget
 import com.nuvio.tv.ui.theme.NuvioTheme
 
 import androidx.compose.foundation.MarqueeSpacing
@@ -61,23 +63,30 @@ import kotlin.math.round
  */
 private val badgeImageRequestCache = HashMap<String, ImageRequest>(32)
 
+@Volatile
 private var badgeImageLoader: ImageLoader? = null
 
 private fun getBadgeImageLoader(context: android.content.Context): ImageLoader {
     badgeImageLoader?.let { return it }
-    val loader = ImageLoader.Builder(context.applicationContext)
+    val appContext = context.applicationContext
+    val badgeMemCapBytes = if (Build.VERSION.SDK_INT in 1..25 || MemoryBudget.isLowRamTier) {
+        4L * 1024 * 1024
+    } else {
+        8L * 1024 * 1024
+    }
+    val loader = ImageLoader.Builder(appContext)
         .components {
             add(imageNetworkFetcherFactory())
         }
         .memoryCache {
             MemoryCache.Builder()
-                .maxSizePercent(context.applicationContext, 0.05)
+                .maxSizeBytes(badgeMemCapBytes)
                 .build()
         }
         .diskCache {
             DiskCache.Builder()
-                .directory(context.applicationContext.cacheDir.resolve("badge_cache").toOkioPath())
-                .maxSizeBytes(50L * 1024 * 1024)
+                .directory(appContext.cacheDir.resolve("badge_cache").toOkioPath())
+                .maxSizeBytes(24L * 1024 * 1024)
                 .build()
         }
         .precision(Precision.INEXACT)
@@ -87,6 +96,13 @@ private fun getBadgeImageLoader(context: android.content.Context): ImageLoader {
         .build()
     badgeImageLoader = loader
     return loader
+}
+
+internal fun trimBadgeImageCache(clear: Boolean) {
+    val cache = badgeImageLoader?.memoryCache ?: return
+    runCatching {
+        if (clear) cache.clear() else cache.trimToSize(cache.maxSize / 3)
+    }
 }
 
 /** Shared shape instance — all badge chips use the same corner radius. */
@@ -231,7 +247,7 @@ internal fun StreamImportedBadgeChip(badge: StreamBadge, crossfade: Boolean = fa
     val cacheKey = "${badge.imageURL}_${decodeWidth}x${decodeHeight}"
     val imageRequest = remember(cacheKey) {
         badgeImageRequestCache.getOrPut(cacheKey) {
-            ImageRequest.Builder(context)
+            ImageRequest.Builder(context.applicationContext)
                 .data(badge.imageURL)
                 .size(width = decodeWidth, height = decodeHeight)
                 .memoryCacheKey(cacheKey)

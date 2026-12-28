@@ -95,6 +95,7 @@ internal fun ModernHomeRowsList(
     onRowItemFocusedInternal: (String, Int, Boolean) -> Unit,
     onNavigateToDetail: (String, String, String) -> Unit,
     onNavigateToFolderDetail: (String, String) -> Unit,
+    onNavigateToSmbFolder: (String, String, String) -> Unit = { _, _, _ -> },
     onLoadMoreCatalog: (String, String, String) -> Unit,
     onContinueWatchingClick: (ContinueWatchingItem) -> Unit,
     onContinueWatchingOptions: (ContinueWatchingItem) -> Unit,
@@ -381,6 +382,7 @@ internal fun ModernHomeRowsList(
                 contentType = { _, row ->
                     when {
                         row.key == MODERN_CONTINUE_WATCHING_ROW_KEY || row.key == MODERN_UPCOMING_ROW_KEY -> "modern_cw_row"
+                        row.key == MODERN_FAVORITE_FOLDER_ROW_KEY -> "modern_favorite_folder_row"
                         row.items.list.firstOrNull()?.payload is ModernPayload.CollectionFolder -> "modern_collection_row"
                         else -> "modern_catalog_row"
                     }
@@ -502,6 +504,7 @@ internal fun ModernHomeRowsList(
                         onCatalogSelectionFocused = stableOnCatalogSelectionFocused,
                         onNavigateToDetail = onNavigateToDetail,
                         onNavigateToFolderDetail = onNavigateToFolderDetail,
+                        onNavigateToSmbFolder = onNavigateToSmbFolder,
                         onLoadMoreCatalog = onLoadMoreCatalog,
                         onBackdropInteraction = onBackdropInteraction,
                         onExpandedCatalogFocusKeyChange = onExpandedCatalogFocusKeyChange,

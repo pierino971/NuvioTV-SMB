@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.nuvio.tv.R
 import com.nuvio.tv.core.diagnostics.AppDiagnostics
+import com.nuvio.tv.core.memory.AppMemoryPressure
 import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.data.local.LibraryPreferences
 import com.nuvio.tv.data.mediaserver.ServerCatalog
@@ -20,10 +21,12 @@ import com.nuvio.tv.data.mediaserver.smb.SmbProvider
 import com.nuvio.tv.domain.model.CatalogRow
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -71,6 +74,8 @@ class LibraryServersViewModel @Inject constructor(
     val isCleaningLibrary: StateFlow<Boolean> = _isCleaningLibrary.asStateFlow()
 
     private var loadJob: Job? = null
+    private var updateLibraryJob: Job? = null
+    private val userRequestedStop = AtomicBoolean(false)
     private var loadedRevision: Int? = null
     var focusedShelfKey: String? = null
         private set
@@ -105,6 +110,13 @@ class LibraryServersViewModel @Inject constructor(
         }
     }
 
+    fun stopLibraryUpdate() {
+        if (!_isUpdatingLibrary.value) return
+        userRequestedStop.set(true)
+        updateLibraryJob?.cancel()
+        smbProvider?.cancelActiveScans()
+    }
+
     fun updateLibrary(
         pullSaved: suspend () -> Unit,
         isCloudEnabled: () -> Boolean,
@@ -113,8 +125,10 @@ class LibraryServersViewModel @Inject constructor(
     ) {
         if (_isUpdatingLibrary.value || _isCleaningLibrary.value) return
         _isUpdatingLibrary.value = true
+        userRequestedStop.set(false)
+        AppMemoryPressure.trimNow(aggressive = false)
         val profileId = profileManager.activeProfileId.value
-        viewModelScope.launch {
+        updateLibraryJob = viewModelScope.launch {
             try {
                 val result = withContext(Dispatchers.IO) {
                     updateAllLibrarySources(
@@ -136,7 +150,14 @@ class LibraryServersViewModel @Inject constructor(
                 }
                 onComplete(msg, result.failedSources > 0)
             } catch (cancelled: CancellationException) {
-                throw cancelled
+                if (userRequestedStop.compareAndSet(true, false)) {
+                    withContext(NonCancellable) {
+                        repository.notifyIndexUpdated()
+                    }
+                    onComplete(context.getString(R.string.library_update_stopped), false)
+                } else {
+                    throw cancelled
+                }
             } catch (err: Throwable) {
                 AppDiagnostics.recordError(
                     "LibraryScreen",
@@ -146,6 +167,8 @@ class LibraryServersViewModel @Inject constructor(
                 val detail = AppDiagnostics.userMessageFor(err, "Unknown error")
                 onComplete(context.getString(R.string.library_update_failed, detail), true)
             } finally {
+                updateLibraryJob = null
+                userRequestedStop.set(false)
                 _isUpdatingLibrary.value = false
             }
         }

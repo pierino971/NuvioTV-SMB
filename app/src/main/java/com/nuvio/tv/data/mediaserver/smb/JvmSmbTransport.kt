@@ -33,6 +33,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -114,8 +115,12 @@ internal class JvmSmbTransport(
         val fullShareRel = location.resolveSharePath(normalizedRel)
         val smbDirPath = toSmbPath(fullShareRel)
 
-        withShare(location, credentials, job = currentCoroutineContext()[Job]) { share ->
+        val callerJob = currentCoroutineContext()[Job]
+        callerJob?.ensureActive()
+        withShare(location, credentials, job = callerJob) { share ->
+            callerJob?.ensureActive()
             share.list(smbDirPath).mapNotNull { info ->
+                callerJob?.ensureActive()
                 val name = info.fileName ?: return@mapNotNull null
                 if (name == "." || name == "..") return@mapNotNull null
                 val isDir = (info.fileAttributes and FileAttributes.FILE_ATTRIBUTE_DIRECTORY.value) != 0L
@@ -147,7 +152,8 @@ internal class JvmSmbTransport(
         val fullShareRel = location.resolveSharePath(relativePath)
         val smbPath = toSmbPath(fullShareRel)
         try {
-            withShare(location, credentials, job = currentCoroutineContext()[Job]) { share ->
+            val callerJob = currentCoroutineContext()[Job]
+            withShare(location, credentials, job = callerJob) { share ->
                 share.openFile(
                     smbPath,
                     EnumSet.of(AccessMask.GENERIC_READ),
@@ -160,6 +166,7 @@ internal class JvmSmbTransport(
                     val buf = ByteArray(16 * 1024)
                     var offset = 0L
                     while (out.size() < maxBytes) {
+                        callerJob?.ensureActive()
                         val remaining = (maxBytes - out.size()).coerceAtMost(buf.size)
                         val read = file.read(buf, offset, 0, remaining)
                         if (read <= 0) break
@@ -460,7 +467,9 @@ internal class JvmSmbTransport(
                 return block(pooled.handle.share)
             } catch (error: Throwable) {
                 if (error is CancellationException || job?.isCancelled == true) {
-                    evictPooledShare(key, pooled)
+                    if (!pooled.handle.isAlive()) {
+                        evictPooledShare(key, pooled)
+                    }
                     throw (error as? CancellationException ?: CancellationException("SMB operation cancelled"))
                 }
                 val mapped = mapSmbException(error)

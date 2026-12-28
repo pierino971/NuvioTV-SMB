@@ -363,7 +363,8 @@ internal fun HomeViewModel.observeModernHomePresentationPipeline() {
                             showFullReleaseDate = state.showFullReleaseDate,
                             showImdbRatings = state.homeImdbRatingsVisibility.showRatings,
                             detailImdbRatingsVisibility = state.detailImdbRatingsVisibility,
-                            localeTag = localeTag
+                            localeTag = localeTag,
+                            favoriteBrowseFolder = state.favoriteBrowseFolder
                         )
                     }
                         // Compare by row structure only (keys + item counts), not by
@@ -380,6 +381,7 @@ internal fun HomeViewModel.observeModernHomePresentationPipeline() {
                                 && old.showImdbRatings == new.showImdbRatings
                                 && old.localeTag == new.localeTag
                                 && old.catalogRows.size == new.catalogRows.size
+                                && old.favoriteBrowseFolder == new.favoriteBrowseFolder
                         }
                         .debounce { input ->
                             // Publish the first presentation with real catalog rows immediately once

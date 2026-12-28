@@ -1,6 +1,7 @@
 package com.nuvio.tv.ui.screens.settings
 
 import com.nuvio.tv.core.profile.ProfileManager
+import com.nuvio.tv.data.local.LayoutPreferenceDataStore
 import com.nuvio.tv.data.local.LibraryPreferences
 import com.nuvio.tv.data.mediaserver.MemoryServerPersistence
 import com.nuvio.tv.data.mediaserver.ServerCatalog
@@ -101,9 +102,13 @@ class MediaServersViewModelSmbTest {
             libraryPreferences = mockk<LibraryPreferences>(relaxed = true),
             profileManager = profileManager
         )
+        val layoutPrefs = mockk<LayoutPreferenceDataStore>(relaxed = true) {
+            every { favoriteBrowseFolder } returns MutableStateFlow(null)
+        }
         val viewModel = MediaServersViewModel(
             repository = repository,
-            serverLibraryAutoSaver = autoSaver
+            serverLibraryAutoSaver = autoSaver,
+            layoutPreferenceDataStore = layoutPrefs
         )
 
         val connection = viewModel.connectSmb(

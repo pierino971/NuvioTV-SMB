@@ -33,6 +33,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.focusable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BookmarkBorder
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -456,6 +457,9 @@ fun LibraryScreen(
                             viewModel.showTransientFeedback(message, isError)
                         }
                     )
+                },
+                onStopUpdateLibrary = {
+                    serversViewModel.stopLibraryUpdate()
                 },
                 onCleanLibrary = {
                     showCleanLibraryConfirm = true
@@ -1681,10 +1685,12 @@ private fun LibraryMaintenanceActionsRow(
     maintenanceFocusRequester: FocusRequester,
     onBrowseFolders: () -> Unit,
     onUpdateLibrary: () -> Unit,
+    onStopUpdateLibrary: () -> Unit,
     onCleanLibrary: () -> Unit
 ) {
     val isBusy = isUpdating || isCleaning
     val actionContentColor = if (isBusy) NuvioTheme.colors.TextSecondary else NuvioTheme.colors.TextPrimary
+    val updateButtonContentColor = if (isCleaning) NuvioTheme.colors.TextSecondary else NuvioTheme.colors.TextPrimary
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.md),
@@ -1710,25 +1716,30 @@ private fun LibraryMaintenanceActionsRow(
             }
         }
         Button(
-            onClick = { if (!isBusy) onUpdateLibrary() },
+            onClick = {
+                when {
+                    isUpdating -> onStopUpdateLibrary()
+                    !isCleaning -> onUpdateLibrary()
+                }
+            },
             modifier = Modifier
                 .focusRequester(maintenanceFocusRequester)
                 .focusProperties { up = primaryFocusRequester },
             colors = ButtonDefaults.colors(
                 containerColor = NuvioTheme.colors.BackgroundCard,
-                contentColor = actionContentColor
+                contentColor = updateButtonContentColor
             )
         ) {
             Icon(
-                imageVector = Icons.Default.Refresh,
+                imageVector = if (isUpdating) Icons.Default.Close else Icons.Default.Refresh,
                 contentDescription = null,
                 modifier = Modifier.size(18.dp),
-                tint = actionContentColor
+                tint = updateButtonContentColor
             )
             Spacer(modifier = Modifier.width(8.dp))
             Text(
                 stringResource(
-                    if (isUpdating) R.string.library_action_updating else R.string.library_action_update
+                    if (isUpdating) R.string.library_action_stop_update else R.string.library_action_update
                 )
             )
         }

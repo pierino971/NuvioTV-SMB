@@ -11,6 +11,7 @@ import com.nuvio.tv.domain.model.CatalogRow
 import com.nuvio.tv.domain.model.Collection
 import com.nuvio.tv.domain.model.CollectionFolder
 import com.nuvio.tv.domain.model.ContentType
+import com.nuvio.tv.domain.model.FavoriteBrowseFolderRef
 import com.nuvio.tv.domain.model.PosterShape
 import com.nuvio.tv.domain.model.stableKey
 import com.nuvio.tv.ui.util.localizeEpisodeTitle
@@ -34,6 +35,7 @@ internal const val MODERN_HERO_FOCUS_DEBOUNCE_MS = 450L
 internal val MODERN_ROW_HEADER_FOCUS_INSET = 40.dp
 internal const val MODERN_CONTINUE_WATCHING_ROW_KEY = "continue_watching"
 internal const val MODERN_UPCOMING_ROW_KEY = "upcoming_section"
+internal const val MODERN_FAVORITE_FOLDER_ROW_KEY = "favorite_browse_folder"
 internal val MODERN_LANDSCAPE_LOGO_GRADIENT = Brush.verticalGradient(
     colorStops = arrayOf(
         0.0f to Color.Transparent,
@@ -96,6 +98,13 @@ sealed class ModernPayload {
         val heroVideoUrl: String?,
         val titleLogoUrl: String?,
         val coverEmoji: String? = null
+    ) : ModernPayload()
+    data class FavoriteBrowseFolder(
+        val focusKey: String,
+        val connectionId: String,
+        val path: String,
+        val title: String,
+        val serverName: String
     ) : ModernPayload()
 }
 
@@ -276,9 +285,12 @@ internal fun ModernCarouselItem.catalogCardMetrics(
     landscapeCardWidth: androidx.compose.ui.unit.Dp,
     landscapeCardHeight: androidx.compose.ui.unit.Dp
 ): ModernCatalogCardMetrics {
-    // Collection folders define their own tile shape — never override with
-    // the global landscape-posters toggle.
-    if (useLandscapePosters && payload !is ModernPayload.CollectionFolder) {
+    // Collection folders and favorite browse-only folder tiles define their own tile shape —
+    // never override with the global landscape-posters toggle.
+    if (useLandscapePosters &&
+        payload !is ModernPayload.CollectionFolder &&
+        payload !is ModernPayload.FavoriteBrowseFolder
+    ) {
         return ModernCatalogCardMetrics(
             width = landscapeCardWidth,
             height = landscapeCardHeight
@@ -288,6 +300,7 @@ internal fun ModernCarouselItem.catalogCardMetrics(
     val posterShape = when (payload) {
         is ModernPayload.Catalog -> metaPreview?.posterShape ?: PosterShape.POSTER
         is ModernPayload.CollectionFolder -> payload.posterShape
+        is ModernPayload.FavoriteBrowseFolder -> PosterShape.LANDSCAPE
         is ModernPayload.ContinueWatching -> PosterShape.POSTER
     }
 
@@ -326,7 +339,10 @@ internal fun ModernCarouselItem.catalogCardRequestMetrics(
     )
     if (!expandEnabled) return base
 
-    val expandedWidth = if (useLandscapePosters && payload !is ModernPayload.CollectionFolder) {
+    val expandedWidth = if (useLandscapePosters &&
+        payload !is ModernPayload.CollectionFolder &&
+        payload !is ModernPayload.FavoriteBrowseFolder
+    ) {
         base.width
     } else {
         base.height * (16f / 9f)
@@ -658,6 +674,36 @@ internal fun buildCollectionFolderItem(
             heroVideoUrl = folder.heroVideoUrl,
             titleLogoUrl = folder.titleLogoUrl,
             coverEmoji = folder.coverEmoji
+        )
+    )
+}
+
+internal fun buildFavoriteBrowseFolderItem(ref: FavoriteBrowseFolderRef): ModernCarouselItem {
+    val focusKey = "favorite_folder::${ref.connectionId}::${ref.libraryId}"
+    val serverLabel = ref.serverName.ifBlank { "SMB Share" }
+    return ModernCarouselItem(
+        key = "favorite_folder_${ref.connectionId}_${ref.libraryId}",
+        title = ref.title,
+        subtitle = serverLabel,
+        imageUrl = null,
+        heroPreview = HeroPreview(
+            title = ref.title,
+            logo = null,
+            description = "Browse-Only Folder · $serverLabel",
+            contentTypeText = "Browse-Only Folder",
+            yearText = null,
+            imdbText = null,
+            genres = emptyList<String>().asStable(),
+            poster = null,
+            backdrop = null,
+            imageUrl = null
+        ),
+        payload = ModernPayload.FavoriteBrowseFolder(
+            focusKey = focusKey,
+            connectionId = ref.connectionId,
+            path = ref.libraryId,
+            title = ref.title,
+            serverName = serverLabel
         )
     )
 }

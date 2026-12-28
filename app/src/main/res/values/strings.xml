@@ -3171,6 +3171,8 @@
     <string name="library_action_browse_folders">Browse Folders</string>
     <string name="library_action_update">Update Library</string>
     <string name="library_action_updating">Updating\u2026</string>
+    <string name="library_action_stop_update">Stop Update</string>
+    <string name="library_update_stopped">Library update stopped. Scanned items were saved.</string>
     <string name="library_action_clean">Clean Library</string>
     <string name="library_action_cleaning">Cleaning\u2026</string>
     <string name="library_updating_progress">Updating library sources\u2026</string>

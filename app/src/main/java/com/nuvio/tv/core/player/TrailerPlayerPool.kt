@@ -1,6 +1,8 @@
 package com.nuvio.tv.core.player
 
 import android.content.Context
+import android.os.Build
+import android.os.Looper
 import android.text.Layout
 import android.util.Log
 import androidx.compose.ui.geometry.Rect
@@ -66,16 +68,28 @@ class TrailerPlayerPool @Inject constructor(
 
         // A trailer plays on top of the home UI and its image caches, so it gets a small byte cap
         // rather than Media3's default (~144 MB for video + audio). Low-RAM sticks get the smallest.
-        private const val LOW_RAM_TRAILER_BUFFER_MB = 48
+        private const val LOW_RAM_TRAILER_BUFFER_MB = 24
+        private const val LEGACY_TRAILER_BUFFER_MB = 32
         private const val TRAILER_BUFFER_MB = 100
         private const val HANDOFF_TIMEOUT_MS = 5_000L
+
+        @Volatile
+        private var liveInstance: TrailerPlayerPool? = null
+
+        fun yieldIfIdleIfInitialized() {
+            liveInstance?.yieldIfIdle()
+        }
     }
 
+    @Volatile
     private var _player: ExoPlayer? = null
+    @Volatile
     private var owner: Any? = null
+    @Volatile
     private var loadedVideoUrl: String? = null
     private var ownerLetterboxZoom: Float? = null
     private var ownerBounds: Rect? = null
+    @Volatile
     private var pendingHandoff: TrailerHandoff? = null
     private var handoffTimeoutJob: Job? = null
     private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -105,6 +119,7 @@ class TrailerPlayerPool @Inject constructor(
 
     // Kept current so a player rebuilt after [yield] picks up buffer changes made since launch.
     init {
+        liveInstance = this
         settingsScope.launch {
             runCatching {
                 trailerSettingsDataStore.settings.collect {
@@ -315,6 +330,9 @@ class TrailerPlayerPool @Inject constructor(
      */
     fun release() {
         if (released.compareAndSet(false, true)) {
+            if (liveInstance === this) {
+                liveInstance = null
+            }
             _isTrailerPlaying.value = false
             _player?.let { player ->
                 runCatching { player.stop() }
@@ -325,12 +343,40 @@ class TrailerPlayerPool @Inject constructor(
         }
     }
 
+    /**
+     * Releases the trailer player if it is idle (not playing and no pending handoff) so heavy
+     * foreground work such as library updates can reclaim its allocator buffers.
+     */
+    private fun canYieldIdleOnMain(): Boolean =
+        owner == null &&
+            loadedVideoUrl == null &&
+            !_isTrailerPlaying.value &&
+            pendingHandoff == null &&
+            _player != null &&
+            _player?.playWhenReady != true
+
+    fun yieldIfIdle() {
+        if (owner != null || loadedVideoUrl != null || _isTrailerPlaying.value || pendingHandoff != null || _player == null) return
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            if (canYieldIdleOnMain()) {
+                yield()
+            }
+        } else {
+            mainScope.launch {
+                if (canYieldIdleOnMain()) {
+                    yield()
+                }
+            }
+        }
+    }
+
     private fun createPlayer(): ExoPlayer {
         val forceNative = cachedForceNative
+        val useNativeAllocator = forceNative || Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
         val targetBufferMb = trailerTargetBufferMb(cachedPlayerSettings)
         Log.d(
             TAG,
-            "Creating shared trailer ExoPlayer instance with forceNativeAllocation = $forceNative, " +
+            "Creating shared trailer ExoPlayer instance with forceNativeAllocation = $useNativeAllocator, " +
                 "targetBufferMb = $targetBufferMb"
         )
         val loadControlBuilder = DefaultLoadControl.Builder()
@@ -344,7 +390,7 @@ class TrailerPlayerPool @Inject constructor(
             // The byte cap must hold even before minBufferMs is reached, or a high-bitrate
             // trailer keeps allocating until the process is killed for low memory.
             .setPrioritizeTimeOverSizeThresholds(false)
-        if (forceNative) {
+        if (useNativeAllocator) {
             val allocator = DefaultAllocator(
                 /* trimOnReset = */ true,
                 /* individualAllocationSize = */ 65536,
@@ -402,7 +448,11 @@ class TrailerPlayerPool @Inject constructor(
 
     /** Trailer cap for this device tier, lowered further when the user set a smaller Target Buffer Size. */
     private fun trailerTargetBufferMb(settings: PlayerSettings?): Int {
-        val tierCapMb = if (MemoryBudget.isLowRamTier) LOW_RAM_TRAILER_BUFFER_MB else TRAILER_BUFFER_MB
+        val tierCapMb = when {
+            MemoryBudget.isLowRamTier || Build.VERSION.SDK_INT in 1..25 -> LOW_RAM_TRAILER_BUFFER_MB
+            Build.VERSION.SDK_INT in 26..28 -> LEGACY_TRAILER_BUFFER_MB
+            else -> TRAILER_BUFFER_MB
+        }
         val userTargetMb = settings
             ?.takeIf { it.bufferEngineEnabled && !it.bufferBudgetManaged }
             ?.let { MemoryBudget.effectiveBufferMb(it.bufferSettings.targetBufferSizeMb) }

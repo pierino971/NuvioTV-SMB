@@ -30,6 +30,7 @@ import com.nuvio.tv.domain.model.DEFAULT_CARD_DEPTH_EDGE_STRENGTH
 import com.nuvio.tv.domain.model.DEFAULT_CARD_DEPTH_SHEEN_STRENGTH
 import com.nuvio.tv.domain.model.DiscoverLocation
 import com.nuvio.tv.domain.model.EpisodeOptionsOverlayStyle
+import com.nuvio.tv.domain.model.FavoriteBrowseFolderRef
 import com.nuvio.tv.domain.model.FocusedPosterTrailerPlaybackTarget
 import com.nuvio.tv.domain.model.DetailImdbRatingsVisibility
 import com.nuvio.tv.domain.model.HomeLayout
@@ -143,6 +144,7 @@ class LayoutPreferenceDataStore @Inject constructor(
 
     private val customPosterUrlPatternKey = stringPreferencesKey("custom_poster_url_pattern")
     private val customPosterEnabledScreensKey = stringPreferencesKey("custom_poster_enabled_screens")
+    private val favoriteBrowseFolderKey = stringPreferencesKey("favorite_browse_folder")
 
     private fun <T> profileFlow(extract: (prefs: androidx.datastore.preferences.core.Preferences) -> T): Flow<T> =
         profileManager.activeProfileId.flatMapLatest { pid ->
@@ -167,6 +169,24 @@ class LayoutPreferenceDataStore @Inject constructor(
 
     private fun positiveOrDefault(value: Int?, defaultValue: Int): Int =
         value?.takeIf { it > 0 } ?: defaultValue
+
+    val favoriteBrowseFolder: Flow<FavoriteBrowseFolderRef?> = profileFlow { prefs ->
+        val raw = prefs[favoriteBrowseFolderKey]?.trim().orEmpty()
+        if (raw.isEmpty()) return@profileFlow null
+        runCatching {
+            gson.fromJson(raw, FavoriteBrowseFolderRef::class.java)
+        }.getOrNull()?.takeIf(::isValidFavoriteBrowseFolderRef)
+    }
+
+    suspend fun setFavoriteBrowseFolder(ref: FavoriteBrowseFolderRef?) {
+        store().edit { prefs ->
+            if (!isValidFavoriteBrowseFolderRef(ref)) {
+                prefs.remove(favoriteBrowseFolderKey)
+            } else {
+                prefs[favoriteBrowseFolderKey] = gson.toJson(ref)
+            }
+        }
+    }
 
     val selectedLayout: Flow<HomeLayout> = profileFlow { prefs ->
         val layoutName = prefs[layoutKey] ?: HomeLayout.MODERN.name
@@ -1088,5 +1108,8 @@ internal fun mergeDefaultDisabledHomeCatalogKeys(
     .filter { it.isNotEmpty() }
     .distinct()
     .toList()
+internal fun isValidFavoriteBrowseFolderRef(ref: FavoriteBrowseFolderRef?): Boolean =
+    ref != null && ref.connectionId.isNotBlank()
+
 internal val discoverLocationKey = stringPreferencesKey("discover_location")
 internal val lastNonOffDiscoverLocationKey = stringPreferencesKey("last_non_off_discover_location")

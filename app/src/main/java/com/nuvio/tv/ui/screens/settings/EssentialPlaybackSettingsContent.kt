@@ -40,6 +40,7 @@ fun EssentialPlaybackSettingsContent(
     var showAudioLanguageDialog by remember { mutableStateOf(false) }
     var showDecoderPriorityDialog by remember { mutableStateOf(false) }
     var showP2pConsentDialog by remember { mutableStateOf(false) }
+    var pendingCecAdbCommand by remember { mutableStateOf<String?>(null) }
     val settings = playerSettings
 
     val listState = rememberLazyListState()
@@ -128,6 +129,9 @@ fun EssentialPlaybackSettingsContent(
                             coroutineScope.launch { viewModel.setFrameRateMatchingMode(next) }
                         },
                         enabled = settings != null
+                    )
+                    HdmiCecToggleRow(
+                        onNeedsPermission = { command -> pendingCecAdbCommand = command }
                     )
                     SettingsToggleRow(
                         title = stringResource(R.string.essential_p2p_streams),
@@ -237,6 +241,12 @@ fun EssentialPlaybackSettingsContent(
                 showP2pConsentDialog = false
             },
             onDismiss = { showP2pConsentDialog = false }
+        )
+    }
+    pendingCecAdbCommand?.let { cmd ->
+        HdmiCecPermissionDialog(
+            adbCommand = cmd,
+            onDismiss = { pendingCecAdbCommand = null }
         )
     }
 }

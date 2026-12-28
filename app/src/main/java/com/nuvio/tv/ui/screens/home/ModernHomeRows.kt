@@ -36,6 +36,8 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -99,6 +101,7 @@ import androidx.compose.ui.graphics.painter.ColorPainter
 import androidx.tv.material3.Border
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Glow
+import androidx.tv.material3.Icon
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import coil3.Image
@@ -257,6 +260,7 @@ private fun ModernCatalogRowItem(
     onCatalogSelectionFocused: (FocusedCatalogSelection) -> Unit,
     onNavigateToDetail: (String, String, String) -> Unit,
     onNavigateToFolderDetail: (String, String) -> Unit,
+    onNavigateToSmbFolder: (String, String, String) -> Unit = { _, _, _ -> },
     onLongPress: () -> Unit,
     onBackdropInteraction: () -> Unit,
     onExpandedCatalogFocusKeyChange: (String?) -> Unit,
@@ -266,6 +270,7 @@ private fun ModernCatalogRowItem(
     val focusKey = when (payload) {
         is ModernPayload.Catalog -> payload.focusKey
         is ModernPayload.CollectionFolder -> payload.focusKey
+        is ModernPayload.FavoriteBrowseFolder -> payload.focusKey
         is ModernPayload.ContinueWatching -> error("Unsupported payload for ModernCatalogRowItem")
     }
 
@@ -322,6 +327,14 @@ private fun ModernCatalogRowItem(
                         }
                     }
                     is ModernPayload.CollectionFolder -> {
+                        latestOnCatalogSelectionFocused.value(
+                            FocusedCatalogSelection(
+                                focusKey = latestFocusKey.value,
+                                payload = currentPayload
+                            )
+                        )
+                    }
+                    is ModernPayload.FavoriteBrowseFolder -> {
                         latestOnCatalogSelectionFocused.value(
                             FocusedCatalogSelection(
                                 focusKey = latestFocusKey.value,
@@ -463,6 +476,13 @@ private fun ModernCatalogRowItem(
                         payload.folderId
                     )
                 }
+                is ModernPayload.FavoriteBrowseFolder -> {
+                    onNavigateToSmbFolder(
+                        payload.connectionId,
+                        payload.path,
+                        payload.title
+                    )
+                }
                 is ModernPayload.ContinueWatching -> Unit
             }
         },
@@ -523,6 +543,7 @@ internal fun ModernRowSection(
     onCatalogSelectionFocused: (FocusedCatalogSelection) -> Unit,
     onNavigateToDetail: (String, String, String) -> Unit,
     onNavigateToFolderDetail: (String, String) -> Unit,
+    onNavigateToSmbFolder: (String, String, String) -> Unit = { _, _, _ -> },
     onLoadMoreCatalog: (String, String, String) -> Unit,
     onBackdropInteraction: () -> Unit,
     onExpandedCatalogFocusKeyChange: (String?) -> Unit,
@@ -773,6 +794,7 @@ internal fun ModernRowSection(
                         )
                         model to MemoryCache.Key(continueWatchingImageCacheKey(model, cwWidthPx, cwHeightPx, blur))
                     }
+                    is ModernPayload.FavoriteBrowseFolder -> return null
                 }
             }
             fun enqueueIfNeeded(item: ModernCarouselItem, widthPx: Int, heightPx: Int) {
@@ -832,6 +854,7 @@ internal fun ModernRowSection(
                                     with(density) { metrics.width.roundToPx() } to with(density) { metrics.height.roundToPx() }
                                 }
                                 is ModernPayload.ContinueWatching -> cwWidthPx to cwHeightPx
+                                is ModernPayload.FavoriteBrowseFolder -> continue
                             }
                             enqueueIfNeeded(item, wPx, hPx)
                         }
@@ -965,6 +988,7 @@ internal fun ModernRowSection(
                             is ModernPayload.ContinueWatching -> "modern_cw_card"
                             is ModernPayload.Catalog -> if (payload.itemId.startsWith("__placeholder_")) "placeholder" else "modern_catalog_card"
                             is ModernPayload.CollectionFolder -> "modern_collection_folder_card"
+                            is ModernPayload.FavoriteBrowseFolder -> "modern_favorite_folder_card"
                         }
                     }
                 ) { index, item ->
@@ -1000,7 +1024,8 @@ internal fun ModernRowSection(
                         }
 
                         is ModernPayload.Catalog,
-                        is ModernPayload.CollectionFolder -> {
+                        is ModernPayload.CollectionFolder,
+                        is ModernPayload.FavoriteBrowseFolder -> {
                             val nextCatalogItem = row.items.list.getOrNull(index + 1)?.metaPreview
                             val prevCatalogItem = row.items.list.getOrNull(index - 1)?.metaPreview
                             val metaPreview = item.metaPreview
@@ -1018,6 +1043,7 @@ internal fun ModernRowSection(
                             val expandedFocusKey = when (payload) {
                                 is ModernPayload.Catalog -> payload.focusKey
                                 is ModernPayload.CollectionFolder -> payload.focusKey
+                                is ModernPayload.FavoriteBrowseFolder -> payload.focusKey
                             }
                             val isBackdropExpandedLambda = remember(
                                 effectiveExpandEnabled,
@@ -1067,6 +1093,7 @@ internal fun ModernRowSection(
                                 onCatalogSelectionFocused = onCatalogSelectionFocused,
                                 onNavigateToDetail = onNavigateToDetail,
                                 onNavigateToFolderDetail = onNavigateToFolderDetail,
+                                onNavigateToSmbFolder = onNavigateToSmbFolder,
                                 onLongPress = onLongPress,
                                 onBackdropInteraction = onBackdropInteraction,
                                 onExpandedCatalogFocusKeyChange = onExpandedCatalogFocusKeyChange,
@@ -1132,6 +1159,8 @@ private fun ModernCarouselCard(
     }
     val payload = item.payload as? ModernPayload.CollectionFolder
     val isCollectionFolder = item.payload is ModernPayload.CollectionFolder
+    val isFavoriteBrowseFolder = item.payload is ModernPayload.FavoriteBrowseFolder
+    val effectiveShowLabels = showLabels && !isFavoriteBrowseFolder
     val collectionFocusedState = if (isCollectionFolder) {
         remember { mutableStateOf(false) }
     } else {
@@ -1334,7 +1363,7 @@ private fun ModernCarouselCard(
     val titleSmall = MaterialTheme.typography.titleSmall
     val labelTitleStyle = remember(titleSmall) { titleSmall.posterTitleStyle() }
 
-    val cardBaseModifier = (if (showLabels) {
+    val cardBaseModifier = (if (effectiveShowLabels) {
         Modifier.fillMaxWidth()
     } else {
         modifier
@@ -1450,6 +1479,43 @@ private fun ModernCarouselCard(
                         }
                     }
                 )
+            } else if (item.payload is ModernPayload.FavoriteBrowseFolder) {
+                val fav = item.payload
+                Column(
+                    modifier = mediaLayerModifier
+                        .background(
+                            Brush.linearGradient(
+                                listOf(
+                                    NuvioTheme.colors.BackgroundCard,
+                                    NuvioTheme.colors.Secondary.copy(alpha = 0.22f)
+                                )
+                            )
+                        )
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.FolderOpen,
+                        contentDescription = fav.title,
+                        tint = NuvioTheme.colors.Secondary,
+                        modifier = Modifier.size(36.dp)
+                    )
+                    Text(
+                        text = fav.title,
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = NuvioTheme.colors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = fav.serverName,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = NuvioTheme.colors.TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             } else if (isCollectionFolder && !payload?.coverEmoji.isNullOrBlank()) {
                 Box(
                     modifier = mediaLayerModifier,
@@ -1527,7 +1593,7 @@ private fun ModernCarouselCard(
                     contentScale = ContentScale.Fit,
                     alignment = Alignment.CenterStart
                 )
-            } else if ((useLandscapeOverlayTreatment || isBackdropExpanded) && !isCollectionFolder && !(useLandscapeAsExpanded && !trailerFirstFrameRendered) && (effectiveIgnoreLandscapePoster || item.metaPreview?.landscapePoster.isNullOrBlank() || customPosterLoadFailed)) {
+            } else if ((useLandscapeOverlayTreatment || isBackdropExpanded) && !isCollectionFolder && !isFavoriteBrowseFolder && !(useLandscapeAsExpanded && !trailerFirstFrameRendered) && (effectiveIgnoreLandscapePoster || item.metaPreview?.landscapePoster.isNullOrBlank() || customPosterLoadFailed)) {
                 val overlayTitleStyle = remember(item.title, titleStyle) {
                     titleStyle.copy(textDirection = item.title.contentTextDirection())
                 }
@@ -1562,7 +1628,7 @@ private fun ModernCarouselCard(
         }
     }
 
-    if (showLabels) {
+    if (effectiveShowLabels) {
         Column(
             modifier = modifier
                 .animatedWidth(animatedCardWidthState)

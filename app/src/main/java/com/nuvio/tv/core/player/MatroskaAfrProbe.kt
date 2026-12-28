@@ -61,18 +61,165 @@ internal object MatroskaAfrProbe {
         val length: Int
     )
 
+    private const val CONSTRAINED_MAX_HEAD_SCAN_BYTES = 1_048_576L
+    private const val DEFAULT_MAX_HEAD_SCAN_BYTES = 4_194_304L + 65_536L
+    private const val MAX_SEEK_HEAD_BYTES = 4_096L
+    private const val MAX_CODEC_ID_BYTES = 256L
+    private const val MAX_CODEC_PRIVATE_BYTES = 262_144L
+    private const val EBML_HEADER_BUFFER_BYTES = 16
+
     fun analyzeHead(file: File): MatroskaHeadLayout? {
         if (!file.exists() || file.length() < 4L) return null
         return runCatching {
-            val len = file.length().coerceAtMost(4_194_304L + 65_536L).toInt()
-            val bytes = ByteArray(len)
-            RandomAccessFile(file, "r").use { raf ->
-                raf.readFully(bytes)
+            val fileLen = file.length()
+            val maxScan = if (com.nuvio.tv.core.memory.AppMemoryPressure.isConstrainedHeap()) {
+                CONSTRAINED_MAX_HEAD_SCAN_BYTES
+            } else {
+                DEFAULT_MAX_HEAD_SCAN_BYTES
             }
-            val layout = analyzeHeadBytes(bytes) ?: return@runCatching null
+            val scanLimit = fileLen.coerceAtMost(maxScan)
+            val layout = RandomAccessFile(file, "r").use { raf ->
+                analyzeHeadStreaming(raf, scanLimit)
+            } ?: return@runCatching null
             if (layout.clusterInPrefix || !hasClusterAtEof(file)) return@runCatching layout
             layout.copy(clusterInPrefix = true)
         }.getOrNull()
+    }
+
+    private fun analyzeHeadStreaming(raf: RandomAccessFile, limit: Long): MatroskaHeadLayout? {
+        if (limit < 4L) return null
+        val headerBuf = ByteArray(EBML_HEADER_BUFFER_BYTES)
+
+        val ebml = readElement(raf, 0L, limit, headerBuf) ?: return null
+        if (ebml.id != ID_EBML) return null
+        val ebmlEnd = ebml.endExclusiveOrNull() ?: return null
+        if (ebmlEnd > limit) {
+            return MatroskaHeadLayout(
+                segmentDataOffset = 0L,
+                safePrefixLength = 0L,
+                tracksAbsoluteOffset = null,
+                tracksCompleteInPrefix = false
+            )
+        }
+
+        val segment = readElement(raf, ebmlEnd, limit, headerBuf) ?: return MatroskaHeadLayout(
+            segmentDataOffset = 0L,
+            safePrefixLength = ebmlEnd,
+            tracksAbsoluteOffset = null,
+            tracksCompleteInPrefix = false
+        )
+        if (segment.id != ID_SEGMENT) {
+            return MatroskaHeadLayout(
+                segmentDataOffset = 0L,
+                safePrefixLength = ebmlEnd,
+                tracksAbsoluteOffset = null,
+                tracksCompleteInPrefix = false
+            )
+        }
+
+        val segmentDataOffset = segment.dataOffset
+        val segmentIdLength = elementIdBytes(ID_SEGMENT).size
+        var pos = segmentDataOffset
+        var safePrefix = segmentDataOffset
+        var tracksAbsoluteOffset: Long? = null
+        var tracksCompleteInPrefix = false
+        var clusterInPrefix = false
+        val segmentEnd = segment.endExclusiveOrNull()?.coerceAtMost(limit) ?: limit
+
+        while (pos < segmentEnd && pos < limit) {
+            val child = readElement(raf, pos, limit, headerBuf) ?: break
+            if (child.unknownSize) break
+            val childEnd = child.endExclusiveOrNull() ?: break
+            if (childEnd > limit) break
+
+            safePrefix = childEnd
+            when (child.id) {
+                ID_SEEK_HEAD -> {
+                    if (child.dataSize in 1L..MAX_SEEK_HEAD_BYTES) {
+                        val totalSize = (child.headerSize + child.dataSize).toInt()
+                        val seekBytes = ByteArray(totalSize)
+                        raf.seek(child.offset)
+                        raf.readFully(seekBytes)
+                        val fromSeek = parseTracksOffsetFromSeekHead(
+                            bytes = seekBytes,
+                            seekHead = child.copy(offset = 0L),
+                            segmentDataOffset = segmentDataOffset
+                        )
+                        if (fromSeek != null && !tracksCompleteInPrefix) tracksAbsoluteOffset = fromSeek
+                    }
+                }
+                ID_TRACKS -> {
+                    tracksAbsoluteOffset = child.offset
+                    tracksCompleteInPrefix = true
+                }
+                ID_CLUSTER -> clusterInPrefix = true
+            }
+            pos = childEnd
+        }
+
+        return MatroskaHeadLayout(
+            segmentDataOffset = segmentDataOffset,
+            safePrefixLength = safePrefix,
+            tracksAbsoluteOffset = tracksAbsoluteOffset,
+            tracksCompleteInPrefix = tracksCompleteInPrefix,
+            clusterInPrefix = clusterInPrefix,
+            segmentSizeVintOffset = segment.offset + segmentIdLength,
+            segmentSizeVintLength = segment.headerSize - segmentIdLength,
+            segmentUnknownSize = segment.unknownSize
+        )
+    }
+
+    private fun readElement(
+        raf: RandomAccessFile,
+        offset: Long,
+        limit: Long,
+        headerBuf: ByteArray
+    ): EbmlElement? {
+        if (offset < 0L || offset >= limit) return null
+        val toRead = minOf(headerBuf.size.toLong(), limit - offset).toInt()
+        if (toRead <= 0) return null
+        raf.seek(offset)
+        val read = raf.read(headerBuf, 0, toRead)
+        if (read <= 0) return null
+        val buf = if (read == headerBuf.size) headerBuf else headerBuf.copyOf(read)
+        val relative = readElement(buf, 0L) ?: return null
+        return relative.copy(offset = offset)
+    }
+
+    private fun readElementBytes(raf: RandomAccessFile, element: EbmlElement, maxBytes: Long): ByteArray? {
+        if (element.unknownSize || element.dataSize <= 0L || element.dataSize > maxBytes) return null
+        val bytes = ByteArray(element.dataSize.toInt())
+        raf.seek(element.dataOffset)
+        raf.readFully(bytes)
+        return bytes
+    }
+
+    private fun readElementInteger(raf: RandomAccessFile, element: EbmlElement): Long? {
+        if (element.unknownSize || element.dataSize <= 0L || element.dataSize > 8L) return null
+        val bytes = readElementBytes(raf, element, 8L) ?: return null
+        var value = 0L
+        for (b in bytes) {
+            value = (value shl 8) or (b.toLong() and 0xFFL)
+        }
+        return value
+    }
+
+    private inline fun forEachChild(
+        raf: RandomAccessFile,
+        start: Long,
+        end: Long,
+        headerBuf: ByteArray,
+        action: (EbmlElement) -> Unit
+    ) {
+        var pos = start
+        while (pos < end) {
+            val child = readElement(raf, pos, end, headerBuf) ?: return
+            if (child.unknownSize) return
+            val childEnd = child.endExclusiveOrNull() ?: return
+            if (childEnd > end) return
+            action(child)
+            pos = childEnd
+        }
     }
 
     /** True when the file ends on a Cluster element (sparse Pass 2 stub past the head window). */
@@ -498,6 +645,71 @@ internal object MatroskaAfrProbe {
     }
 
     fun parseVideoInterlaceFromHead(bytes: ByteArray): Boolean = videoInterlaceFromHead(bytes) == true
+
+    /**
+     * Streaming variant of [videoInterlaceFromHead] that walks EBML headers via [RandomAccessFile]
+     * without loading the entire 4 MiB head into heap.
+     */
+    fun videoInterlaceFromHead(file: File): Boolean? {
+        if (!file.exists() || file.length() < 4L) return null
+        return runCatching {
+            val maxScan = if (com.nuvio.tv.core.memory.AppMemoryPressure.isConstrainedHeap()) {
+                CONSTRAINED_MAX_HEAD_SCAN_BYTES
+            } else {
+                DEFAULT_MAX_HEAD_SCAN_BYTES
+            }
+            val limit = file.length().coerceAtMost(maxScan)
+            val headerBuf = ByteArray(EBML_HEADER_BUFFER_BYTES)
+            RandomAccessFile(file, "r").use { raf ->
+                val ebml = readElement(raf, 0L, limit, headerBuf) ?: return@use null
+                if (ebml.id != ID_EBML) return@use null
+                val ebmlEnd = ebml.endExclusiveOrNull() ?: return@use null
+                if (ebmlEnd > limit) return@use null
+                val segment = readElement(raf, ebmlEnd, limit, headerBuf) ?: return@use null
+                if (segment.id != ID_SEGMENT) return@use null
+                val segEnd = (segment.endExclusiveOrNull() ?: limit).coerceAtMost(limit)
+
+                var tracks: EbmlElement? = null
+                forEachChild(raf, segment.dataOffset, segEnd, headerBuf) { child ->
+                    if (child.id == ID_TRACKS) tracks = child
+                }
+                val tracksEl = tracks ?: return@use null
+                val tracksEnd = (tracksEl.endExclusiveOrNull() ?: return@use null).coerceAtMost(segEnd)
+
+                var result: Boolean? = null
+                forEachChild(raf, tracksEl.dataOffset, tracksEnd, headerBuf) { entry ->
+                    if (entry.id != ID_TRACK_ENTRY || result != null) return@forEachChild
+                    val entryEnd = (entry.endExclusiveOrNull() ?: return@forEachChild).coerceAtMost(tracksEnd)
+                    var type: Long? = null
+                    var codecId: String? = null
+                    var codecPrivate: ByteArray? = null
+                    var flagInterlaced: Long? = null
+                    forEachChild(raf, entry.dataOffset, entryEnd, headerBuf) { field ->
+                        when (field.id) {
+                            ID_TRACK_TYPE -> type = readElementInteger(raf, field)
+                            ID_CODEC_ID -> codecId = readElementBytes(raf, field, MAX_CODEC_ID_BYTES)
+                                ?.toString(Charsets.US_ASCII)?.trimEnd { it.code == 0 }
+                            ID_CODEC_PRIVATE -> codecPrivate = readElementBytes(raf, field, MAX_CODEC_PRIVATE_BYTES)
+                            ID_VIDEO -> {
+                                val videoEnd = (field.endExclusiveOrNull() ?: return@forEachChild).coerceAtMost(entryEnd)
+                                forEachChild(raf, field.dataOffset, videoEnd, headerBuf) { v ->
+                                    if (v.id == ID_FLAG_INTERLACED) flagInterlaced = readElementInteger(raf, v)
+                                }
+                            }
+                        }
+                    }
+                    if (type != TRACK_TYPE_VIDEO) return@forEachChild
+                    val setup = codecPrivate
+                    result = when {
+                        setup != null && codecId == "V_MPEG4/ISO/AVC" -> VideoInterlace.avcConfigIsInterlaced(setup)
+                        setup != null && codecId == "V_MPEG2" -> VideoInterlace.mpeg2IsInterlaced(setup)
+                        else -> flagInterlaced == FLAG_INTERLACED_YES
+                    }
+                }
+                result
+            }
+        }.getOrNull()
+    }
 
     /**
      * Whether the first video track in a Matroska head is interlaced: from its H.264 or MPEG-2 setup data when

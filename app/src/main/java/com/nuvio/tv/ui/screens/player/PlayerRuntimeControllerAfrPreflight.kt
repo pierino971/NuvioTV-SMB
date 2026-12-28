@@ -137,19 +137,20 @@ internal suspend fun PlayerRuntimeController.runAfrPreflightIfEnabled(
                 resolutionMatchingEnabled = resolutionMatchingEnabled
             )
             if (isStale()) return
-
+            afrAppliedStreamUrl = url
             if (result != null) {
-                afrAppliedStreamUrl = url
-                val switchedDisplayMode = initialDisplayModeId != null &&
-                    initialDisplayModeId != result.appliedMode.modeId
+                val switchedDisplayMode = result.switched && (
+                    result.viaVendorBackend ||
+                        (initialDisplayModeId != null && initialDisplayModeId != result.appliedMode.modeId)
+                    )
                 mpvDelayStartAfterAfrSwitch = switchedDisplayMode
 
                 _uiState.update {
                     it.copy(
                         displayModeInfo = DisplayModeInfo(
-                            width = result.appliedMode.physicalWidth,
-                            height = result.appliedMode.physicalHeight,
-                            refreshRate = result.appliedMode.refreshRate
+                            width = result.effectiveWidth,
+                            height = result.effectiveHeight,
+                            refreshRate = result.effectiveRefreshRate
                         ),
                         showDisplayModeInfo = true
                     )
@@ -277,19 +278,20 @@ internal suspend fun PlayerRuntimeController.runAfrPreflightIfEnabled(
             resolutionMatchingEnabled = resolutionMatchingEnabled
         )
         if (isStale()) return
-
+        afrAppliedStreamUrl = url
         if (result != null) {
-            afrAppliedStreamUrl = url
-            val switchedDisplayMode = initialDisplayModeId != null &&
-                initialDisplayModeId != result.appliedMode.modeId
+            val switchedDisplayMode = result.switched && (
+                result.viaVendorBackend ||
+                    (initialDisplayModeId != null && initialDisplayModeId != result.appliedMode.modeId)
+                )
             mpvDelayStartAfterAfrSwitch = switchedDisplayMode
 
             _uiState.update {
                 it.copy(
                     displayModeInfo = DisplayModeInfo(
-                        width = result.appliedMode.physicalWidth,
-                        height = result.appliedMode.physicalHeight,
-                        refreshRate = result.appliedMode.refreshRate
+                        width = result.effectiveWidth,
+                        height = result.effectiveHeight,
+                        refreshRate = result.effectiveRefreshRate
                     ),
                     showDisplayModeInfo = true
                 )
@@ -334,9 +336,9 @@ internal fun PlayerRuntimeController.matchFieldRateForInterlacedTrack(format: an
         _uiState.update {
             it.copy(
                 displayModeInfo = DisplayModeInfo(
-                    width = result.appliedMode.physicalWidth,
-                    height = result.appliedMode.physicalHeight,
-                    refreshRate = result.appliedMode.refreshRate
+                    width = result.effectiveWidth,
+                    height = result.effectiveHeight,
+                    refreshRate = result.effectiveRefreshRate
                 ),
                 showDisplayModeInfo = true
             )
@@ -407,9 +409,9 @@ internal fun PlayerRuntimeController.maybeApplyRuntimeFrameRate(
             _uiState.update {
                 it.copy(
                     displayModeInfo = DisplayModeInfo(
-                        width = result.appliedMode.physicalWidth,
-                        height = result.appliedMode.physicalHeight,
-                        refreshRate = result.appliedMode.refreshRate
+                        width = result.effectiveWidth,
+                        height = result.effectiveHeight,
+                        refreshRate = result.effectiveRefreshRate
                     ),
                     showDisplayModeInfo = true
                 )

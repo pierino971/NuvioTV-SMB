@@ -37,7 +37,9 @@ import com.nuvio.tv.data.backup.BackupFileResult
 import com.nuvio.tv.ui.screens.settings.SettingsDialogActionButton
 import com.nuvio.tv.ui.screens.settings.SettingsDialogActionRow
 import com.nuvio.tv.ui.theme.NuvioTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun PreviousCrashNoticeDialog(
@@ -46,18 +48,18 @@ fun PreviousCrashNoticeDialog(
     onDismiss: () -> Unit
 ) {
     val preview = remember(report) {
-        report.lineSequence().take(6).joinToString("\n").take(360)
+        report.lineSequence().take(14).joinToString("\n").take(1200)
     }
     NuvioDialog(
         onDismiss = onDismiss,
         title = "Previous Crash Detected",
         subtitle = "The app exited unexpectedly during the last session.",
-        width = 660.dp
+        width = 700.dp
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 200.dp)
+                .heightIn(max = 260.dp)
                 .background(NuvioTheme.colors.Background, RoundedCornerShape(10.dp))
                 .border(1.dp, NuvioTheme.colors.Border, RoundedCornerShape(10.dp))
                 .padding(12.dp)
@@ -88,7 +90,7 @@ fun DiagnosticsDialog(
     var statusMessage by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(recentErrors, lastCrash) {
-        reportText = AppDiagnostics.buildFullReport()
+        reportText = withContext(Dispatchers.IO) { AppDiagnostics.buildFullReport() }
     }
 
     NuvioDialog(
@@ -123,9 +125,14 @@ fun DiagnosticsDialog(
             SettingsDialogActionButton(
                 text = "Clear",
                 onClick = {
-                    AppDiagnostics.clearLogs()
-                    reportText = AppDiagnostics.buildFullReport()
-                    statusMessage = "Logs cleared."
+                    scope.launch {
+                        val refreshed = withContext(Dispatchers.IO) {
+                            AppDiagnostics.clearLogs()
+                            AppDiagnostics.buildFullReport()
+                        }
+                        reportText = refreshed
+                        statusMessage = "Logs cleared."
+                    }
                 }
             )
             SettingsDialogActionButton(

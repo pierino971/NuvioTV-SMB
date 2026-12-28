@@ -352,6 +352,9 @@ private fun PlaybackNavHost(
                 },
                 onNavigateToFolderDetail = { collectionId, folderId ->
                     navController.navigate(Screen.FolderDetail.createRoute(collectionId, folderId))
+                },
+                onNavigateToSmbFolder = { connectionId, path, title ->
+                    navController.navigate(Screen.SmbFolderBrowser.createRoute(connectionId, path, title))
                 }
             )
         }

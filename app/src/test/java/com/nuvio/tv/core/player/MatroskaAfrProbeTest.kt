@@ -242,6 +242,125 @@ class MatroskaAfrProbeTest {
         assertTrue(layout.segmentUnknownSize)
     }
 
+    @Test
+    fun `streaming analyzeHead detects real Cluster at 300 KiB with Tracks in first 10 KiB`() {
+        val ebmlHeader = MatroskaAfrProbe.buildElement(
+            MatroskaAfrProbe.ID_EBML,
+            MatroskaAfrProbe.buildElement(0x4286L, byteArrayOf(1))
+        )
+        val info = MatroskaAfrProbe.buildElement(
+            MatroskaAfrProbe.ID_INFO,
+            ByteArray(128)
+        )
+        val tracks = MatroskaAfrProbe.buildElement(
+            MatroskaAfrProbe.ID_TRACKS,
+            MatroskaAfrProbe.buildElement(
+                0xAEL,
+                MatroskaAfrProbe.buildElement(0x83L, byteArrayOf(1))
+            )
+        )
+        val attachmentsPadding = MatroskaAfrProbe.buildElement(
+            MatroskaAfrProbe.ID_ATTACHMENTS,
+            ByteArray(300 * 1024)
+        )
+        val realCluster = MatroskaAfrProbe.buildMinimalStubCluster(frameCount = 4, frameDurationMs = 42)
+        val segmentPayload = info + tracks + attachmentsPadding + realCluster
+        val segment = MatroskaAfrProbe.buildElement(MatroskaAfrProbe.ID_SEGMENT, segmentPayload)
+        val fileBytes = ebmlHeader + segment
+        assertTrue(fileBytes.size > 300 * 1024)
+
+        val temp = File.createTempFile("mkv_probe_test_", ".mkv")
+        try {
+            temp.writeBytes(fileBytes)
+            val layout = MatroskaAfrProbe.analyzeHead(temp)
+            assertNotNull(layout)
+            assertTrue(layout!!.tracksCompleteInPrefix)
+            assertTrue(layout.clusterInPrefix)
+            assertEquals(fileBytes.size.toLong(), layout.safePrefixLength)
+            assertEquals(
+                (ebmlHeader.size + segment.size - segmentPayload.size + info.size).toLong(),
+                layout.tracksAbsoluteOffset
+            )
+        } finally {
+            temp.delete()
+        }
+    }
+
+    @Test
+    fun `streaming analyzeHead finds Tracks past 300 KiB and reads video interlace`() {
+        val ebmlHeader = MatroskaAfrProbe.buildElement(
+            MatroskaAfrProbe.ID_EBML,
+            MatroskaAfrProbe.buildElement(0x4286L, byteArrayOf(1))
+        )
+        val attachmentsPadding = MatroskaAfrProbe.buildElement(
+            MatroskaAfrProbe.ID_ATTACHMENTS,
+            ByteArray(320 * 1024)
+        )
+        val tracks = MatroskaAfrProbe.buildElement(
+            MatroskaAfrProbe.ID_TRACKS,
+            MatroskaAfrProbe.buildElement(
+                0xAEL,
+                MatroskaAfrProbe.buildElement(0x83L, byteArrayOf(1)) +
+                    MatroskaAfrProbe.buildElement(
+                        0xE0L,
+                        MatroskaAfrProbe.buildElement(0x9AL, byteArrayOf(1))
+                    )
+            )
+        )
+        val segmentPayload = attachmentsPadding + tracks
+        val segment = MatroskaAfrProbe.buildElement(MatroskaAfrProbe.ID_SEGMENT, segmentPayload)
+        val temp = File.createTempFile("mkv_probe_tracks_late_", ".mkv")
+        try {
+            temp.writeBytes(ebmlHeader + segment)
+            val layout = MatroskaAfrProbe.analyzeHead(temp)
+            assertNotNull(layout)
+            assertTrue(layout!!.tracksCompleteInPrefix)
+            assertEquals(
+                (ebmlHeader.size + segment.size - segmentPayload.size + attachmentsPadding.size).toLong(),
+                layout.tracksAbsoluteOffset
+            )
+            assertEquals(true, MatroskaAfrProbe.videoInterlaceFromHead(temp))
+        } finally {
+            temp.delete()
+        }
+    }
+
+    @Test
+    fun `streaming analyzeHead resolves SeekHead Tracks offset when Tracks is absent`() {
+        val ebmlHeader = MatroskaAfrProbe.buildElement(
+            MatroskaAfrProbe.ID_EBML,
+            byteArrayOf(0x42.toByte(), 0x86.toByte(), 0x81.toByte(), 0x01)
+        )
+        val tracksRel = 6_000_000L
+        val seek = MatroskaAfrProbe.buildElement(
+            MatroskaAfrProbe.ID_SEEK,
+            MatroskaAfrProbe.buildElement(
+                MatroskaAfrProbe.ID_SEEK_ID,
+                MatroskaAfrProbe.elementIdBytes(MatroskaAfrProbe.ID_TRACKS)
+            ) + MatroskaAfrProbe.buildElement(
+                MatroskaAfrProbe.ID_SEEK_POSITION,
+                byteArrayOf(
+                    ((tracksRel shr 24) and 0xFF).toByte(),
+                    ((tracksRel shr 16) and 0xFF).toByte(),
+                    ((tracksRel shr 8) and 0xFF).toByte(),
+                    (tracksRel and 0xFF).toByte()
+                )
+            )
+        )
+        val seekHead = MatroskaAfrProbe.buildElement(MatroskaAfrProbe.ID_SEEK_HEAD, seek)
+        val segment = MatroskaAfrProbe.buildSegmentUnknownSize(seekHead)
+        val temp = File.createTempFile("mkv_probe_seekhead_", ".mkv")
+        try {
+            temp.writeBytes(ebmlHeader + segment)
+            val layout = MatroskaAfrProbe.analyzeHead(temp)
+            assertNotNull(layout)
+            assertFalse(layout!!.tracksCompleteInPrefix)
+            assertEquals(layout.segmentDataOffset + tracksRel, layout.tracksAbsoluteOffset)
+        } finally {
+            temp.delete()
+        }
+    }
+
     private fun buildSegmentWithDeclaredSize(payload: ByteArray, declaredSize: Long): ByteArray {
         val size = MatroskaAfrProbe.encodeSizeVintFixedWidth(declaredSize, 8)
         assertNotNull(size)

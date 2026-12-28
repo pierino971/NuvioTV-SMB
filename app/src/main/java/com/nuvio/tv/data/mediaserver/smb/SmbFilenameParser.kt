@@ -59,20 +59,24 @@ internal object SmbFilenameParser {
         """(?:st|nd|rd|th|\^+[aª°ºo]?|[°ºªˆˇ˚˝＾ˈˊ˜´`]+a?|[aª°ºo'’′`.])"""
     private const val ROMAN_NUMERAL_TOKEN =
         """(?:X{1,3}(?:IX|IV|V?I{0,3})|IX|IV|V?I{1,3}|V)"""
+    private const val ROMAN_NUMERAL_GT1_TOKEN =
+        """(?:X{1,3}(?:IX|IV|V?I{0,3})|IX|IV|VI{1,3}|V|I{2,3})"""
+    private const val ITALIAN_ORDINAL_WORDS =
+        """prima|seconda|terza|quarta|quinta|sesta|settima|ottava|nona|decima"""
     private const val SEASON_BOUNDARY = """(?=$|[\s\u00A0._\-(\[),:!;\]{}])"""
     private const val TRAILING_ORDINAL_MARKER =
-        """(?:[\s\u00A0]*(?:\^+[aª°ºo]?|[°ºªˆˇ˚˝＾ˈˊ˜´`'’′]+a?|st|nd|rd|th))?"""
+        """(?:[\s\u00A0]*(?:\^+[aª°ºo]?|[°ºªˆˇ˚˝＾ˈˊ˜´`'’′]+a?|[ª°º])|(?:a|o|st|nd|rd|th))?"""
 
     private val SEASON_DIR_REGEX = Regex(
         """^(?:(?:$SEASON_KEYWORDS|s)[\s\u00A0._-]*0*(\d{1,3})|(?:$SEASON_KEYWORDS)[\s\u00A0._-]+($ROMAN_NUMERAL_TOKEN))$TRAILING_ORDINAL_MARKER$SEASON_BOUNDARY(?![\s\u00A0._-]*e\d)""",
         RegexOption.IGNORE_CASE,
     )
     private val ORDINAL_SEASON_DIR_REGEX = Regex(
-        """^(?:0*(\d{1,2})|($ROMAN_NUMERAL_TOKEN))[\s\u00A0]*$ORDINAL_SUFFIX[\s\u00A0._-]*(?:$ORDINAL_SEASON_KEYWORDS)$SEASON_BOUNDARY""",
+        """^(?:(?:0*(\d{1,2})|($ROMAN_NUMERAL_TOKEN))[\s\u00A0]*$ORDINAL_SUFFIX|($ITALIAN_ORDINAL_WORDS))[\s\u00A0._-]*(?:$ORDINAL_SEASON_KEYWORDS)$SEASON_BOUNDARY""",
         RegexOption.IGNORE_CASE,
     )
     private val CARDINAL_SEASON_DIR_REGEX = Regex(
-        """^0*(\d{1,2})[\s\u00A0._-]+(?:$ORDINAL_SEASON_KEYWORDS)$SEASON_BOUNDARY""",
+        """^(?:0*(\d{1,2})|($ROMAN_NUMERAL_GT1_TOKEN))[\s\u00A0._-]+(?:$ORDINAL_SEASON_KEYWORDS)$SEASON_BOUNDARY""",
         RegexOption.IGNORE_CASE,
     )
     private val BARE_SEASON_KEYWORD_REGEX = Regex(
@@ -81,7 +85,7 @@ internal object SmbFilenameParser {
     )
     private val YEAR_DIR_REGEX = Regex("""^(?:19|20)\d{2}$""")
     private val SEASON_WRAPPER_DIR_REGEX = Regex(
-        """^(?:stagioni|seasons|episodi|episodes|ita|eng|fra|spa|deu|sub|subs|multi|dual|audio|video|disc[\s._-]*\d+|disk[\s._-]*\d+|dvd[\s._-]*\d+|cd[\s._-]*\d+|bd[\s._-]*\d+|part[\s._-]*\d+|parte[\s._-]*\d+|vol\.?[\s._-]*\d+|\d{3,4}[pi]|4k|uhd|fhd|hd|sd)$""",
+        """^(?:stagione|stagioni|serie|season|seasons|series|episodi|episodes|ita|eng|fra|spa|deu|sub|subs|multi|dual|audio|video|disc[\s._-]*\d+|disk[\s._-]*\d+|dvd[\s._-]*\d+|cd[\s._-]*\d+|bd[\s._-]*\d+|part[\s._-]*\d+|parte[\s._-]*\d+|vol\.?[\s._-]*\d+|\d{3,4}[pi]|4k|uhd|fhd|hd|sd)$""",
         RegexOption.IGNORE_CASE,
     )
     private val SEASON_NON_SHOW_TAG_TOKEN = Regex(
@@ -109,7 +113,15 @@ internal object SmbFilenameParser {
         RegexOption.IGNORE_CASE,
     )
     private val SHOW_ORDINAL_SEASON_SUFFIX = Regex(
-        """(?:^|[\s\u00A0._\-(\[:]+)0*(\d{1,2})[\s\u00A0]*$ORDINAL_SUFFIX[\s\u00A0._-]*(?:$ORDINAL_SEASON_KEYWORDS)(?=$|[\s\u00A0._\-\])(\[{,:!;]).*$""",
+        """(?:^|[\s\u00A0._\-(\[:]+)(?:(?:0*(\d{1,2})|($ROMAN_NUMERAL_TOKEN))[\s\u00A0]*$ORDINAL_SUFFIX|($ITALIAN_ORDINAL_WORDS))[\s\u00A0._-]*(?:$ORDINAL_SEASON_KEYWORDS)(?=$|[\s\u00A0._\-\])(\[{,:!;]).*$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val SHOW_CARDINAL_SEASON_SUFFIX = Regex(
+        """(?:^|[\s\u00A0._\-(\[:]+)(?:0*(\d{1,2})|($ROMAN_NUMERAL_GT1_TOKEN))[\s\u00A0._-]+(?:$ORDINAL_SEASON_KEYWORDS)(?=$|[\s\u00A0._\-\])(\[{,:!;]).*$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val SHOW_BARE_TRAILING_SERIES_SUFFIX = Regex(
+        """(?:[\s\u00A0._\-(\[:]+)(?:(?:\b(?:la|una)[\s\u00A0._-]+)?(?:serie[\s._-]*tv|serie)|stagione)(?:[\s\u00A0._\-\])}]*(?:\((?:19|20)\d{2}\)|\[[^\]]*\]|\{[^}]*\}|ita|eng|sub|multi|hd|fhd|4k|\d{3,4}p))*[\s\u00A0._\-\])}]*$""",
         RegexOption.IGNORE_CASE,
     )
     private val SHOW_SHORT_SEASON_SUFFIX = Regex(
@@ -325,6 +337,18 @@ internal object SmbFilenameParser {
         token.trim().toIntOrNull()?.let { return it }
         val upper = token.trim().uppercase()
         if (upper.isEmpty()) return null
+        when (upper) {
+            "PRIMA" -> return 1
+            "SECONDA" -> return 2
+            "TERZA" -> return 3
+            "QUARTA" -> return 4
+            "QUINTA" -> return 5
+            "SESTA" -> return 6
+            "SETTIMA" -> return 7
+            "OTTAVA" -> return 8
+            "NONA" -> return 9
+            "DECIMA" -> return 10
+        }
         val values = mapOf('I' to 1, 'V' to 5, 'X' to 10)
         var total = 0
         var prev = 0
@@ -351,10 +375,13 @@ internal object SmbFilenameParser {
             parseSeasonNumberToken(token)
         }?.let { return it }
         ORDINAL_SEASON_DIR_REGEX.find(trimmed)?.let { match ->
-            val token = match.groupValues[1].ifEmpty { match.groupValues[2] }
+            val token = match.groupValues.drop(1).firstOrNull { it.isNotEmpty() }.orEmpty()
             parseSeasonNumberToken(token)
         }?.let { return it }
-        CARDINAL_SEASON_DIR_REGEX.find(trimmed)?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
+        CARDINAL_SEASON_DIR_REGEX.find(trimmed)?.let { match ->
+            val token = match.groupValues.drop(1).firstOrNull { it.isNotEmpty() }.orEmpty()
+            parseSeasonNumberToken(token)
+        }?.let { return it }
         return null
     }
 
@@ -368,10 +395,11 @@ internal object SmbFilenameParser {
             val token = m.groupValues[1].ifEmpty { m.groupValues[2] }
             parseSeasonNumberToken(token)?.let { m to it }
         } ?: ORDINAL_SEASON_DIR_REGEX.find(trimmed)?.let { m ->
-            val token = m.groupValues[1].ifEmpty { m.groupValues[2] }
+            val token = m.groupValues.drop(1).firstOrNull { it.isNotEmpty() }.orEmpty()
             parseSeasonNumberToken(token)?.let { m to it }
         } ?: CARDINAL_SEASON_DIR_REGEX.find(trimmed)?.let { m ->
-            m.groupValues[1].toIntOrNull()?.let { m to it }
+            val token = m.groupValues.drop(1).firstOrNull { it.isNotEmpty() }.orEmpty()
+            parseSeasonNumberToken(token)?.let { m to it }
         } ?: return null
 
         val (match, season) = matchAndSeason
@@ -414,6 +442,21 @@ internal object SmbFilenameParser {
                 }
                 continue
             }
+            // Climb past nested redundant show-season folders like "ShowName/ShowName stagione 1/01.mkv"
+            // so tvshow.nfo and local artwork at "ShowName/" are discovered properly.
+            if (idx > 0) {
+                val (stripped, seasonHint) = extractShowTitleAndSeasonHint(candidate)
+                if (seasonHint != null && stripped.isNotBlank()) {
+                    val parentIdx = findShowAncestorIndex(segments, idx - 1, skipYears = true)
+                    if (parentIdx >= 0) {
+                        val parentKey = normalizeSeriesTitleKey(segments[parentIdx])
+                        val strippedKey = normalizeSeriesTitleKey(stripped)
+                        if (parentKey.isNotEmpty() && parentKey == strippedKey) {
+                            return parentIdx
+                        }
+                    }
+                }
+            }
             return idx
         }
         return -1
@@ -432,6 +475,30 @@ internal object SmbFilenameParser {
         return trimmed.isEmpty() || SEASON_WRAPPER_DIR_REGEX.matches(trimmed)
     }
 
+    internal fun stripBareTrailingSeriesMarker(raw: String): Pair<String, Boolean> {
+        val trimmed = normalizeSeasonText(raw)
+        if (trimmed.isEmpty() || isGenericLibraryDir(trimmed) || isSeasonOnlyLabel(trimmed)) {
+            return trimmed to false
+        }
+        val match = SHOW_BARE_TRAILING_SERIES_SUFFIX.find(trimmed) ?: return trimmed to false
+        val prefix = trimmed.substring(0, match.range.first)
+            .trimEnd(' ', '-', '–', '—', ':', ',', '(', '[', '{', '.', '_')
+            .trim()
+        if (prefix.isEmpty() || isGenericLibraryDir(prefix) || isSeasonOnlyLabel(prefix)) {
+            return trimmed to false
+        }
+        // Preserve trailing parenthesized/bracketed year and external ID tags after the marker (e.g. "Gomorra - La serie (2014) [tmdb-61068]").
+        val tail = trimmed.substring(match.range.first)
+        val preservedYear = PAREN_YEAR_REGEX.find(tail)?.value
+        val preservedIdTags = ID_TAG_STRIP.findAll(tail)
+            .map { it.value.trim() }
+            .filter { it.startsWith("[") || it.startsWith("{") }
+            .toList()
+        val preserved = listOfNotNull(preservedYear) + preservedIdTags
+        val suffix = if (preserved.isNotEmpty()) " ${preserved.joinToString(" ")}" else ""
+        return "$prefix$suffix".trim() to true
+    }
+
     internal fun extractShowTitleAndSeasonHint(raw: String): Pair<String, Int?> {
         val trimmed = normalizeSeasonText(raw)
         if (trimmed.isEmpty()) return "" to null
@@ -447,7 +514,7 @@ internal object SmbFilenameParser {
                 if (prefix.isNotEmpty()) return prefix to null
             }
         }
-        for (pattern in listOf(SHOW_NAMED_SEASON_SUFFIX, SHOW_ORDINAL_SEASON_SUFFIX, SHOW_SHORT_SEASON_SUFFIX, SHOW_PART_SEASON_SUFFIX)) {
+        for (pattern in listOf(SHOW_NAMED_SEASON_SUFFIX, SHOW_ORDINAL_SEASON_SUFFIX, SHOW_CARDINAL_SEASON_SUFFIX, SHOW_SHORT_SEASON_SUFFIX, SHOW_PART_SEASON_SUFFIX)) {
             pattern.find(trimmed)?.let { match ->
                 val prefix = cleanPrefix(match)
                 val token = match.groupValues.drop(1).firstOrNull { it.isNotEmpty() }.orEmpty()
@@ -459,6 +526,8 @@ internal object SmbFilenameParser {
             val prefix = cleanPrefix(match)
             if (prefix.isNotEmpty()) return prefix to 0
         }
+        val (bareStripped, hadBareMarker) = stripBareTrailingSeriesMarker(trimmed)
+        if (hadBareMarker) return bareStripped to null
         return trimmed to null
     }
 
@@ -478,6 +547,7 @@ internal object SmbFilenameParser {
             SHOW_COMPLETE_SUFFIX,
             SHOW_NAMED_SEASON_SUFFIX,
             SHOW_ORDINAL_SEASON_SUFFIX,
+            SHOW_CARDINAL_SEASON_SUFFIX,
             SHOW_SHORT_SEASON_SUFFIX,
         )) {
             pattern.find(trimmed)?.let { match ->
@@ -536,6 +606,8 @@ internal object SmbFilenameParser {
         var directSeasonIdx = -1
         var effectiveDirectSeason: Int? = null
         var combinedAncestorHint: Pair<String, Int>? = null
+        var bareSeasonKeywordIdx = -1
+        var bareSeriesMarkerDir: String? = null
         for (idx in segments.size - 2 downTo 0) {
             val candidate = segments[idx]
             val seasonNum = parseSeasonFolderNumber(candidate)
@@ -543,6 +615,10 @@ internal object SmbFilenameParser {
                 effectiveDirectSeason = seasonNum
                 directSeasonIdx = idx
                 break
+            }
+            if (libraryKind != ServerMediaKind.MOVIE && BARE_SEASON_KEYWORD_REGEX.matches(normalizeSeasonText(candidate))) {
+                if (bareSeasonKeywordIdx < 0) bareSeasonKeywordIdx = idx
+                continue
             }
             if (isSeasonWrapperDir(candidate) || isYearOnlyDir(candidate)) {
                 continue
@@ -553,17 +629,23 @@ internal object SmbFilenameParser {
                 }
                 if (hint != null) {
                     combinedAncestorHint = hint.first to hint.second!!
+                } else if (libraryKind != ServerMediaKind.MOVIE && stripBareTrailingSeriesMarker(candidate).second) {
+                    bareSeriesMarkerDir = stripBareTrailingSeriesMarker(candidate).first
                 }
             }
             break
         }
-        val parentSeason = effectiveDirectSeason ?: combinedAncestorHint?.second
+        val parentSeason = effectiveDirectSeason
+            ?: combinedAncestorHint?.second
+            ?: if (bareSeasonKeywordIdx >= 0 || bareSeriesMarkerDir != null) 1 else null
         val showDirFromSeason = when {
             effectiveDirectSeason != null ->
                 findAncestorShowDir(directSeasonIdx - 1)
                     ?: extractSeasonPrefixAndShowTitle(segments[directSeasonIdx])?.first
                     ?: libraryNameFallback
             combinedAncestorHint != null -> combinedAncestorHint.first
+            bareSeasonKeywordIdx >= 0 -> findAncestorShowDir(bareSeasonKeywordIdx - 1) ?: libraryNameFallback
+            bareSeriesMarkerDir != null -> bareSeriesMarkerDir
             else -> null
         }
 

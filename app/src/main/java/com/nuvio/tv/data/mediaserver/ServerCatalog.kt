@@ -9,6 +9,7 @@ import com.nuvio.tv.domain.model.CatalogDescriptor
 import com.nuvio.tv.domain.model.CatalogExtra
 import com.nuvio.tv.domain.model.CatalogRow
 import com.nuvio.tv.domain.model.ContentType
+import com.nuvio.tv.domain.model.FavoriteBrowseFolderRef
 import com.nuvio.tv.domain.model.MetaPreview
 import com.nuvio.tv.domain.model.enabledAddons
 import com.nuvio.tv.domain.repository.AddonRepository
@@ -44,6 +45,22 @@ internal fun ServerTitle.catalogPreview(addons: List<Addon>): MetaPreview {
         ids.firstOrNull { addon.supportsResource("meta", preview.apiType, it) }
     } ?: ids.firstOrNull { it.startsWith("tmdb:") } ?: return preview
     return preview.copy(id = id, imdbId = externalIds.imdb)
+}
+
+internal fun resolvePinnedBrowseFolder(
+    ref: FavoriteBrowseFolderRef?,
+    available: List<ServerLibraryRef>
+): FavoriteBrowseFolderRef? {
+    if (ref == null) return null
+    val match = available.firstOrNull {
+        it.connection.id == ref.connectionId && it.library.id == ref.libraryId
+    } ?: return null
+    return FavoriteBrowseFolderRef(
+        connectionId = match.connection.id,
+        libraryId = match.library.id,
+        title = match.library.name,
+        serverName = match.connection.name
+    )
 }
 
 @Singleton
@@ -84,6 +101,14 @@ class ServerCatalog @Inject constructor(
         repository.enabledConnections().flatMap { connection ->
             connection.selectedLibraries.map { ServerLibraryRef(connection, it) }
         }
+
+    val browseOnlyLibrariesFlow: Flow<List<ServerLibraryRef>> = repository.uiState
+        .map { state ->
+            state.enabledConnections.flatMap { connection ->
+                connection.browseOnlyLibraries.map { ServerLibraryRef(connection, it) }
+            }
+        }
+        .distinctUntilChanged()
 
     fun browseOnlyLibraries(): List<ServerLibraryRef> =
         repository.enabledConnections().flatMap { connection ->

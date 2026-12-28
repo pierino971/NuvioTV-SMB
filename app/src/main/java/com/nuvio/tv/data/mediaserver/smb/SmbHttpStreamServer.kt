@@ -1,6 +1,7 @@
 package com.nuvio.tv.data.mediaserver.smb
 
 import android.util.Log
+import com.nuvio.tv.core.memory.AppMemoryPressure
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.Closeable
@@ -153,12 +154,12 @@ internal class SmbHttpStreamServer(
         if (started.get() && serverSocket?.isClosed == false) return
 
         val socket = ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"))
-        val pool = Executors.newFixedThreadPool(MAX_WORKER_THREADS) { runnable ->
+        val pool = Executors.newFixedThreadPool(runtimeMaxWorkerThreads()) { runnable ->
             Thread(runnable, "nuvio-smb-http-${threadCounter.getAndIncrement()}").apply {
                 isDaemon = true
             }
         }
-        val prefetchPool = Executors.newFixedThreadPool(MAX_PREFETCH_THREADS) { runnable ->
+        val prefetchPool = Executors.newFixedThreadPool(runtimeMaxWorkerThreads()) { runnable ->
             Thread(runnable, "nuvio-smb-prefetch-${threadCounter.getAndIncrement()}").apply {
                 isDaemon = true
             }
@@ -197,7 +198,7 @@ internal class SmbHttpStreamServer(
             conn.soTimeout = 30_000
             conn.tcpNoDelay = true
             val input = BufferedInputStream(conn.getInputStream(), 8192)
-            val output = BufferedOutputStream(conn.getOutputStream(), OUTPUT_BUFFER_SIZE)
+            val output = BufferedOutputStream(conn.getOutputStream(), runtimeOutputBufferSize())
 
             val requestLine = readAsciiLine(input) ?: return
             val parts = requestLine.split(' ')
@@ -359,7 +360,7 @@ internal class SmbHttpStreamServer(
             val maxChunk = if (isSmallOrAsset) {
                 SMALL_STREAM_CHUNK_SIZE
             } else {
-                ANDROID_STREAM_CHUNK_SIZE
+                runtimeStreamChunkSize()
             }
             val bufferSize = minOf(contentLength, maxChunk.toLong()).toInt().coerceAtLeast(1)
             val readAheadPool = prefetchExecutor?.takeIf { pool ->
@@ -375,7 +376,7 @@ internal class SmbHttpStreamServer(
                         length = contentLength,
                         totalSize = totalSize,
                         chunkSize = bufferSize,
-                        readAheadSlots = READ_AHEAD_SLOTS,
+                        readAheadSlots = runtimeReadAheadSlots(),
                         executor = readAheadPool,
                     ).use { readAhead ->
                         var firstChunkFlushed = false
@@ -496,6 +497,18 @@ internal class SmbHttpStreamServer(
         private const val MAX_HEADER_LINE_LENGTH = 8192
         private const val MAX_HEADER_COUNT = 100
         private const val HEX_CHARS = "0123456789abcdef"
+
+        internal fun runtimeMaxWorkerThreads(): Int =
+            if (AppMemoryPressure.isConstrainedHeap()) 4 else MAX_WORKER_THREADS
+
+        internal fun runtimeOutputBufferSize(): Int =
+            if (AppMemoryPressure.isConstrainedHeap()) 32 * 1024 else OUTPUT_BUFFER_SIZE
+
+        internal fun runtimeStreamChunkSize(): Int =
+            if (AppMemoryPressure.isConstrainedHeap()) 256 * 1024 else ANDROID_STREAM_CHUNK_SIZE
+
+        internal fun runtimeReadAheadSlots(): Int =
+            if (AppMemoryPressure.isConstrainedHeap()) 4 else READ_AHEAD_SLOTS
 
         internal fun parseByteRange(header: String, totalSize: Long): HttpByteRange? {
             if (totalSize <= 0L) return null

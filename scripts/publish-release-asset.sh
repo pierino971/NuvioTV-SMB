@@ -63,32 +63,34 @@ printf '%s\n' \
   "2. Outside your LAN: **Settings → Media servers → Built-in Tailscale**, enable and sign in via QR or auth key." \
   > "${notes_file}"
 
-tag_lower="$(printf '%s' "${tag}" | tr '[:upper:]' '[:lower:]')"
 release_flag="--latest"
-if [[ "${tag_lower}" =~ (^|[._-])(alpha|beta|rc|preview)([0-9]*($|[._+-])) ]]; then
-  release_flag="--prerelease"
-fi
 
 ensure_release() {
   if gh release view "${tag}" --repo "${repo}" >/dev/null 2>&1; then
-    return 0
+    gh release edit "${tag}" --repo "${repo}" --prerelease=false --latest || return 1
+  else
+    gh release create "${tag}" \
+      --repo "${repo}" \
+      --target "${GITHUB_SHA:?GITHUB_SHA is required}" \
+      --title "NuvioTV ${tag} (SMB & Built-in Tailscale)" \
+      "${release_flag}" \
+      --notes-file "${notes_file}" || return 1
   fi
-  gh release create "${tag}" \
-    --repo "${repo}" \
-    --target "${GITHUB_SHA:?GITHUB_SHA is required}" \
-    --title "NuvioTV ${tag} (SMB & Built-in Tailscale)" \
-    "${release_flag}" \
-    --notes-file "${notes_file}" >/dev/null 2>&1 || true
+  local release_state
+  release_state="$(gh release view "${tag}" --repo "${repo}" --json isPrerelease,isLatest --jq '"\(.isPrerelease) \(.isLatest)"')" || return 1
+  if [[ "${release_state}" != "false true" ]]; then
+    echo "Release ${tag} promotion verification failed: expected 'false true' (isPrerelease isLatest), got '${release_state}'" >&2
+    return 1
+  fi
 }
 
 for attempt in 1 2 3 4 5 6; do
-  ensure_release
-  if gh release upload "${tag}" --repo "${repo}" --clobber "${assets[@]}"; then
+  if ensure_release && gh release upload "${tag}" --repo "${repo}" --clobber "${assets[@]}"; then
     echo "Published to release ${tag}:"
     printf '  %s\n' "${assets[@]}"
     exit 0
   fi
-  echo "Upload attempt ${attempt} to ${tag} failed; retrying..." >&2
+  echo "Publish attempt ${attempt} to ${tag} failed; retrying..." >&2
   sleep $((attempt * 5))
 done
 

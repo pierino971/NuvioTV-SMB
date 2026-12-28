@@ -36,6 +36,7 @@ import com.nuvio.tv.core.diagnostics.SentryInitializer
 import com.nuvio.tv.core.image.StaleWhileRevalidateCacheStrategy
 import com.nuvio.tv.core.runtime.PluginRuntimeHooks
 import com.nuvio.tv.core.sync.androidtv.AndroidTvChannelSyncService
+import com.nuvio.tv.core.memory.AppMemoryPressure
 import com.nuvio.tv.core.network.IPv4FirstDns
 import com.nuvio.tv.core.network.NoDelaySocketFactory
 import com.nuvio.tv.core.network.imageConnectivityChecker
@@ -59,6 +60,8 @@ import com.nuvio.tv.data.mediaserver.tailscale.TailscaleRepository
 import com.nuvio.tv.data.mediaserver.tailscale.TailscaleStorage
 import com.nuvio.tv.data.repository.LibraryStatusAutomation
 import com.nuvio.tv.data.simkl.SimklAnimeIdPreferenceHolder
+import com.nuvio.tv.core.player.TrailerPlayerPool
+import com.nuvio.tv.ui.components.trimBadgeImageCache
 import com.nuvio.tv.ui.screens.home.HomeCatalogPrefetcher
 import com.nuvio.tv.ui.screens.settings.MemoryBudget
 import dagger.Lazy
@@ -141,6 +144,21 @@ class NuvioApplication : Application(), SingletonImageLoader.Factory {
         TailscalePlatformBridge.initialize(this)
         SmbPlatformBackend.initialize(this)
         super.onCreate()
+        AppMemoryPressure.registerTrimHook("coil_main") { aggressive, _ ->
+            runCatching {
+                val memCache = SingletonImageLoader.get(this).memoryCache ?: return@runCatching
+                if (aggressive) memCache.clear() else memCache.trimToSize(memCache.maxSize / 3)
+            }
+        }
+        AppMemoryPressure.registerTrimHook("coil_badges") { aggressive, _ ->
+            trimBadgeImageCache(clear = aggressive)
+        }
+        AppMemoryPressure.registerTrimHook("smb_indexes") { _, excludeConnectionId ->
+            SmbProvider.sharedOrNull?.evictMemoryIndexes(excludeConnectionId = excludeConnectionId)
+        }
+        AppMemoryPressure.registerTrimHook("trailer_pool") { _, _ ->
+            runCatching { TrailerPlayerPool.yieldIfIdleIfInitialized() }
+        }
         registerActivityLifecycleCallbacks(com.nuvio.tv.core.usenet.UsenetAppLifecycle())
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
@@ -172,10 +190,15 @@ class NuvioApplication : Application(), SingletonImageLoader.Factory {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (level >= TRIM_MEMORY_UI_HIDDEN || level == TRIM_MEMORY_RUNNING_LOW || level == TRIM_MEMORY_RUNNING_CRITICAL) {
+            val aggressive = level >= TRIM_MEMORY_COMPLETE || level == TRIM_MEMORY_RUNNING_CRITICAL
             SmbProvider.sharedOrNull?.evictMemoryIndexes()
+            trimBadgeImageCache(clear = aggressive)
+            if (aggressive) {
+                runCatching { TrailerPlayerPool.yieldIfIdleIfInitialized() }
+            }
             runCatching {
                 val memCache = SingletonImageLoader.get(this).memoryCache ?: return@runCatching
-                if (level >= TRIM_MEMORY_COMPLETE || level == TRIM_MEMORY_RUNNING_CRITICAL) {
+                if (aggressive) {
                     memCache.clear()
                 } else {
                     memCache.trimToSize(memCache.maxSize / 2)
@@ -187,6 +210,8 @@ class NuvioApplication : Application(), SingletonImageLoader.Factory {
     override fun onLowMemory() {
         super.onLowMemory()
         SmbProvider.sharedOrNull?.evictMemoryIndexes()
+        trimBadgeImageCache(clear = true)
+        runCatching { TrailerPlayerPool.yieldIfIdleIfInitialized() }
         runCatching { SingletonImageLoader.get(this).memoryCache?.clear() }
     }
 
@@ -273,26 +298,20 @@ class NuvioApplication : Application(), SingletonImageLoader.Factory {
                 )
             }
             .memoryCache {
-                // Low-RAM devices (≤2GB): use 0.15 — larger cache reduces GC pressure
-                // from rapid bitmap eviction during scrolling.
-                // Mid-range devices (≤3GB): use 0.20 for decent image caching.
-                // Normal devices (>3GB): use 0.25 for snappy image loading.
-                val cachePercent = when {
-                    totalRamMb <= 2048 -> 0.15
-                    totalRamMb <= 3072 -> 0.20
-                    else -> 0.25
-                }
-                // maxSizePercent takes the share of largeMemoryClass under largeHeap (512 MB on
-                // 1 GB TVs, ~77 MB of bitmaps), so when MemoryBudget sizes from a smaller heap on
-                // such a TV the cache takes its share from that heap too.
                 val budgetHeapBytes = MemoryBudget.heapMb * 1024L * 1024L
-                val builder = MemoryCache.Builder()
-                if (budgetHeapBytes < Runtime.getRuntime().maxMemory()) {
-                    builder.maxSizeBytes((budgetHeapBytes * cachePercent).toLong())
-                } else {
-                    builder.maxSizePercent(context, cachePercent)
+                val maxCacheBytes = when {
+                    // On API <= 25, Bitmap pixel buffers live directly on Java heap (FreeListSpace).
+                    // Cap strictly to prevent fragmentation OOMs under largeHeap (e.g. 512MB BB2 PRO).
+                    Build.VERSION.SDK_INT in 1..25 ->
+                        minOf((budgetHeapBytes * 0.08).toLong(), 36L * 1024L * 1024L).coerceAtLeast(8L * 1024L * 1024L)
+                    totalRamMb <= 2048 ->
+                        minOf((budgetHeapBytes * 0.12).toLong(), 28L * 1024L * 1024L).coerceAtLeast(8L * 1024L * 1024L)
+                    totalRamMb <= 3072 -> (budgetHeapBytes * 0.18).toLong()
+                    else -> (budgetHeapBytes * 0.25).toLong()
                 }
-                builder.build()
+                MemoryCache.Builder()
+                    .maxSizeBytes(maxCacheBytes)
+                    .build()
             }
             .diskCache {
                 DiskCache.Builder()
@@ -303,7 +322,7 @@ class NuvioApplication : Application(), SingletonImageLoader.Factory {
             .crossfade(false)
             .precision(coil3.size.Precision.INEXACT)
             .allowHardware(false)
-            .allowRgb565(imagePerformancePreferences.rgb565Enabled)
+            .allowRgb565(imagePerformancePreferences.rgb565Enabled || Build.VERSION.SDK_INT in 1..25)
             .bitmapFactoryMaxParallelism(if (isLowRamDevice) 2 else 4)
             .build()
     }

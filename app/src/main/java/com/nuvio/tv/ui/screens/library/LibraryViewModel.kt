@@ -533,7 +533,12 @@ class LibraryViewModel @Inject constructor(
             }
         } catch (cancelled: CancellationException) {
             _uiState.update { state ->
-                state.copy(cloudLibrary = state.cloudLibrary.copy(isRefreshing = false))
+                state.copy(
+                    cloudLibrary = state.cloudLibrary.copy(
+                        isRefreshing = false,
+                        providers = state.cloudLibrary.providers.map { it.copy(isLoading = false) }
+                    )
+                )
             }
             throw cancelled
         } catch (error: Throwable) {

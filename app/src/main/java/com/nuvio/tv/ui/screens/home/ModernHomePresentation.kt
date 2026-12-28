@@ -7,6 +7,7 @@ import com.nuvio.tv.R
 import com.nuvio.tv.core.util.withAppLocale
 import com.nuvio.tv.domain.model.CatalogRow
 import com.nuvio.tv.domain.model.Collection
+import com.nuvio.tv.domain.model.FavoriteBrowseFolderRef
 import com.nuvio.tv.domain.model.PLACEHOLDER_IMAGE_URL
 import com.nuvio.tv.domain.model.stableItemKey
 import com.nuvio.tv.ui.util.StableList
@@ -25,7 +26,8 @@ internal data class ModernHomePresentationInput(
     val showImdbRatings: Boolean,
     val detailImdbRatingsVisibility: com.nuvio.tv.domain.model.DetailImdbRatingsVisibility =
         com.nuvio.tv.domain.model.DetailImdbRatingsVisibility.SHOW_ALL,
-    val localeTag: String
+    val localeTag: String,
+    val favoriteBrowseFolder: FavoriteBrowseFolderRef? = null
 )
 
 internal fun buildModernHomePresentation(
@@ -128,6 +130,17 @@ internal fun buildModernHomePresentation(
         } else {
             cache.upcomingItems = emptyList()
             cache.upcomingRow = null
+        }
+
+        input.favoriteBrowseFolder?.let { favFolder ->
+            add(
+                HeroCarouselRow(
+                    key = MODERN_FAVORITE_FOLDER_ROW_KEY,
+                    title = "Favorite Folder",
+                    globalRowIndex = -1,
+                    items = listOf(buildFavoriteBrowseFolderItem(favFolder)).asStable()
+                )
+            )
         }
 
         visibleHomeRows.forEachIndexed { index, homeRow ->
@@ -402,6 +415,9 @@ internal fun buildCarouselRowLookups(carouselRows: List<HeroCarouselRow>): Carou
                 }
                 is ModernPayload.CollectionFolder -> {
                     itemIdentities += "folder:${payload.folderId}"
+                }
+                is ModernPayload.FavoriteBrowseFolder -> {
+                    itemIdentities += "fav_folder:${payload.connectionId}:${payload.path}"
                 }
                 is ModernPayload.ContinueWatching -> {
                     // The card's key, one per title: a hash of the item changes with its progress,

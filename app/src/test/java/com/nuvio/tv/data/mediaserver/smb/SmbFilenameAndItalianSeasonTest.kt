@@ -223,4 +223,145 @@ class SmbFilenameAndItalianSeasonTest {
         assertEquals("tok1", SmbArtworkLink.extractQueryParam(url, "t"))
         assertFalse(SmbArtworkLink.isLoopbackArtworkUrl("https://image.tmdb.org/t/p/w500/abc.jpg"))
     }
+
+    @Test
+    fun parsesExtendedItalianSeriesAndStagionePatternsWithSafetyGuards() {
+        // 1. Italian ordinal words
+        assertEquals(1, SmbFilenameParser.parseSeasonFolderNumber("Prima Stagione"))
+        assertEquals(2, SmbFilenameParser.parseSeasonFolderNumber("Seconda Serie"))
+        assertEquals("Gomorra" to 1, SmbFilenameParser.extractShowTitleAndSeasonHint("Gomorra Prima Stagione"))
+
+        // 2. Trailing a/o Italian ordinal marker
+        assertEquals(1, SmbFilenameParser.parseSeasonFolderNumber("stagione 1a"))
+        assertEquals(2, SmbFilenameParser.parseSeasonFolderNumber("serie 2a"))
+        assertEquals("Gomorra" to 1, SmbFilenameParser.extractShowTitleAndSeasonHint("Gomorra serie 1a"))
+
+        // 3. Cardinal season suffix after show name
+        val cardSerie = SmbFilenameParser.parseMediaFile(
+            "Gomorra 1 serie/01.mkv",
+            com.nuvio.tv.data.mediaserver.ServerMediaKind.SERIES
+        )
+        assertTrue(cardSerie.isEpisode)
+        assertEquals("Gomorra", cardSerie.title)
+        assertEquals(1, cardSerie.season)
+        assertEquals(1, cardSerie.episode)
+
+        val cardStagione = SmbFilenameParser.parseMediaFile(
+            "Suburra 2 stagione/03.mkv",
+            com.nuvio.tv.data.mediaserver.ServerMediaKind.SERIES
+        )
+        assertEquals("Suburra", cardStagione.title)
+        assertEquals(2, cardStagione.season)
+        assertEquals(3, cardStagione.episode)
+
+        // 4. Roman numeral ordinal/cardinal after show name (bare I still rejected!)
+        val romanOrd = SmbFilenameParser.parseMediaFile(
+            "Gomorra I^ stagione/01.mkv",
+            com.nuvio.tv.data.mediaserver.ServerMediaKind.SERIES
+        )
+        assertEquals("Gomorra", romanOrd.title)
+        assertEquals(1, romanOrd.season)
+
+        val romanCard = SmbFilenameParser.parseMediaFile(
+            "Gomorra II serie/02.mkv",
+            com.nuvio.tv.data.mediaserver.ServerMediaKind.SERIES
+        )
+        assertEquals("Gomorra", romanCard.title)
+        assertEquals(2, romanCard.season)
+        assertNull(SmbFilenameParser.parseSeasonFolderNumber("I stagione"))
+
+        // 5. Bare "stagione" / "serie" subdirectory
+        val bareSub = SmbFilenameParser.parseMediaFile(
+            "Serie TV/Suburra/stagione/01.mkv",
+            com.nuvio.tv.data.mediaserver.ServerMediaKind.SERIES
+        )
+        assertTrue(bareSub.isEpisode)
+        assertEquals("Suburra", bareSub.title)
+        assertEquals(1, bareSub.season)
+        assertEquals(1, bareSub.episode)
+        assertEquals("Serie TV/Suburra", SmbFilenameParser.resolveShowDirRelativePath("Serie TV/Suburra/stagione"))
+
+        val bareSubSxx = SmbFilenameParser.parseMediaFile(
+            "Serie TV/Suburra/stagione/S02E05.mkv",
+            com.nuvio.tv.data.mediaserver.ServerMediaKind.SERIES
+        )
+        assertEquals("Suburra", bareSubSxx.title)
+        assertEquals(2, bareSubSxx.season)
+        assertEquals(5, bareSubSxx.episode)
+
+        // 6. Bare trailing "serie" / "stagione" after show name
+        val bareTrailingSerie = SmbFilenameParser.parseMediaFile(
+            "Gomorra serie/01.mkv",
+            com.nuvio.tv.data.mediaserver.ServerMediaKind.SERIES
+        )
+        assertTrue(bareTrailingSerie.isEpisode)
+        assertEquals("Gomorra", bareTrailingSerie.title)
+        assertEquals(1, bareTrailingSerie.season)
+        assertEquals(1, bareTrailingSerie.episode)
+
+        val bareTrailingStagione = SmbFilenameParser.parseMediaFile(
+            "Gomorra stagione/S01E02.mkv",
+            com.nuvio.tv.data.mediaserver.ServerMediaKind.SERIES
+        )
+        assertEquals("Gomorra", bareTrailingStagione.title)
+        assertEquals(1, bareTrailingStagione.season)
+        assertEquals(2, bareTrailingStagione.episode)
+
+        // 7. Nested "ShowName/ShowName stagione 1/01.mkv" climbs to "ShowName"
+        assertEquals("ShowName", SmbFilenameParser.resolveShowDirRelativePath("ShowName/ShowName stagione 1"))
+        assertEquals("Serie TV/Gomorra", SmbFilenameParser.resolveShowDirRelativePath("Serie TV/Gomorra/Gomorra stagione 1"))
+
+        // Negative false-positive guards
+        val englishTitle = SmbFilenameParser.parseMediaFile(
+            "A Series of Unfortunate Events (2017)/S01E01.mkv",
+            com.nuvio.tv.data.mediaserver.ServerMediaKind.SERIES
+        )
+        assertEquals("A Series of Unfortunate Events", englishTitle.title)
+        assertEquals("World Series" to false, SmbFilenameParser.stripBareTrailingSeriesMarker("World Series"))
+
+        val worldWar = SmbFilenameParser.parseMediaFile(
+            "Movies/World War I (2014).mkv",
+            com.nuvio.tv.data.mediaserver.ServerMediaKind.MOVIE
+        )
+        assertFalse(worldWar.isEpisode)
+        assertEquals("World War I", worldWar.title)
+
+        val seasonOfWitch = SmbFilenameParser.parseMediaFile(
+            "Movies/Season of the Witch (2011).mkv",
+            com.nuvio.tv.data.mediaserver.ServerMediaKind.MOVIE
+        )
+        assertFalse(seasonOfWitch.isEpisode)
+        assertEquals("Season of the Witch", seasonOfWitch.title)
+
+        // M1: Italian article before trailing serie + preserve year and ID tags
+        assertEquals(
+            "Gomorra (2014)" to true,
+            SmbFilenameParser.stripBareTrailingSeriesMarker("Gomorra - La serie (2014)")
+        )
+        assertEquals(
+            "Gomorra (2014) [tmdb-61068]" to true,
+            SmbFilenameParser.stripBareTrailingSeriesMarker("Gomorra - La serie (2014) [tmdb-61068]")
+        )
+        assertEquals(
+            "Gomorra (2014) {tmdb-61068}" to true,
+            SmbFilenameParser.stripBareTrailingSeriesMarker("Gomorra - La serie (2014) {tmdb-61068}")
+        )
+        // Movie library must NOT turn bare season keyword / bare trailing marker into parentSeason=1
+        val movieInBareSeasonDir = SmbFilenameParser.parseMediaFile(
+            "Movies/Stagione/01 - Film.mkv",
+            com.nuvio.tv.data.mediaserver.ServerMediaKind.MOVIE
+        )
+        assertFalse(movieInBareSeasonDir.isEpisode)
+        val movieInBareSerieDir = SmbFilenameParser.parseMediaFile(
+            "Movies/Fuori stagione (2015)/01.mkv",
+            com.nuvio.tv.data.mediaserver.ServerMediaKind.MOVIE
+        )
+        assertFalse(movieInBareSerieDir.isEpisode)
+
+        // M2: bare ASCII ordinal markers must be directly adjacent to the digit/numeral
+        assertEquals(1, SmbFilenameParser.parseSeasonFolderNumber("Stagione 1a"))
+        assertEquals(1, SmbFilenameParser.parseSeasonFolderNumber("Stagione 1 ^"))
+        assertEquals("a 3" to 1, SmbFilenameParser.extractSeasonPrefixAndShowTitle("Stagione 1 a 3"))
+        assertEquals("a New Hope" to 1, SmbFilenameParser.extractSeasonPrefixAndShowTitle("Season 1 a New Hope"))
+    }
 }

@@ -59,10 +59,20 @@ object FrameRateUtils {
     private const val REFRESH_ERROR_SLACK = 0.0001f
 
     data class DisplayModeSwitchResult(
-        val appliedMode: Display.Mode
+        val appliedMode: Display.Mode,
+        val effectiveWidth: Int = appliedMode.physicalWidth,
+        val effectiveHeight: Int = appliedMode.physicalHeight,
+        val effectiveRefreshRate: Float = appliedMode.refreshRate,
+        val switched: Boolean = true,
+        val viaVendorBackend: Boolean = false
     )
 
     private var originalModeId: Int? = null
+    private val vendorRestoreExecutor by lazy {
+        java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "nuvio-amlogic-restore").apply { isDaemon = true }
+        }
+    }
 
     private const val FRAME_RATE_CACHE_SIZE = 64
     private val frameRateCache = object : LinkedHashMap<String, FrameRateDetection>(FRAME_RATE_CACHE_SIZE, 0.75f, true) {
@@ -181,6 +191,21 @@ object FrameRateUtils {
     private fun matchesTargetRefresh(refreshRate: Float, target: Float): Boolean {
         val tolerance = max(REFRESH_MATCH_MIN_TOLERANCE_HZ, target * 0.003f)
         return abs(refreshRate - target) <= tolerance
+    }
+
+    internal fun isCleanRefreshMatch(refreshRate: Float, frameRate: Float): Boolean {
+        if (frameRate <= 0f || refreshRate <= 0f) return false
+        if (matchesTargetRefresh(refreshRate, frameRate)) return true
+        if (matchesTargetRefresh(refreshRate, frameRate * 2f)) return true
+        return CLEAN_REFRESH_MULTIPLES.any { multiple ->
+            matchesTargetRefresh(refreshRate, frameRate * multiple)
+        }
+    }
+
+    private sealed class DisplaySwitchPlan {
+        data class Immediate(val result: DisplayModeSwitchResult) : DisplaySwitchPlan()
+        data class SwitchAndroid(val mode: Display.Mode) : DisplaySwitchPlan()
+        data class TryVendor(val fallbackIfUnavailable: DisplayModeSwitchResult?) : DisplaySwitchPlan()
     }
 
     private fun pickBestForTarget(modes: List<DisplayModeSpec>, target: Float): DisplayModeSpec? {
@@ -381,7 +406,35 @@ object FrameRateUtils {
             it.width == activeMode.width && it.height == activeMode.height
         }
         if (sameSizeModes.isEmpty()) return null
-        if (!resolutionMatchingEnabled && sameSizeModes.size <= 1) return null
+        if (!resolutionMatchingEnabled && sameSizeModes.size <= 1) {
+            // If the active mode already matches the frame rate exactly or at 2x, keep it.
+            if (pickBestForTarget(listOf(activeMode), frameRate) != null ||
+                pickBestForTarget(listOf(activeMode), frameRate * 2f) != null
+            ) {
+                return activeMode
+            }
+            // Option 1: allow cross-resolution AFR fallback only at >= 1080p (e.g. 1080p@60 -> 2160p@24
+            // or 2160p@60 -> 1080p@24), never implicitly dropping down to 720p.
+            val activeArea = activeMode.width.toLong() * activeMode.height.toLong()
+            val hdPlusGroups = modes
+                .filter { min(it.width, it.height) >= 1080 && it.modeId != activeMode.modeId }
+                .groupBy { it.width to it.height }
+                .entries
+                .sortedWith(
+                    compareBy<Map.Entry<Pair<Int, Int>, List<DisplayModeSpec>>>(
+                        { if (it.key.first.toLong() * it.key.second.toLong() >= activeArea) 0 else 1 },
+                        { abs(it.key.first.toLong() * it.key.second.toLong() - activeArea) }
+                    )
+                )
+                .map { it.value }
+            for (group in hdPlusGroups) {
+                val candidate = pickBestForTarget(group, frameRate) ?: pickBestForTarget(group, frameRate * 2f)
+                if (candidate != null) {
+                    return candidate
+                }
+            }
+            return null
+        }
         return chooseBestModeForFrameRate(activeMode, sameSizeModes, frameRate)
     }
 
@@ -395,7 +448,10 @@ object FrameRateUtils {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null
         if (frameRate <= 0f) return null
 
-        val switchPlan = withContext(Dispatchers.Main) {
+        val activeModeSnapshot = withContext(Dispatchers.Main) {
+            resolveActivityDisplay(activity)?.mode
+        }
+        val switchPlan: DisplaySwitchPlan = withContext(Dispatchers.Main) {
             val window = activity.window ?: return@withContext null
             val display = resolveActivityDisplay(activity) ?: return@withContext null
             val activeMode = display.mode
@@ -414,17 +470,20 @@ object FrameRateUtils {
                     ?: activeMode.takeIf { it.modeId == spec.modeId }
             }
             if (modeBest == null) {
-                return@withContext Pair<Display.Mode?, DisplayModeSwitchResult?>(
-                    null,
-                    DisplayModeSwitchResult(activeMode)
-                )
+                return@withContext DisplaySwitchPlan.TryVendor(fallbackIfUnavailable = null)
             }
             recordOriginalMode(display)
             if (modeBest.modeId == activeMode.modeId) {
-                Log.d(TAG, "Display already at optimal rate ${activeMode.refreshRate}Hz for ${frameRate}fps")
-                return@withContext Pair<Display.Mode?, DisplayModeSwitchResult?>(
-                    null,
-                    DisplayModeSwitchResult(activeMode)
+                if (isCleanRefreshMatch(activeMode.refreshRate, frameRate)) {
+                    Log.d(TAG, "Display already at optimal rate ${activeMode.refreshRate}Hz for ${frameRate}fps")
+                    return@withContext DisplaySwitchPlan.Immediate(DisplayModeSwitchResult(activeMode, switched = false))
+                }
+                Log.d(
+                    TAG,
+                    "Android mode stays at suboptimal ${activeMode.refreshRate}Hz for ${frameRate}fps; trying vendor backend"
+                )
+                return@withContext DisplaySwitchPlan.TryVendor(
+                    fallbackIfUnavailable = DisplayModeSwitchResult(activeMode, switched = false)
                 )
             }
 
@@ -437,13 +496,51 @@ object FrameRateUtils {
             val layoutParams = window.attributes
             layoutParams.preferredDisplayModeId = modeBest.modeId
             window.attributes = layoutParams
-            Pair(modeBest, null)
+            DisplaySwitchPlan.SwitchAndroid(modeBest)
         } ?: return null
 
-        val immediateResult = switchPlan.second
-        if (immediateResult != null) return immediateResult
-
-        val expectedMode = switchPlan.first ?: return null
+        val expectedMode = when (switchPlan) {
+            is DisplaySwitchPlan.Immediate -> return switchPlan.result
+            is DisplaySwitchPlan.SwitchAndroid -> switchPlan.mode
+            is DisplaySwitchPlan.TryVendor -> {
+                // Android Display.supportedModes has no clean matching mode; try Amlogic sysfs / DroidLogic fallback.
+                val fallbackActive = activeModeSnapshot ?: return switchPlan.fallbackIfUnavailable
+                val requireClean = switchPlan.fallbackIfUnavailable != null
+                val amlogicPlan = withContext(Dispatchers.IO) {
+                    AmlogicDisplayModeController.switchForFrameRate(
+                        context = activity.applicationContext,
+                        targetFps = frameRate,
+                        videoWidth = videoWidth,
+                        videoHeight = videoHeight,
+                        resolutionMatchingEnabled = resolutionMatchingEnabled,
+                        requireCleanMatch = requireClean
+                    )
+                } ?: return switchPlan.fallbackIfUnavailable
+                if (!amlogicPlan.switched) {
+                    return if (requireClean) {
+                        switchPlan.fallbackIfUnavailable
+                    } else {
+                        DisplayModeSwitchResult(
+                            appliedMode = fallbackActive,
+                            effectiveWidth = amlogicPlan.width,
+                            effectiveHeight = amlogicPlan.height,
+                            effectiveRefreshRate = amlogicPlan.effectiveRefreshRate,
+                            switched = false,
+                            viaVendorBackend = true
+                        )
+                    }
+                }
+                delay(350L)
+                return DisplayModeSwitchResult(
+                    appliedMode = fallbackActive,
+                    effectiveWidth = amlogicPlan.width,
+                    effectiveHeight = amlogicPlan.height,
+                    effectiveRefreshRate = amlogicPlan.effectiveRefreshRate,
+                    switched = true,
+                    viaVendorBackend = true
+                )
+            }
+        }
         var stablePolls = 0
         var lastMode: Display.Mode? = null
         val start = System.currentTimeMillis()
@@ -486,15 +583,28 @@ object FrameRateUtils {
 
     fun clearOriginalDisplayMode() {
         originalModeId = null
+        AmlogicDisplayModeController.clearOriginalMode()
     }
 
     fun restoreOriginalDisplayMode(activity: Activity): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return false
-        val targetModeId = originalModeId ?: return false
+        val hasVendorRestore = AmlogicDisplayModeController.hasPendingRestore()
+        if (hasVendorRestore) {
+            val appContext = activity.applicationContext
+            runCatching {
+                vendorRestoreExecutor.execute {
+                    runCatching { AmlogicDisplayModeController.restoreOriginalMode(appContext) }
+                        .onFailure { Log.w(TAG, "Async Amlogic mode restore failed: ${it.message}") }
+                }
+            }.onFailure {
+                Log.w(TAG, "Failed to schedule Amlogic mode restore: ${it.message}")
+            }
+        }
+        val targetModeId = originalModeId ?: return hasVendorRestore
 
-        return try {
-            val window = activity.window ?: return false
-            val display = resolveActivityDisplay(activity) ?: return false
+        val restoredAndroid = try {
+            val window = activity.window ?: return hasVendorRestore
+            val display = resolveActivityDisplay(activity) ?: return hasVendorRestore
             if (display.mode.modeId == targetModeId) {
                 originalModeId = null
                 true
@@ -510,6 +620,7 @@ object FrameRateUtils {
             Log.e(TAG, "Failed to restore display mode", e)
             false
         }
+        return restoredAndroid || hasVendorRestore
     }
 
     fun snapToStandardRate(formatFrameRate: Float): Float {
@@ -846,7 +957,7 @@ object FrameRateUtils {
         val t1 = b1.toByte()
         val t2 = b2.toByte()
         val t3 = b3.toByte()
-        val buffer = ByteArray(65_536)
+        val buffer = ByteArray(8_192)
         raf.seek(startOffset)
         var remaining = length
         var carry = 0
@@ -1080,6 +1191,7 @@ object FrameRateUtils {
         isCancelled: () -> Boolean = NEVER_CANCELLED
     ): FrameRateDetection? {
         val layout = MatroskaAfrProbe.analyzeHead(tempFile)
+        val hadRealClusterBeforeStub = layout?.clusterInPrefix == true
         if (layout != null) {
             val before = tempFile.length()
             val truncated = MatroskaAfrProbe.truncateToSafePrefix(tempFile, layout)
@@ -1088,7 +1200,7 @@ object FrameRateUtils {
             }
             // Attachment-heavy releases push the first Cluster tens of MB in, far past the head
             // window, and a Cluster-less head makes demuxers discard the Tracks they just parsed.
-            if (truncated != null && layout.tracksCompleteInPrefix && !layout.clusterInPrefix) {
+            if (truncated != null && layout.tracksCompleteInPrefix && !hadRealClusterBeforeStub) {
                 val patched = MatroskaAfrProbe.appendStubClusterForHeadProbe(
                     file = tempFile,
                     layout = layout,
@@ -1105,7 +1217,7 @@ object FrameRateUtils {
         detectFrameRateFromLocalFile(
             context = context,
             file = tempFile,
-            allowTimestampSampling = allowMkvLocalTimestampSampling(tempFile)
+            allowTimestampSampling = hadRealClusterBeforeStub && allowMkvLocalTimestampSampling(tempFile)
         )?.let { detection ->
             Log.d(TAG, "OkHttp AFR MKV Pass 1 (safe head) succeeded: FPS=${detection.snapped}")
             return detection
@@ -1206,7 +1318,7 @@ object FrameRateUtils {
             detectFrameRateFromLocalFile(
                 context = context,
                 file = tempFile,
-                allowTimestampSampling = allowMkvLocalTimestampSampling(tempFile)
+                allowTimestampSampling = layout.clusterInPrefix && allowMkvLocalTimestampSampling(tempFile)
             )?.let { detection ->
                 Log.d(TAG, "OkHttp AFR MKV Pass 2 (sparse Tracks) succeeded: FPS=${detection.snapped}")
                 return detection
@@ -1406,7 +1518,7 @@ object FrameRateUtils {
                         if (fileOffset > 0L) {
                             raf.seek(fileOffset)
                         }
-                        val buffer = ByteArray(65_536)
+                        val buffer = ByteArray(8_192)
                         var totalRead = 0L
                         while (totalRead < maxBytes) {
                             if (isCancelled()) {
@@ -1491,16 +1603,9 @@ object FrameRateUtils {
         )
     }
 
-    private const val INTERLACE_HEAD_BYTES = 4 * 1024 * 1024
-
     private fun localFileInterlaced(file: java.io.File): Boolean {
         if (hasEbmlHeader(file)) {
-            val fromHead = runCatching {
-                val size = minOf(file.length(), INTERLACE_HEAD_BYTES.toLong()).toInt()
-                val head = ByteArray(size)
-                java.io.RandomAccessFile(file, "r").use { it.readFully(head) }
-                MatroskaAfrProbe.videoInterlaceFromHead(head)
-            }.getOrNull()
+            val fromHead = MatroskaAfrProbe.videoInterlaceFromHead(file)
             if (fromHead != null) return fromHead
         }
         return runCatching {

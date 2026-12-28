@@ -3,15 +3,20 @@
 package com.nuvio.tv.ui.screens.settings
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -19,10 +24,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -31,20 +38,31 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Icon
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import com.nuvio.tv.R
+import com.nuvio.tv.core.device.HdmiCecController
+import com.nuvio.tv.core.device.HdmiCecStatus
+import com.nuvio.tv.core.device.HdmiCecToggleResult
 import com.nuvio.tv.core.player.DisplayCapabilities
 import com.nuvio.tv.data.local.Dv7HandlingMode
 import com.nuvio.tv.data.local.FrameRateMatchingMode
 import com.nuvio.tv.data.local.MpvHardwareDecodeMode
 import com.nuvio.tv.data.local.PlayerPreference
 import com.nuvio.tv.data.local.PlayerSettings
+import com.nuvio.tv.ui.components.NuvioDialog
 import com.nuvio.tv.ui.theme.NuvioTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 internal fun PlaybackVideoSection(
@@ -100,6 +118,8 @@ internal fun PlaybackVideoSection(
         onDisableResolutionOnly = { onUpdate { setResolutionMatchingEnabled(false) } },
         focusAfterDisable = frameRateFocusRequester
     )
+
+    HdmiCecSettingsSection()
 
     if (settings.usesExoPlayerEngine) {
         val dv81Conversion = settings.dv7HandlingMode == Dv7HandlingMode.DV81_LIBDOVI
@@ -170,13 +190,175 @@ internal fun PlaybackVideoSection(
 }
 
 @Composable
+internal fun HdmiCecSettingsSection() {
+    val context = LocalContext.current
+    var pendingAdbCommand by remember { mutableStateOf<String?>(null) }
+
+    SettingsSectionLabel(text = "HDMI-CEC")
+    HdmiCecToggleRow(
+        onNeedsPermission = { command -> pendingAdbCommand = command }
+    )
+    SettingsActionRow(
+        title = "Open Android HDMI-CEC Settings",
+        subtitle = "Open system TV settings to toggle HDMI-CEC manually",
+        onClick = {
+            if (!HdmiCecController.openSystemCecSettings(context)) {
+                Toast.makeText(context, "Could not open system HDMI-CEC settings", Toast.LENGTH_SHORT).show()
+            }
+        }
+    )
+
+    pendingAdbCommand?.let { cmd ->
+        HdmiCecPermissionDialog(
+            adbCommand = cmd,
+            onDismiss = { pendingAdbCommand = null }
+        )
+    }
+}
+
+@Composable
+internal fun HdmiCecToggleRow(
+    onNeedsPermission: (String) -> Unit
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
+    var isApplying by remember { mutableStateOf(false) }
+    var status by remember {
+        mutableStateOf(
+            HdmiCecStatus(
+                enabled = null,
+                hasSecureSettingsPermission = false,
+                hasRootFallback = false
+            )
+        )
+    }
+    LaunchedEffect(context) {
+        status = withContext(Dispatchers.IO) { HdmiCecController.readStatus(context) }
+    }
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                scope.launch {
+                    status = withContext(Dispatchers.IO) { HdmiCecController.readStatus(context) }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    val stateLabel = when (status.enabled) {
+        true -> "Enabled"
+        false -> "Disabled"
+        null -> "Unknown"
+    }
+    val capabilityHint = when {
+        status.hasSecureSettingsPermission -> "Direct toggle ready"
+        status.hasRootFallback -> "Root toggle available"
+        else -> "Requires one-time ADB grant or system settings"
+    }
+    SettingsToggleRow(
+        title = "Enable HDMI-CEC",
+        subtitle = "$stateLabel · $capabilityHint",
+        checked = status.enabled == true,
+        enabled = !isApplying,
+        onToggle = {
+            if (isApplying) return@SettingsToggleRow
+            val target = status.enabled != true
+            isApplying = true
+            scope.launch {
+                try {
+                    val result = withContext(Dispatchers.IO) {
+                        HdmiCecController.setEnabled(context, target)
+                    }
+                    when (result) {
+                        is HdmiCecToggleResult.Applied -> {
+                            status = withContext(Dispatchers.IO) { HdmiCecController.readStatus(context) }
+                            Toast.makeText(
+                                context,
+                                if (result.enabled) "HDMI-CEC enabled" else "HDMI-CEC disabled",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                        is HdmiCecToggleResult.NeedsPermission -> {
+                            onNeedsPermission(result.adbGrantCommand)
+                        }
+                        is HdmiCecToggleResult.Failed -> {
+                            Toast.makeText(context, result.message, Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                } finally {
+                    isApplying = false
+                }
+            }
+        }
+    )
+}
+
+@Composable
+internal fun HdmiCecPermissionDialog(
+    adbCommand: String,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val openSettingsFocusRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        runCatching { openSettingsFocusRequester.requestFocus() }
+    }
+    NuvioDialog(
+        onDismiss = onDismiss,
+        title = "HDMI-CEC Permission Required",
+        subtitle = "Run this command once via ADB, or open Android's system HDMI-CEC settings.",
+        width = 700.dp,
+        usePlatformDefaultWidth = false
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 120.dp)
+                .background(NuvioTheme.colors.Background, RoundedCornerShape(10.dp))
+                .border(1.dp, NuvioTheme.colors.Border, RoundedCornerShape(10.dp))
+                .padding(12.dp)
+        ) {
+            Text(
+                text = adbCommand,
+                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                color = NuvioTheme.colors.TextPrimary
+            )
+        }
+        SettingsDialogActionRow {
+            SettingsDialogActionButton(
+                text = "Copy Command",
+                onClick = {
+                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    clipboard?.setPrimaryClip(ClipData.newPlainText("HDMI-CEC ADB Command", adbCommand))
+                    Toast.makeText(context, "ADB command copied", Toast.LENGTH_SHORT).show()
+                }
+            )
+            SettingsDialogActionButton(
+                text = "Open System Settings",
+                modifier = Modifier.focusRequester(openSettingsFocusRequester),
+                onClick = {
+                    if (!HdmiCecController.openSystemCecSettings(context)) {
+                        Toast.makeText(context, "Could not open system HDMI-CEC settings", Toast.LENGTH_SHORT).show()
+                    }
+                    onDismiss()
+                },
+                primary = true
+            )
+            SettingsDialogActionButton(text = "Close", onClick = onDismiss)
+        }
+    }
+}
+
+@Composable
 private fun rememberDisplayCapabilities(): DisplayCapabilities.Snapshot {
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
     var snapshot by remember { mutableStateOf(DisplayCapabilities.Snapshot.Unknown) }
     LaunchedEffect(activity) {
         if (activity != null) {
-            snapshot = DisplayCapabilities.detect(activity)
+            snapshot = DisplayCapabilities.detectWithVendorProbe(activity)
             DisplayCapabilities.logSummary(snapshot)
         } else {
             android.util.Log.w("DisplayCapabilities", "Settings: could not resolve host Activity from LocalContext")
