@@ -1,5 +1,6 @@
 package com.nuvio.tv.data.mediaserver
 
+import com.nuvio.tv.core.memory.AppMemoryPressure
 import com.nuvio.tv.domain.model.CatalogRow
 import com.nuvio.tv.domain.model.ContentType
 import com.nuvio.tv.domain.model.MetaPreview
@@ -8,6 +9,7 @@ import com.nuvio.tv.domain.model.SavedLibraryItem
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -129,10 +131,31 @@ class ServerLibraryAutoSaverTest {
             )
             val first = allSaved.first()
             assertEquals("nuvio-server://c1", first.addonBaseUrl)
+            assertEquals("https://img/srv1:c1:m1.jpg", first.poster)
             assertEquals("https://logo/srv1:c1:m1.png", first.logo)
             assertEquals(8.1f, first.imdbRating)
             assertEquals(listOf("Drama"), first.genres)
+            assertNull(first.description)
+            assertNull(first.background)
         }
+
+    @Test
+    fun `defaultAutoSaveBatchSize drops on constrained heap`() {
+        try {
+            AppMemoryPressure.apiLevelProvider = { 28 }
+            AppMemoryPressure.heapProvider = {
+                AppMemoryPressure.HeapSnapshot(usedBytes = 100L * 1024 * 1024, maxBytes = 224L * 1024 * 1024)
+            }
+            assertEquals(500, defaultAutoSaveBatchSize())
+
+            AppMemoryPressure.heapProvider = {
+                AppMemoryPressure.HeapSnapshot(usedBytes = 100L * 1024 * 1024, maxBytes = 512L * 1024 * 1024)
+            }
+            assertEquals(SERVER_AUTO_SAVE_BATCH_SIZE, defaultAutoSaveBatchSize())
+        } finally {
+            AppMemoryPressure.resetForTest()
+        }
+    }
 
     @Test
     fun `stops pagination when nextSkip does not advance`() = runBlocking {

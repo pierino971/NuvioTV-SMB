@@ -132,14 +132,16 @@ internal class SmbMetadataEnricher(
                     .filter { it.job.equals("Director", ignoreCase = true) }
                     .mapNotNull { it.name?.takeIf(String::isNotBlank) }
                     .distinct()
+                val maxWriters = if (AppMemoryPressure.isConstrainedHeap()) 2 else 5
+                val maxCast = if (AppMemoryPressure.isConstrainedHeap()) 6 else 15
                 val writers = details.credits?.crew.orEmpty()
                     .filter { it.department.equals("Writing", ignoreCase = true) }
                     .mapNotNull { it.name?.takeIf(String::isNotBlank) }
                     .distinct()
-                    .take(5)
+                    .take(maxWriters)
                 val cast = details.credits?.cast.orEmpty()
                     .sortedBy { it.order ?: Int.MAX_VALUE }
-                    .take(15)
+                    .take(maxCast)
                     .mapNotNull { actor ->
                         val name = actor.name?.takeIf(String::isNotBlank) ?: return@mapNotNull null
                         SmbPersonInfo(
@@ -233,9 +235,10 @@ internal class SmbMetadataEnricher(
                 val firstYear = details.firstAirDate?.take(4)?.toIntOrNull()
                 val lastYear = details.lastAirDate?.take(4)?.toIntOrNull()
                 val creators = details.createdBy.mapNotNull { it.name?.takeIf(String::isNotBlank) }.distinct()
+                val maxCast = if (AppMemoryPressure.isConstrainedHeap()) 6 else 15
                 val cast = details.credits?.cast.orEmpty()
                     .sortedBy { it.order ?: Int.MAX_VALUE }
-                    .take(15)
+                    .take(maxCast)
                     .mapNotNull { actor ->
                         val name = actor.name?.takeIf(String::isNotBlank) ?: return@mapNotNull null
                         SmbPersonInfo(

@@ -1,8 +1,11 @@
 package com.nuvio.tv.data.mediaserver.smb
 
+import com.nuvio.tv.core.memory.AppMemoryPressure
 import com.nuvio.tv.data.mediaserver.ServerConnection
 import com.nuvio.tv.data.mediaserver.ServerLibrary
 import com.nuvio.tv.data.mediaserver.ServerMediaKind
+import com.nuvio.tv.data.mediaserver.ServerPersistence
+import com.nuvio.tv.data.mediaserver.ServerRepository
 import com.nuvio.tv.data.mediaserver.ServerSession
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -10,6 +13,12 @@ import java.net.SocketTimeoutException
 import java.net.URL
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.runBlocking
@@ -223,6 +232,165 @@ class SmbHttpAndProviderTest {
             }
         } finally {
             server.shutdown()
+        }
+    }
+
+    @Test
+    fun suppressesMidScanNotifyIndexUpdatedAndDemotesIdleIndexOnConstrainedHeap() = runBlocking {
+        val now = AtomicLong(1_000L)
+        val storageWrites = AtomicInteger(0)
+        val storedRaw = mutableMapOf<String, String?>()
+        val movieFiles = (1..60).map { idx ->
+            SmbFileEntry(
+                relativePath = "Movies/Film $idx (2020).mkv",
+                name = "Film $idx (2020).mkv",
+                isDirectory = false,
+                sizeBytes = 1_000_000_000L,
+                lastModifiedEpochMs = 100L + idx,
+            )
+        }
+        val transport = object : SmbTransport {
+            override val isSupported: Boolean = true
+            override suspend fun testConnection(location: SmbLocation, credentials: SmbCredentials) = SmbConnectionCheck("NAS")
+            override suspend fun listDirectory(location: SmbLocation, credentials: SmbCredentials, relativePath: String): List<SmbFileEntry> =
+                if (normalizeSmbRelativePath(relativePath) == "Movies") movieFiles else emptyList()
+            override suspend fun readTextFile(location: SmbLocation, credentials: SmbCredentials, relativePath: String, maxBytes: Int): String? = null
+            override suspend fun readBinaryFile(location: SmbLocation, credentials: SmbCredentials, relativePath: String, maxBytes: Int): ByteArray? = null
+            override suspend fun openStreamUrl(connectionId: String, location: SmbLocation, credentials: SmbCredentials, relativePath: String, fileName: String, sizeBytes: Long?): SmbStreamHandle =
+                SmbStreamHandle("tok", "http://127.0.0.1:1234/smb/tok/$fileName")
+            override fun releaseStream(token: String) = Unit
+            override fun releaseConnectionStreams(connectionId: String) = Unit
+        }
+
+        val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            AppMemoryPressure.apiLevelProvider = { 28 }
+            AppMemoryPressure.heapProvider = {
+                AppMemoryPressure.HeapSnapshot(usedBytes = 100L * 1024 * 1024, maxBytes = 224L * 1024 * 1024)
+            }
+
+            lateinit var repo: ServerRepository
+            var initialRevision = 0
+            val revisionsSeenMidEnrich = mutableListOf<Int>()
+            val enrichCalls = AtomicInteger(0)
+            val enricher = SmbMetadataEnricher(
+                apiKeyProvider = { "test-key" },
+                minRequestIntervalMs = 0L,
+                nowMs = now::get,
+                maxConcurrency = 1,
+                httpRawGet = { _ ->
+                    val call = enrichCalls.incrementAndGet()
+                    // Advance past constrained partial-save interval (20s) after item 50 triggers partial save.
+                    if (call >= 50) {
+                        now.addAndGet(25_000L)
+                    }
+                    revisionsSeenMidEnrich += repo.uiState.value.revision
+                    SmbHttpResponse(status = 404, body = "{}")
+                },
+            )
+            val provider = SmbProvider(
+                transportProvider = { transport },
+                discoveryProvider = { EmptySmbDiscovery },
+                enricher = enricher,
+                indexStorageRead = { id -> storedRaw[id] },
+                indexStorageWrite = { id, raw ->
+                    storageWrites.incrementAndGet()
+                    storedRaw[id] = raw
+                },
+                indexStorageClear = { storedRaw.clear() },
+                nowMs = now::get,
+                workDispatcher = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            val moviesLib = ServerLibrary(id = "Movies", name = "Movies", kind = ServerMediaKind.MOVIE, selected = true)
+            val seriesLib = ServerLibrary(id = "Series", name = "Series", kind = ServerMediaKind.SERIES, selected = true)
+            val creds = SmbCredentials.fromInputs("", "", "", guest = true, customFolders = listOf(
+                SmbFolderConfig("Movies", "Movies", ServerMediaKind.MOVIE, selected = true),
+            ))
+            val conn = ServerConnection(
+                id = "c1",
+                providerId = SmbProvider.ID,
+                name = "NAS",
+                address = "smb://192.168.1.2/Media",
+                remoteServerId = "s1",
+                remoteUserId = "guest",
+                userName = "Guest",
+                credentialRef = "k1",
+                libraries = listOf(moviesLib),
+                enabled = true,
+            )
+            val persistence = object : ServerPersistence {
+                private val saved = mutableMapOf<Int, String?>()
+                override fun read(profileId: Int): String? = saved[profileId]
+                override fun write(profileId: Int, value: String?) {
+                    saved[profileId] = value
+                }
+                override fun clear() {
+                    saved.clear()
+                }
+            }
+            repo = ServerRepository(persistence = persistence, providers = listOf(provider), scope = repoScope, initialProfileId = 1)
+            provider.attachRepository(repo)
+            repo.store(conn, creds.encode())
+            initialRevision = repo.uiState.value.revision
+
+            provider.reindex("c1")
+
+            assertTrue("Expected at least one partial save write plus final write, got ${storageWrites.get()}", storageWrites.get() >= 2)
+            assertTrue("Expected notifyIndexUpdated() not to fire mid-scan, got $revisionsSeenMidEnrich vs initial=$initialRevision",
+                revisionsSeenMidEnrich.all { it == initialRevision })
+            assertEquals("Expected exactly one notifyIndexUpdated() on completion", initialRevision + 1, repo.uiState.value.revision)
+            assertEquals("Expected strong index cache cleared when idle on constrained heap", 0, provider.strongMemoryIndexCountForTest())
+            assertEquals("Expected soft index cache retained when idle on constrained heap", 1, provider.softMemoryIndexCountForTest())
+
+            // Verify direct MOVIE and SERIES slicing matches pagination offsets and totalCount.
+            val session = repo.session("c1")!!
+            val page0 = provider.libraryPage(session, moviesLib, start = 0, limit = 15)
+            val page1 = provider.libraryPage(session, moviesLib, start = 15, limit = 15)
+            assertEquals(60, page0.totalCount)
+            assertEquals(15, page0.items.size)
+            assertEquals(60, page1.totalCount)
+            assertEquals(15, page1.items.size)
+            assertTrue(page0.items.map { it.preview.id }.intersect(page1.items.map { it.preview.id }.toSet()).isEmpty())
+            val emptySeriesPage = provider.libraryPageFromCacheOnly(session, seriesLib, start = 0, limit = 15)
+            assertEquals(0, emptySeriesPage.totalCount)
+
+            // Verify cancellation via cancelActiveScans still triggers notifyIndexUpdated() once.
+            val cancelRevisionBefore = repo.uiState.value.revision
+            lateinit var cancelProvider: SmbProvider
+            val cancelEnricher = SmbMetadataEnricher(
+                apiKeyProvider = { "test-key" },
+                minRequestIntervalMs = 0L,
+                nowMs = now::get,
+                maxConcurrency = 1,
+                httpRawGet = { _ ->
+                    cancelProvider.cancelActiveScans("c1")
+                    SmbHttpResponse(status = 404, body = "{}")
+                },
+            )
+            cancelProvider = SmbProvider(
+                transportProvider = { transport },
+                discoveryProvider = { EmptySmbDiscovery },
+                enricher = cancelEnricher,
+                indexStorageRead = { id -> storedRaw[id] },
+                indexStorageWrite = { id, raw -> storedRaw[id] = raw },
+                indexStorageClear = { storedRaw.clear() },
+                nowMs = now::get,
+                workDispatcher = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            cancelProvider.attachRepository(repo)
+            var cancelled = false
+            try {
+                cancelProvider.reindex("c1", forceRebuildMetadata = true)
+            } catch (_: CancellationException) {
+                cancelled = true
+            }
+            assertTrue(cancelled)
+            assertEquals("Expected notifyIndexUpdated() on cancel", cancelRevisionBefore + 1, repo.uiState.value.revision)
+        } finally {
+            repoScope.cancel()
+            AppMemoryPressure.resetForTest()
         }
     }
 

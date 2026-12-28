@@ -1,6 +1,7 @@
 package com.nuvio.tv.data.mediaserver
 
 import com.nuvio.tv.core.diagnostics.AppDiagnostics
+import com.nuvio.tv.core.memory.AppMemoryPressure
 import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.data.local.LibraryPreferences
 import com.nuvio.tv.domain.model.CatalogRow
@@ -22,6 +23,9 @@ import kotlinx.coroutines.sync.withLock
 
 internal const val SERVER_AUTO_SAVE_BATCH_SIZE = 2000
 
+internal fun defaultAutoSaveBatchSize(): Int =
+    if (AppMemoryPressure.isConstrainedHeap()) 500 else SERVER_AUTO_SAVE_BATCH_SIZE
+
 internal fun MetaPreview.toServerSavedLibraryItem(addonBaseUrl: String): SavedLibraryItem? {
     val itemId = id.trim()
     val itemType = apiType.trim()
@@ -37,8 +41,8 @@ internal fun MetaPreview.toServerSavedLibraryItem(addonBaseUrl: String): SavedLi
         name = name,
         poster = poster,
         posterShape = posterShape,
-        background = background,
-        description = description,
+        background = null,
+        description = null,
         releaseInfo = releaseInfo,
         imdbRating = imdbRating,
         genres = genres,
@@ -101,6 +105,7 @@ internal suspend fun syncServerLibraryItemsToSaved(
         } catch (error: Throwable) {
             onLibraryError(library, error)
         }
+        AppMemoryPressure.trimIfPressured()
     }
 
     return totalAdded
@@ -143,6 +148,7 @@ class ServerLibraryAutoSaver @Inject constructor(
         return mutex.withLock {
             if (profileManager.activeProfileId.value != profileId) return@withLock 0
             val connection = repository.connection(connectionId, profileId) ?: return@withLock 0
+            libraryPreferences.compactBloatedServerItems(profileId)
             syncServerLibraryItemsToSaved(
                 connection = connection,
                 isStillActive = {
@@ -154,6 +160,7 @@ class ServerLibraryAutoSaver @Inject constructor(
                 importItems = { items ->
                     libraryPreferences.importItems(items = items, replace = false, profileId = profileId)
                 },
+                batchSize = defaultAutoSaveBatchSize(),
                 existingIdentities = {
                     libraryPreferences.getExistingItemIdentities(profileId)
                 },

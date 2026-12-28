@@ -126,7 +126,7 @@ class LibraryServersViewModel @Inject constructor(
         if (_isUpdatingLibrary.value || _isCleaningLibrary.value) return
         _isUpdatingLibrary.value = true
         userRequestedStop.set(false)
-        AppMemoryPressure.trimNow(aggressive = false)
+        AppMemoryPressure.trimNow(aggressive = AppMemoryPressure.isConstrainedHeap())
         val profileId = profileManager.activeProfileId.value
         updateLibraryJob = viewModelScope.launch {
             try {
@@ -141,6 +141,7 @@ class LibraryServersViewModel @Inject constructor(
                         reindexSmb = { id -> smbProvider?.reindex(id, retryMissingMetadata = true) },
                         syncServerToSaved = { id -> serverLibraryAutoSaver.syncConnectionToSaved(id, profileId) },
                         notifyServersUpdated = repository::notifyIndexUpdated,
+                        onAfterServer = { AppMemoryPressure.trimIfPressured() },
                     )
                 }
                 val msg = if (result.failedSources > 0) {

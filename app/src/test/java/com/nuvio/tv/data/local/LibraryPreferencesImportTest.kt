@@ -7,9 +7,13 @@ import com.nuvio.tv.domain.model.SavedLibraryItem
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -151,5 +155,107 @@ class LibraryPreferencesImportTest {
             assertTrue(state.pendingDeleteKeys.isEmpty())
             assertFalse(state.pendingUpsertKeys.any { it.contentId == "srv1:c_removed:m2" })
             assertTrue(state.pendingUpsertKeys.any { it.contentId == "tt123456" })
+        }
+
+    @Test
+    fun `shared decode cache reuses list across observers and invalidates on write or clear`() =
+        withPreferences { prefs, _ ->
+            prefs.addItem(saved("tt100", "movie", "Cached Movie", addedAt = 10L), profileId = 2)
+
+            val firstRead = prefs.observeItems(2).first()
+            val secondRead = prefs.observeItems(2).first()
+            assertSame(firstRead, secondRead)
+
+            val identities = prefs.getExistingItemIdentities(2)
+            assertEquals(setOf("movie:tt100"), identities)
+
+            prefs.clearDecodeCache()
+            val afterClear = prefs.observeItems(2).first()
+            assertNotSame(firstRead, afterClear)
+            assertEquals(firstRead, afterClear)
+
+            prefs.addItem(saved("tt101", "movie", "New Movie", addedAt = 20L), profileId = 2)
+            val afterWrite = prefs.observeItems(2).first()
+            assertEquals(setOf("tt100", "tt101"), afterWrite.map { it.id }.toSet())
+        }
+
+    @Test
+    fun `fast incremental import appends cleanly and falls back when pending deletes exist`() =
+        withPreferences { prefs, _ ->
+            prefs.addItem(saved("tt_existing", "movie", "Existing", addedAt = 50L), profileId = 2)
+            val revBefore = prefs.getSyncState(2).mutationRevision
+
+            val addedFast = prefs.importItems(
+                items = listOf(
+                    saved("tt_existing", "movie", "Dup"),
+                    saved("tt_new_local", "series", "Local Show"),
+                    saved("srv1:c1:m9", "movie", "Server Movie"),
+                ),
+                replace = false,
+                profileId = 2,
+            )
+            assertEquals(2, addedFast)
+
+            val afterFast = prefs.getSyncState(2)
+            assertEquals(revBefore + 1L, afterFast.mutationRevision)
+            assertEquals(setOf("tt_existing", "tt_new_local", "srv1:c1:m9"), afterFast.items.map { it.id }.toSet())
+            assertEquals(50L, afterFast.items.first { it.id == "tt_existing" }.addedAt)
+            assertEquals(setOf("tt_existing", "tt_new_local"), afterFast.pendingUpsertKeys.map { it.contentId }.toSet())
+            assertTrue(afterFast.pendingDeleteKeys.isEmpty())
+
+            // Re-importing a deleted local item forces the reducer fallback because pendingDeletes is non-empty.
+            prefs.removeItem("tt_new_local", "series", profileId = 2)
+            assertTrue(prefs.getSyncState(2).pendingDeleteKeys.any { it.contentId == "tt_new_local" })
+
+            val readded = prefs.importItems(
+                items = listOf(saved("tt_new_local", "series", "Restored Show", addedAt = 99L)),
+                replace = false,
+                profileId = 2,
+            )
+            assertEquals(1, readded)
+            val afterFallback = prefs.getSyncState(2)
+            assertTrue(afterFallback.items.any { it.id == "tt_new_local" && it.name == "Restored Show" })
+            assertTrue(afterFallback.pendingDeleteKeys.none { it.contentId == "tt_new_local" })
+            assertTrue(afterFallback.pendingUpsertKeys.any { it.contentId == "tt_new_local" })
+        }
+
+    @Test
+    fun `compactBloatedServerItems strips description and background only on server items`() =
+        withPreferences { prefs, _ ->
+            val bloatedServer = SavedLibraryItem(
+                id = "srv1:c1:m1",
+                type = "movie",
+                name = "SMB Film",
+                poster = "https://img/poster.jpg",
+                posterShape = PosterShape.POSTER,
+                background = "https://img/bg.jpg",
+                description = "Long overview",
+                releaseInfo = "2024",
+                imdbRating = 7.9f,
+                genres = listOf("Sci-Fi"),
+                addonBaseUrl = "nuvio-server://c1",
+                logo = "https://img/logo.png",
+                addedAt = 123L,
+            )
+            val bloatedLocal = bloatedServer.copy(id = "tt999", addonBaseUrl = null)
+            prefs.importItems(listOf(bloatedServer, bloatedLocal), replace = false, profileId = 2)
+
+            val firstCompacted = prefs.compactBloatedServerItems(profileId = 2)
+            assertEquals(1, firstCompacted)
+            assertEquals(0, prefs.compactBloatedServerItems(profileId = 2))
+
+            val items = prefs.observeItems(2).first()
+            val serverAfter = items.first { it.id == "srv1:c1:m1" }
+            assertNull(serverAfter.description)
+            assertNull(serverAfter.background)
+            assertEquals("https://img/poster.jpg", serverAfter.poster)
+            assertEquals("https://img/logo.png", serverAfter.logo)
+            assertEquals(7.9f, serverAfter.imdbRating)
+            assertEquals(listOf("Sci-Fi"), serverAfter.genres)
+            assertEquals("nuvio-server://c1", serverAfter.addonBaseUrl)
+
+            val localAfter = items.first { it.id == "tt999" }
+            assertEquals("Long overview", localAfter.description)
+            assertEquals("https://img/bg.jpg", localAfter.background)
         }
 }

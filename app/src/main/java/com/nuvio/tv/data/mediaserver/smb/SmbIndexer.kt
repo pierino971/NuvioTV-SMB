@@ -209,6 +209,9 @@ internal class SmbIndexer(
 
             val dirsDone = scannedDirsCounter.incrementAndGet()
             val videosDone = foundVideosCounter.addAndGet(localScannedVideos.size)
+            if (dirsDone % 40 == 0) {
+                AppMemoryPressure.trimIfPressured(excludeConnectionId = connectionId)
+            }
 
             onProgress(
                 SmbIndexProgress(
@@ -415,6 +418,7 @@ internal class SmbIndexer(
         // Sort deterministically regardless of concurrent directory walk completion order.
         scannedVideos.sortBy { it.entry.relativePath }
         val scannedDirs = scannedDirsCounter.get()
+        val foundVideosCount = scannedVideos.size
 
         val currentFingerprints = linkedMapOf<String, SmbFileFingerprint>().apply {
             scannedVideos.forEach {
@@ -453,7 +457,7 @@ internal class SmbIndexer(
         }
 
         // Index previous movies and series by ID (plus normalized file relativePath fallback for merged buckets)
-        val previousMoviesById = previous?.movies.orEmpty().associateBy { it.id }
+        val previousMoviesById = previous?.movies.orEmpty().associateByTo(HashMap()) { it.id }
         val previousMovieByPath = HashMap<String, SmbIndexedMovie>().apply {
             previous?.movies.orEmpty().forEach { movie ->
                 movie.files.forEach { file ->
@@ -462,7 +466,7 @@ internal class SmbIndexer(
                 }
             }
         }
-        val previousSeriesById = previous?.series.orEmpty().associateBy { it.id }
+        val previousSeriesById = previous?.series.orEmpty().associateByTo(HashMap()) { it.id }
         val previousSeriesByPath = HashMap<String, SmbIndexedSeries>().apply {
             previous?.series.orEmpty().forEach { series ->
                 series.episodes.forEach { ep ->
@@ -474,17 +478,21 @@ internal class SmbIndexer(
             }
         }
 
-        val builtBuckets = buildMediaBuckets(
+        val initialBuckets = buildMediaBuckets(
             scannedVideos = scannedVideos,
             library = library,
             directoryNfoCache = directoryNfoCache,
             directoryArtCache = directoryArtCache,
         )
-        val movieBuckets = builtBuckets.movies
-        val mergedSeriesBuckets = builtBuckets.series
+        val movieBuckets = initialBuckets.movies
+        val mergedSeriesBuckets = initialBuckets.series
 
         // Build base movies & series, carrying over already-enriched TMDB metadata & negative lookup timestamps
-        val baseMovieRebuildInputs = ArrayList<Pair<SmbExternalIds, SmbRichMetadata>>(movieBuckets.size)
+        val baseMovieRebuildInputs = if (forceRebuildMetadata) {
+            ArrayList<Pair<SmbExternalIds, SmbRichMetadata>>(movieBuckets.size)
+        } else {
+            ArrayList(0)
+        }
         val baseMovies = movieBuckets.values.map { acc ->
             val prev = previousMoviesById[acc.id]
                 ?: acc.files.firstNotNullOfOrNull { file ->
@@ -500,7 +508,9 @@ internal class SmbIndexer(
                         }
                 }
             val nfoMeta = acc.nfo?.toRichMetadata() ?: SmbRichMetadata()
-            baseMovieRebuildInputs += acc.externalIds to nfoMeta
+            if (forceRebuildMetadata) {
+                baseMovieRebuildInputs += acc.externalIds to nfoMeta
+            }
             val metadata = when {
                 prev != null && prev.metadata.tmdbEnriched -> {
                     if (retryNegativeCache && prev.metadata.posterUrl.isNullOrBlank() && acc.art.poster.isNullOrBlank()) {
@@ -530,7 +540,11 @@ internal class SmbIndexer(
             )
         }
 
-        val baseSeriesRebuildInputs = ArrayList<Pair<SmbExternalIds, SmbRichMetadata>>(mergedSeriesBuckets.size)
+        val baseSeriesRebuildInputs = if (forceRebuildMetadata) {
+            ArrayList<Pair<SmbExternalIds, SmbRichMetadata>>(mergedSeriesBuckets.size)
+        } else {
+            ArrayList(0)
+        }
         val baseSeries = mergedSeriesBuckets.map { acc ->
             val prev = previousSeriesById[acc.id]
                 ?: acc.episodes.values.firstNotNullOfOrNull { ep ->
@@ -549,7 +563,9 @@ internal class SmbIndexer(
                 }
             val prevEpisodes = prev?.episodes.orEmpty().associateBy { it.season to it.episode }
             val nfoMeta = acc.nfo?.toRichMetadata() ?: SmbRichMetadata()
-            baseSeriesRebuildInputs += acc.externalIds to nfoMeta
+            if (forceRebuildMetadata) {
+                baseSeriesRebuildInputs += acc.externalIds to nfoMeta
+            }
             val metadata = when {
                 prev != null && prev.metadata.tmdbEnriched -> {
                     if (retryNegativeCache && prev.metadata.posterUrl.isNullOrBlank() && acc.art.poster.isNullOrBlank()) {
@@ -602,6 +618,20 @@ internal class SmbIndexer(
             )
         }
 
+        // Free dead walk and bucketing structures before starting TMDB enrichment so constrained heaps recover memory immediately.
+        scannedVideos.clear()
+        visitedDirs.clear()
+        seenVideoPaths.clear()
+        directoryNfoCache.clear()
+        directoryArtCache.clear()
+        auxiliaryFingerprints.clear()
+        previousMoviesById.clear()
+        previousMovieByPath.clear()
+        previousSeriesById.clear()
+        previousSeriesByPath.clear()
+        if (movieBuckets is HashMap<*, *>) movieBuckets.clear()
+        if (mergedSeriesBuckets is ArrayList<*>) mergedSeriesBuckets.clear()
+
         // Enrich un-enriched items with TMDB using a single fixed worker pool across movies & series
         val enrichNow = nowMs()
         val tasks = if (enricher.isConfigured()) {
@@ -647,20 +677,24 @@ internal class SmbIndexer(
                     connectionId = connectionId,
                     phase = SmbIndexPhase.ENRICHING,
                     scannedDirs = scannedDirs,
-                    foundVideos = scannedVideos.size,
+                    foundVideos = foundVideosCount,
                     enrichedItems = 0,
                     totalToEnrich = totalToEnrich,
                 ),
             )
         }
 
-        val enrichedMovies = baseMovies.toMutableList()
-        val enrichedSeries = baseSeries.toMutableList()
+        val finalMovies: List<SmbIndexedMovie>
+        val finalSeries: List<SmbIndexedSeries>
         if (tasks.isNotEmpty()) {
+            val enrichedMovies = baseMovies.toMutableList()
+            val enrichedSeries = baseSeries.toMutableList()
             val resultLock = Any()
             val nextTaskIndex = AtomicInteger(0)
             val lastPartialFlushAtMs = AtomicLong(nowMs())
             val workerCount = minOf(enrichWorkerCount(), tasks.size)
+            val partialSaveEvery = partialSaveEveryItems()
+            val partialSaveMinInterval = partialSaveMinIntervalMs()
 
             fun buildEnrichedSnapshot(): SmbIndexedLibrary {
                 val (moviesSnap, seriesSnap) = synchronized(resultLock) {
@@ -740,10 +774,10 @@ internal class SmbIndexer(
                                 if (done % 15 == 0) {
                                     AppMemoryPressure.trimIfPressured(excludeConnectionId = connectionId)
                                 }
-                                if (onPartialSave != null && done % PARTIAL_SAVE_EVERY_ITEMS == 0) {
+                                if (onPartialSave != null && done % partialSaveEvery == 0) {
                                     val now = nowMs()
                                     val prevFlush = lastPartialFlushAtMs.get()
-                                    if (now - prevFlush >= PARTIAL_SAVE_MIN_INTERVAL_MS &&
+                                    if (now - prevFlush >= partialSaveMinInterval &&
                                         lastPartialFlushAtMs.compareAndSet(prevFlush, now)
                                     ) {
                                         onPartialSave(buildEnrichedSnapshot())
@@ -754,7 +788,7 @@ internal class SmbIndexer(
                                         connectionId = connectionId,
                                         phase = SmbIndexPhase.ENRICHING,
                                         scannedDirs = scannedDirs,
-                                        foundVideos = scannedVideos.size,
+                                        foundVideos = foundVideosCount,
                                         enrichedItems = done,
                                         totalToEnrich = totalToEnrich,
                                     ),
@@ -771,10 +805,12 @@ internal class SmbIndexer(
                 }
                 throw cancelled
             }
+            finalMovies = mergeEnrichedMovies(enrichedMovies)
+            finalSeries = mergeEnrichedSeries(enrichedSeries)
+        } else {
+            finalMovies = mergeEnrichedMovies(baseMovies)
+            finalSeries = mergeEnrichedSeries(baseSeries)
         }
-
-        val finalMovies = mergeEnrichedMovies(enrichedMovies)
-        val finalSeries = mergeEnrichedSeries(enrichedSeries)
         val finishedAtMs = nowMs()
         val enrichMs = if (tasks.isNotEmpty()) (finishedAtMs - enrichNow).coerceAtLeast(0L) else 0L
         runCatching {
@@ -1251,7 +1287,15 @@ internal class SmbIndexer(
         private const val WALK_CONCURRENCY = 2
         private const val PARTIAL_SAVE_EVERY_ITEMS = 25
         private const val PARTIAL_SAVE_MIN_INTERVAL_MS = 10_000L
+        private const val CONSTRAINED_PARTIAL_SAVE_EVERY_ITEMS = 50
+        private const val CONSTRAINED_PARTIAL_SAVE_MIN_INTERVAL_MS = 20_000L
         private const val MAX_NFO_CACHE_ENTRIES = 5_000
+
+        internal fun partialSaveEveryItems(): Int =
+            if (AppMemoryPressure.isConstrainedHeap()) CONSTRAINED_PARTIAL_SAVE_EVERY_ITEMS else PARTIAL_SAVE_EVERY_ITEMS
+
+        internal fun partialSaveMinIntervalMs(): Long =
+            if (AppMemoryPressure.isConstrainedHeap()) CONSTRAINED_PARTIAL_SAVE_MIN_INTERVAL_MS else PARTIAL_SAVE_MIN_INTERVAL_MS
 
         internal fun enrichWorkerCount(): Int = when {
             AppMemoryPressure.isConstrainedHeap() -> 2

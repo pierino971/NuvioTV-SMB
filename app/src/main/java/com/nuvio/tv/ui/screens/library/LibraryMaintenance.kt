@@ -33,6 +33,7 @@ internal suspend fun updateAllLibrarySources(
     reindexSmb: suspend (String) -> Unit,
     syncServerToSaved: suspend (String) -> Unit = {},
     notifyServersUpdated: () -> Unit,
+    onAfterServer: () -> Unit = {},
 ): LibraryUpdateAllResult {
     var updatedSources = 0
     var failedSources = 0
@@ -77,6 +78,8 @@ internal suspend fun updateAllLibrarySources(
         } catch (error: Throwable) {
             AppDiagnostics.recordError("LibraryMaintenance", "Failed to update server ${connection.name}", error)
             failedSources++
+        } finally {
+            onAfterServer()
         }
     }
 

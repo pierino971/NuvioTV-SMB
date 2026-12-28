@@ -43,9 +43,12 @@ import com.nuvio.tv.core.network.imageConnectivityChecker
 import com.nuvio.tv.data.backup.BackupFilePlatform
 import com.nuvio.tv.data.favorites.FavoritesStorage
 import com.nuvio.tv.data.local.ImagePerformancePreferences
+import com.nuvio.tv.data.local.LibraryPreferences
 import com.nuvio.tv.data.local.SentrySettingsDataStore
 import com.nuvio.tv.data.local.TmdbSettingsDataStore
+import com.nuvio.tv.data.mediaserver.ServerMatcher
 import com.nuvio.tv.data.mediaserver.ServerUserStateProjection
+import com.nuvio.tv.domain.repository.CatalogRepository
 import com.nuvio.tv.data.mediaserver.plex.PlexArtworkInterceptor
 import com.nuvio.tv.data.mediaserver.plex.PlexArtworkSigner
 import com.nuvio.tv.data.mediaserver.silo.SiloArtworkInterceptor
@@ -87,6 +90,9 @@ class NuvioApplication : Application(), SingletonImageLoader.Factory {
     @Inject lateinit var plexArtworkSigner: Lazy<PlexArtworkSigner>
     @Inject lateinit var siloArtworkRefresher: Lazy<SiloArtworkRefresher>
     @Inject lateinit var homeCatalogPrefetcher: Lazy<HomeCatalogPrefetcher>
+    @Inject lateinit var libraryPreferences: Lazy<LibraryPreferences>
+    @Inject lateinit var serverMatcher: Lazy<ServerMatcher>
+    @Inject lateinit var catalogRepository: Lazy<CatalogRepository>
 
     private val appStartupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val deferredServicesStarted = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -158,6 +164,17 @@ class NuvioApplication : Application(), SingletonImageLoader.Factory {
         }
         AppMemoryPressure.registerTrimHook("trailer_pool") { _, _ ->
             runCatching { TrailerPlayerPool.yieldIfIdleIfInitialized() }
+        }
+        AppMemoryPressure.registerTrimHook("library_decode_cache") { aggressive, _ ->
+            if (aggressive) {
+                runCatching { libraryPreferences.get().clearDecodeCache() }
+            }
+        }
+        AppMemoryPressure.registerTrimHook("server_matcher") { _, _ ->
+            runCatching { serverMatcher.get().clear() }
+        }
+        AppMemoryPressure.registerTrimHook("catalog_prefetch") { _, _ ->
+            runCatching { catalogRepository.get().clearPrefetchedCatalogs() }
         }
         registerActivityLifecycleCallbacks(com.nuvio.tv.core.usenet.UsenetAppLifecycle())
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
