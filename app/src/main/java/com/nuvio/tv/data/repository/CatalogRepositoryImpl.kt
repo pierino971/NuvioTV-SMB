@@ -3,6 +3,7 @@ package com.nuvio.tv.data.repository
 import android.content.Context
 import android.os.SystemClock
 import android.util.Log
+import com.nuvio.tv.core.diagnostics.AppDiagnostics
 import com.nuvio.tv.core.network.NetworkResult
 import com.nuvio.tv.core.network.safeApiCall
 import com.nuvio.tv.core.poster.withCustomPosterUrls
@@ -35,6 +36,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import java.lang.ref.WeakReference
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
@@ -72,6 +74,13 @@ class CatalogRepositoryImpl(
         private const val PREFETCH_TTL_MS = 30_000L
         private const val IN_FLIGHT_PREFETCH_MAX_AGE_MS = PREFETCH_TTL_MS * 2L
         private const val MAX_PREFETCH_CONCURRENCY = 3
+
+        @Volatile
+        private var lastInstanceRef: WeakReference<CatalogRepositoryImpl>? = null
+
+        internal fun clearPrefetchedCatalogsIfInitialized() {
+            lastInstanceRef?.get()?.clearPrefetchedCatalogs()
+        }
     }
 
     private class PrefetchedCatalogEntry(
@@ -95,6 +104,7 @@ class CatalogRepositoryImpl(
     private val prefetchedCatalogs = ConcurrentHashMap<String, PrefetchedCatalogEntry>()
 
     init {
+        lastInstanceRef = WeakReference(this)
         activeProfileIdFlow?.let { flow ->
             prefetchScope.launch(start = CoroutineStart.UNDISPATCHED) {
                 flow.drop(1).collect {
@@ -237,6 +247,14 @@ class CatalogRepositoryImpl(
                 throw error
             } catch (error: Exception) {
                 emit(NetworkResult.Error(context.getString(error.serverFailure().messageRes())))
+                return@flow
+            } catch (oom: OutOfMemoryError) {
+                AppDiagnostics.recordError(
+                    "CatalogRepository",
+                    "Out of memory loading server catalog $catalogId",
+                    oom
+                )
+                emit(NetworkResult.Error(context.getString(oom.serverFailure().messageRes())))
                 return@flow
             }
             emit(NetworkResult.Success(row))

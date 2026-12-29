@@ -17,6 +17,12 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 
+internal sealed interface SmbIndexLoadResult {
+    data class Loaded(val index: SmbConnectionIndex) : SmbIndexLoadResult
+    data object NotFound : SmbIndexLoadResult
+    data class Failed(val error: Throwable, val message: String) : SmbIndexLoadResult
+}
+
 @OptIn(ExperimentalSerializationApi::class)
 internal object SmbIndexStorage {
     private val tag = "SmbIndexStorage"
@@ -102,53 +108,61 @@ internal object SmbIndexStorage {
         }
     }
 
-    fun readIndex(connectionId: String, json: Json): SmbConnectionIndex? = synchronized(lock) {
+    fun readIndex(connectionId: String, json: Json): SmbConnectionIndex? =
+        (readIndexResult(connectionId, json) as? SmbIndexLoadResult.Loaded)?.index
+
+    fun readIndexResult(connectionId: String, json: Json): SmbIndexLoadResult = synchronized(lock) {
         val dir = rootDir ?: return@synchronized memoryFallback[connectionId]?.let { raw ->
             try {
-                json.decodeFromString(SmbConnectionIndex.serializer(), raw)
-            } catch (err: SerializationException) {
+                SmbIndexLoadResult.Loaded(json.decodeFromString(SmbConnectionIndex.serializer(), raw))
+            } catch (_: SerializationException) {
                 memoryFallback.remove(connectionId)
-                null
+                SmbIndexLoadResult.NotFound
+            } catch (_: IllegalArgumentException) {
+                memoryFallback.remove(connectionId)
+                SmbIndexLoadResult.NotFound
             } catch (err: Throwable) {
                 AppDiagnostics.recordError("SmbIndexStorage", "Failed to decode in-memory SMB index for $connectionId", err)
-                null
+                SmbIndexLoadResult.Failed(err, "Failed to decode in-memory SMB index for $connectionId")
             }
-        }
+        } ?: SmbIndexLoadResult.NotFound
         val file = indexFile(dir, connectionId)
-        if (!file.isFile) return@synchronized null
+        if (!file.isFile) return@synchronized SmbIndexLoadResult.NotFound
         try {
-            BufferedInputStream(FileInputStream(file), STREAM_BUFFER_BYTES).use { stream ->
+            val decoded = BufferedInputStream(FileInputStream(file), STREAM_BUFFER_BYTES).use { stream ->
                 json.decodeFromStream(SmbConnectionIndex.serializer(), stream)
             }
+            SmbIndexLoadResult.Loaded(decoded)
         } catch (err: SerializationException) {
-            runCatching { Log.w(tag, "Discarding corrupt SMB index cache for $connectionId" , err) }
+            runCatching { Log.w(tag, "Discarding corrupt SMB index cache for $connectionId", err) }
             AppDiagnostics.recordError("SmbIndexStorage", "Corrupt SMB index cache for $connectionId; resetting", err)
             runCatching { file.delete() }
             runCatching { summaryFile(dir, connectionId).delete() }
-            null
+            SmbIndexLoadResult.NotFound
         } catch (err: IllegalArgumentException) {
-            runCatching { Log.w(tag, "Discarding malformed SMB index cache for $connectionId" , err) }
+            runCatching { Log.w(tag, "Discarding malformed SMB index cache for $connectionId", err) }
             AppDiagnostics.recordError("SmbIndexStorage", "Malformed SMB index cache for $connectionId; resetting", err)
             runCatching { file.delete() }
             runCatching { summaryFile(dir, connectionId).delete() }
-            null
+            SmbIndexLoadResult.NotFound
         } catch (oom: OutOfMemoryError) {
             // Never delete the index file on OOM — deleting causes an infinite re-scan crash loop on relaunch.
+            val sizeKb = file.length() / 1024
             runCatching { Log.e(tag, "OutOfMemoryError loading SMB index for $connectionId (${file.length()} bytes); preserving file", oom) }
             AppDiagnostics.recordError(
                 "SmbIndexStorage",
-                "Out of memory loading SMB index for $connectionId (${file.length() / 1024} KB)",
+                "Out of memory loading SMB index for $connectionId ($sizeKb KB)",
                 oom,
             )
-            null
+            SmbIndexLoadResult.Failed(oom, "Out of memory loading SMB index for $connectionId ($sizeKb KB)")
         } catch (err: IOException) {
-            runCatching { Log.w(tag, "I/O error loading SMB index for $connectionId; preserving file" , err) }
+            runCatching { Log.w(tag, "I/O error loading SMB index for $connectionId; preserving file", err) }
             AppDiagnostics.recordError("SmbIndexStorage", "I/O error loading SMB index for $connectionId", err)
-            null
+            SmbIndexLoadResult.Failed(err, "I/O error loading SMB index for $connectionId: ${err.message ?: err.javaClass.simpleName}")
         } catch (err: Throwable) {
-            runCatching { Log.w(tag, "Unexpected error loading SMB index for $connectionId; preserving file" , err) }
+            runCatching { Log.w(tag, "Unexpected error loading SMB index for $connectionId; preserving file", err) }
             AppDiagnostics.recordError("SmbIndexStorage", "Failed to load SMB index for $connectionId", err)
-            null
+            SmbIndexLoadResult.Failed(err, "Failed to load SMB index for $connectionId: ${err.message ?: err.javaClass.simpleName}")
         }
     }
 

@@ -373,6 +373,30 @@ class StreamRepositoryPluginIsolationTest {
         assertTrue(groups.single { it.addonName == "Fast Addon" }.streams.all { it.pluginSourceName == null })
     }
 
+    @Test
+    fun `server stream source OutOfMemoryError is isolated and does not crash stream search`() = runBlocking {
+        val oomServer = ServerStreamSource(
+            name = "SMB NAS",
+            preferred = false,
+            loader = { throw OutOfMemoryError("SMB index decode OOM") }
+        )
+        val harness = newHarness(
+            enabledScrapers = emptyList(),
+            addons = listOf(compatibleAddon()),
+            serverSources = listOf(oomServer)
+        )
+
+        val results = harness.repository.getStreamsFromAllAddons(
+            type = "movie",
+            videoId = "tt1341338",
+            season = null,
+            episode = null
+        ).toList()
+
+        val finalResult = results.last() as NetworkResult.Success
+        assertEquals(listOf("Fast Addon"), finalResult.data.map { it.addonName })
+    }
+
     private fun newHarness(enabledScrapers: List<ScraperInfo>,
         sources: MutableStateFlow<UsenetSourceConfiguration> = MutableStateFlow(UsenetSourceConfiguration()),
         usenetResults: Flow<BuiltInUsenetResult> = emptyFlow(),

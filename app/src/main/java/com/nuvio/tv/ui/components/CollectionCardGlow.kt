@@ -72,18 +72,29 @@ fun rememberArtworkBackedFocusGlow(
 }
 
 private fun sampleCoverGlow(bitmap: Bitmap): Color? {
+    if (bitmap.isRecycled) return null
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || bitmap.config != Bitmap.Config.HARDWARE) {
-        return sampledGlowColor(bitmap)
+        return try {
+            sampledGlowColor(bitmap)
+        } catch (_: Throwable) {
+            null
+        }
     }
     val readable = try {
         bitmap.copy(Bitmap.Config.ARGB_8888, false)
-    } catch (_: IllegalStateException) {
+    } catch (_: Throwable) {
         null
     } ?: return null
     return try {
         sampledGlowColor(readable)
+    } catch (_: Throwable) {
+        null
     } finally {
-        readable.recycle()
+        try {
+            readable.recycle()
+        } catch (_: Throwable) {
+            // Ignore recycle failures
+        }
     }
 }
 

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -47,7 +48,33 @@ type StatusSnapshot struct {
 	RecentLogs  []string   `json:"recentLogs,omitempty"`
 }
 
-const maxRecentLogs = 120
+const (
+	maxRecentLogs                = 120
+	defaultBridgeMemoryLimitByte = 64 << 20 // 64 MiB soft Go heap cap if GOMEMLIMIT is unset
+)
+
+func init() {
+	configureDefaultMemoryLimit()
+}
+
+func configureDefaultMemoryLimit() int64 {
+	return applyDefaultMemoryLimit(defaultBridgeMemoryLimitByte)
+}
+
+func applyDefaultMemoryLimit(limitBytes int64) int64 {
+	if limitBytes <= 0 {
+		return debug.SetMemoryLimit(-1)
+	}
+	if strings.TrimSpace(os.Getenv("GOMEMLIMIT")) != "" {
+		return debug.SetMemoryLimit(-1)
+	}
+	current := debug.SetMemoryLimit(-1)
+	if current == math.MaxInt64 {
+		debug.SetMemoryLimit(limitBytes)
+		return limitBytes
+	}
+	return current
+}
 
 type Bridge struct {
 	token           string
@@ -92,6 +119,14 @@ func (b *Bridge) appendLog(format string, args ...any) {
 		b.recentLogs = b.recentLogs[:maxRecentLogs]
 	}
 	b.logMu.Unlock()
+}
+
+func (b *Bridge) logPanic(source string, recovered any) {
+	if b == nil {
+		return
+	}
+	stack := string(debug.Stack())
+	b.appendLog("recovered panic in %s: %v\n%s", source, recovered, stack)
 }
 
 func (b *Bridge) snapshotLogs() []string {
@@ -159,6 +194,7 @@ func (w *bridgeLogWriter) Write(p []byte) (int, error) {
 }
 
 func StartBridge(defaultStateDir string) (*Bridge, error) {
+	configureDefaultMemoryLimit()
 	ensureWritableEnvDirs(defaultStateDir)
 	tokenBytes := make([]byte, 32)
 	if _, err := rand.Read(tokenBytes); err != nil {
@@ -207,6 +243,11 @@ func StartBridge(defaultStateDir string) (*Bridge, error) {
 	}
 
 	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				b.logPanic("httpServer.Serve", r)
+			}
+		}()
 		_ = b.httpServer.Serve(controlLn)
 	}()
 	go b.serveSocks5()
@@ -357,6 +398,16 @@ func (b *Bridge) LogoutTailscale(ctx context.Context) error {
 }
 
 func (b *Bridge) monitorTailscale(ctx context.Context, srv *tsnet.Server) {
+	defer func() {
+		if r := recover(); r != nil {
+			b.logPanic("monitorTailscale", r)
+			b.mu.Lock()
+			if b.tsServer == srv {
+				b.lastError = fmt.Sprintf("monitor panic: %v", r)
+			}
+			b.mu.Unlock()
+		}
+	}()
 	lc, err := srv.LocalClient()
 	if err != nil {
 		b.mu.Lock()
@@ -489,6 +540,11 @@ func (b *Bridge) monitorTailscale(ctx context.Context, srv *tsnet.Server) {
 	refresh()
 
 	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				b.logPanic("WatchIPNBus", r)
+			}
+		}()
 		watcher, err := lc.WatchIPNBus(ctx, 0)
 		if err != nil {
 			return

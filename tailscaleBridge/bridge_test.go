@@ -2,14 +2,19 @@ package tsbridge
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"tailscale.com/tsnet"
 )
@@ -120,5 +125,60 @@ func TestResolveTailscalePeerIPAndTargetMatching(t *testing.T) {
 	}
 	if b.isTailscaleTarget("192.168.1.50", peers) {
 		t.Fatalf("expected LAN IP not to match tailscale target")
+	}
+}
+
+func TestApplyDefaultMemoryLimitRespectsEnvAndAppliesFallback(t *testing.T) {
+	prev := debug.SetMemoryLimit(math.MaxInt64)
+	defer debug.SetMemoryLimit(prev)
+
+	t.Setenv("GOMEMLIMIT", "")
+	applied := applyDefaultMemoryLimit(48 << 20)
+	if applied != 48<<20 {
+		t.Fatalf("expected default memory limit 48MiB, got %d", applied)
+	}
+	if got := debug.SetMemoryLimit(-1); got != 48<<20 {
+		t.Fatalf("expected runtime memory limit to be 48MiB, got %d", got)
+	}
+
+	// Existing explicit limit must not be overwritten.
+	if second := applyDefaultMemoryLimit(64 << 20); second != 48<<20 {
+		t.Fatalf("expected existing limit 48MiB to be preserved, got %d", second)
+	}
+
+	// Explicit GOMEMLIMIT env var prevents overriding unlimited runtime limit.
+	debug.SetMemoryLimit(math.MaxInt64)
+	t.Setenv("GOMEMLIMIT", "32MiB")
+	if envRespected := applyDefaultMemoryLimit(64 << 20); envRespected != math.MaxInt64 {
+		t.Fatalf("expected GOMEMLIMIT env var to skip default override, got %d", envRespected)
+	}
+}
+
+type panickingConn struct{}
+
+func (panickingConn) Read([]byte) (int, error)       { panic("simulated socks5 read panic") }
+func (panickingConn) Write([]byte) (int, error)      { panic("simulated socks5 write panic") }
+func (panickingConn) Close() error                   { return nil }
+func (panickingConn) LocalAddr() net.Addr            { return &net.TCPAddr{} }
+func (panickingConn) RemoteAddr() net.Addr           { return &net.TCPAddr{} }
+func (panickingConn) SetDeadline(time.Time) error    { return nil }
+func (panickingConn) SetReadDeadline(time.Time) error  { return nil }
+func (panickingConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestBackgroundGoroutinePanicRecovery(t *testing.T) {
+	b := &Bridge{}
+
+	// handleSocks5Conn must recover panics instead of crashing the process.
+	b.handleSocks5Conn(panickingConn{})
+	logs := strings.Join(b.snapshotLogs(), "\n")
+	if !strings.Contains(logs, "recovered panic in handleSocks5Conn") {
+		t.Fatalf("expected socks5 panic to be recovered and logged, got logs: %q", logs)
+	}
+
+	// monitorTailscale must recover panics on nil server instead of crashing the process.
+	b.monitorTailscale(context.Background(), nil)
+	logs = strings.Join(b.snapshotLogs(), "\n")
+	if !strings.Contains(logs, "recovered panic in monitorTailscale") {
+		t.Fatalf("expected monitorTailscale panic to be recovered and logged, got logs: %q", logs)
 	}
 }

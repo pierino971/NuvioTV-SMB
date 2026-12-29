@@ -1,5 +1,6 @@
 package com.nuvio.tv.ui.components
 
+import android.os.Build
 import android.view.KeyEvent as AndroidKeyEvent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.border
@@ -63,6 +64,7 @@ import com.nuvio.tv.ui.util.contentTextDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import com.nuvio.tv.R
+import com.nuvio.tv.core.memory.AppMemoryPressure
 import androidx.tv.material3.Border
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.MaterialTheme
@@ -114,6 +116,8 @@ fun ContentCard(
     onLongPress: (() -> Unit)? = null,
     onClick: () -> Unit = {}
 ) {
+    val isConstrainedHeap = remember { AppMemoryPressure.isConstrainedHeap() }
+    val allowOffscreenGradient = !isConstrainedHeap && Build.VERSION.SDK_INT > Build.VERSION_CODES.P
     val cardShape = remember(posterCardStyle.cornerRadius) { RoundedCornerShape(posterCardStyle.cornerRadius) }
     val cardDepthStyle = LocalCardDepthStyle.current
     val globalLandscape = LocalLandscapePosterMode.current
@@ -277,10 +281,10 @@ fun ContentCard(
             item.poster
         }
         val revalidationKey = com.nuvio.tv.core.image.rememberImageRevalidationKey(imageUrl)
-        val imageModel = remember(imageUrl, requestWidthPx, requestHeightPx, revalidationKey) {
+        val imageModel = remember(imageUrl, requestWidthPx, requestHeightPx, revalidationKey, isConstrainedHeap) {
             val builder = ImageRequest.Builder(context)
                 .data(imageUrl)
-                .crossfade(true)
+                .crossfade(!isConstrainedHeap)
                 .memoryCacheKey("${imageUrl}_${requestWidthPx}x${requestHeightPx}_v$revalidationKey")
                 .size(width = requestWidthPx, height = requestHeightPx)
             if (revalidationKey > 0) {
@@ -511,9 +515,15 @@ fun ContentCard(
                             .align(Alignment.BottomStart)
                             .fillMaxWidth()
                             .height(96.dp)
-                            .graphicsLayer {
-                                compositingStrategy = CompositingStrategy.Offscreen
-                            }
+                            .then(
+                                if (allowOffscreenGradient) {
+                                    Modifier.graphicsLayer {
+                                        compositingStrategy = CompositingStrategy.Offscreen
+                                    }
+                                } else {
+                                    Modifier
+                                }
+                            )
                             .drawWithCache {
                                 val gradient = Brush.verticalGradient(
                                     colors = listOf(
@@ -568,7 +578,13 @@ fun ContentCard(
                         modifier = Modifier
                             .fillMaxSize()
                             .zIndex(1.5f)
-                            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                            .then(
+                                if (allowOffscreenGradient) {
+                                    Modifier.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                                } else {
+                                    Modifier
+                                }
+                            )
                             .drawWithCache {
                                 val gradient = Brush.verticalGradient(
                                     colorStops = arrayOf(
@@ -598,7 +614,13 @@ fun ContentCard(
                         modifier = Modifier
                             .fillMaxSize()
                             .zIndex(1.5f)
-                            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                            .then(
+                                if (allowOffscreenGradient) {
+                                    Modifier.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                                } else {
+                                    Modifier
+                                }
+                            )
                             .drawWithCache {
                                 val gradient = Brush.verticalGradient(
                                     colorStops = arrayOf(

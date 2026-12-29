@@ -28,6 +28,30 @@ internal object LaunchAnimationGpu {
     @Volatile
     private var surfaceSupported: Boolean? = null
 
+    @Volatile
+    private var rendererQueried: Boolean = false
+
+    @Volatile
+    private var cachedGpuRenderer: String? = null
+
+    internal fun isUtgardRenderer(renderer: String?): Boolean =
+        renderer != null && UtgardRenderer.containsMatchIn(renderer)
+
+    internal fun cachedRenderer(): String? {
+        if (rendererQueried) return cachedGpuRenderer
+        return synchronized(this) {
+            if (rendererQueried) return@synchronized cachedGpuRenderer
+            val probed = try {
+                renderer()
+            } catch (_: Throwable) {
+                null
+            }
+            cachedGpuRenderer = probed
+            rendererQueried = true
+            probed
+        }
+    }
+
     fun surfaceSupported(context: Context): Boolean = surfaceSupported ?: run {
         val preferences = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
         if (preferences.getBoolean(KEY_SURFACE_STARTED, false)) {
@@ -41,8 +65,8 @@ internal object LaunchAnimationGpu {
             Log.i(TAG, "sdk=${Build.VERSION.SDK_INT} surface=false")
             false
         } else {
-            val renderer = renderer()
-            (renderer != null && !UtgardRenderer.containsMatchIn(renderer)).also {
+            val renderer = cachedRenderer()
+            (renderer != null && !isUtgardRenderer(renderer)).also {
                 Log.i(TAG, "renderer=$renderer surface=$it")
             }
         }

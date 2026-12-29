@@ -1,11 +1,18 @@
 package com.nuvio.tv.data.local
 
 import android.content.Context
+import com.google.gson.Gson
 import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.domain.model.PosterShape
 import com.nuvio.tv.domain.model.SavedLibraryItem
 import io.mockk.every
 import io.mockk.mockk
+import java.util.concurrent.Callable
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -15,6 +22,7 @@ import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -258,4 +266,206 @@ class LibraryPreferencesImportTest {
             assertEquals("Long overview", localAfter.description)
             assertEquals("https://img/bg.jpg", localAfter.background)
         }
+
+    @Test
+    fun `single-flight decode lock prevents parallel Gson decode storms across concurrent observers`() = runBlocking {
+        val context = mockk<Context>(relaxed = true) {
+            every { applicationContext } returns this
+            every { filesDir } returns folder.root
+        }
+        val factory = ProfileDataStoreFactory(context)
+        val profileManager = mockk<ProfileManager>(relaxed = true) {
+            every { activeProfileId } returns MutableStateFlow(1)
+        }
+        val gson = Gson()
+        val decodeCalls = AtomicInteger(0)
+        val prefs = LibraryPreferences(
+            factory = factory,
+            profileManager = profileManager,
+            gson = gson,
+            decodeJson = { raw, type ->
+                decodeCalls.incrementAndGet()
+                Thread.sleep(5)
+                gson.fromJson(raw, type)
+            }
+        )
+        val executor = Executors.newFixedThreadPool(8)
+        try {
+            val seedItems = (1..10).map { idx -> saved("tt_sf_$idx", "movie", "Movie $idx", addedAt = idx.toLong()) }
+            prefs.importItems(seedItems, replace = false, profileId = 2)
+            prefs.clearDecodeCache()
+            decodeCalls.set(0)
+
+            val ready = CountDownLatch(8)
+            val start = CountDownLatch(1)
+            val futures = (1..8).map {
+                executor.submit(Callable {
+                    ready.countDown()
+                    start.await(5, TimeUnit.SECONDS)
+                    runBlocking { prefs.observeItems(2).first() }
+                })
+            }
+            assertTrue(ready.await(5, TimeUnit.SECONDS))
+            start.countDown()
+
+            val results = futures.map { it.get(15, TimeUnit.SECONDS) }
+            val firstList = results.first()
+            assertEquals(10, firstList.size)
+            results.forEach { assertSame("All concurrent observers must share the single decoded list", firstList, it) }
+            // Only 1 thread should have decoded the 10 items + 10 pending upsert keys (20 total, NOT 8 * 20).
+            assertEquals(20, decodeCalls.get())
+        } finally {
+            executor.shutdownNow()
+            factory.clearProfile(1)
+            factory.clearProfile(2)
+        }
+    }
+
+    @Test
+    fun `persisted compaction flag skips full-library Gson scan after first run and resets on replace import`() = runBlocking {
+        val context = mockk<Context>(relaxed = true) {
+            every { applicationContext } returns this
+            every { filesDir } returns folder.root
+        }
+        val factory = ProfileDataStoreFactory(context)
+        val profileManager = mockk<ProfileManager>(relaxed = true) {
+            every { activeProfileId } returns MutableStateFlow(1)
+        }
+        val gson = Gson()
+        val decodeCalls = AtomicInteger(0)
+        val prefs = LibraryPreferences(
+            factory = factory,
+            profileManager = profileManager,
+            gson = gson,
+            decodeJson = { raw, type ->
+                decodeCalls.incrementAndGet()
+                gson.fromJson(raw, type)
+            }
+        )
+        try {
+            val bloated = SavedLibraryItem(
+                id = "srv1:c1:m1",
+                type = "movie",
+                name = "SMB Film",
+                poster = null,
+                posterShape = PosterShape.POSTER,
+                background = "https://bg/1.jpg",
+                description = "Long overview",
+                releaseInfo = "2024",
+                imdbRating = 8.0f,
+                genres = emptyList(),
+                addonBaseUrl = "nuvio-server://c1",
+                addedAt = 1L
+            )
+            prefs.importItems(listOf(bloated), replace = false, profileId = 2)
+
+            decodeCalls.set(0)
+            assertEquals(1, prefs.compactBloatedServerItems(profileId = 2))
+            assertTrue("First compaction should inspect items", decodeCalls.get() > 0)
+
+            // Subsequent call must short-circuit in O(1) with ZERO Gson decodes.
+            decodeCalls.set(0)
+            assertEquals(0, prefs.compactBloatedServerItems(profileId = 2))
+            assertEquals("Compaction flag must skip Gson scan on subsequent syncs", 0, decodeCalls.get())
+
+            // Restoring a backup via replace=true must clear the flag so bloated items are compacted again.
+            prefs.importItems(listOf(bloated), replace = true, profileId = 2)
+            decodeCalls.set(0)
+            assertEquals(1, prefs.compactBloatedServerItems(profileId = 2))
+            assertTrue(decodeCalls.get() > 0)
+
+            // Merging a bloated server item via replace=false must also clear the flag so it gets compacted.
+            val bloatedMerged = SavedLibraryItem(
+                id = "srv1:c1:m2",
+                type = "movie",
+                name = "Bloated Merged Movie",
+                poster = "https://img/p2.jpg",
+                posterShape = PosterShape.POSTER,
+                background = "https://img/bg2.jpg",
+                description = "Another bloated overview",
+                releaseInfo = "2024",
+                imdbRating = 7.9f,
+                genres = listOf("Drama"),
+                addonBaseUrl = "server://c1",
+                addedAt = 2L
+            )
+            prefs.importItems(listOf(bloatedMerged), replace = false, profileId = 2)
+            decodeCalls.set(0)
+            assertEquals(1, prefs.compactBloatedServerItems(profileId = 2))
+            assertTrue(decodeCalls.get() > 0)
+        } finally {
+            factory.clearProfile(1)
+            factory.clearProfile(2)
+        }
+    }
+
+    @Test
+    fun `OutOfMemoryError during Gson decode propagates instead of silently truncating saved library`() = runBlocking {
+        val context = mockk<Context>(relaxed = true) {
+            every { applicationContext } returns this
+            every { filesDir } returns folder.root
+        }
+        val factory = ProfileDataStoreFactory(context)
+        val profileManager = mockk<ProfileManager>(relaxed = true) {
+            every { activeProfileId } returns MutableStateFlow(1)
+        }
+        val gson = Gson()
+        val failWithOom = AtomicBoolean(false)
+        val seenCount = AtomicInteger(0)
+        val prefs = LibraryPreferences(
+            factory = factory,
+            profileManager = profileManager,
+            gson = gson,
+            decodeJson = { raw, type ->
+                if (failWithOom.get() && seenCount.incrementAndGet() >= 2) {
+                    throw OutOfMemoryError("Simulated OOM mid-library decode")
+                }
+                gson.fromJson(raw, type)
+            }
+        )
+        try {
+            prefs.importItems(
+                listOf(
+                    saved("tt01", "movie", "Film 1", addedAt = 1L),
+                    saved("tt02", "movie", "Film 2", addedAt = 2L),
+                    saved("tt03", "movie", "Film 3", addedAt = 3L),
+                ),
+                replace = false,
+                profileId = 2
+            )
+
+            failWithOom.set(true)
+            seenCount.set(0)
+            try {
+                prefs.addItem(saved("tt04", "movie", "Film 4", addedAt = 4L), profileId = 2)
+                fail("Expected OutOfMemoryError to propagate out of addItem")
+            } catch (_: OutOfMemoryError) {
+                // Expected
+            }
+
+            seenCount.set(0)
+            try {
+                prefs.compactBloatedServerItems(profileId = 2)
+                fail("Expected OutOfMemoryError to propagate out of compactBloatedServerItems")
+            } catch (_: OutOfMemoryError) {
+                // Expected
+            }
+
+            seenCount.set(0)
+            try {
+                prefs.importItems(listOf(saved("tt05", "movie", "Film 5")), replace = false, profileId = 2)
+                fail("Expected OutOfMemoryError to propagate out of importItems")
+            } catch (_: OutOfMemoryError) {
+                // Expected
+            }
+
+            // Disable simulated OOM and verify ZERO saved items were lost or truncated!
+            failWithOom.set(false)
+            val intact = prefs.getAllItems(profileId = 2)
+            assertEquals(setOf("tt01", "tt02", "tt03"), intact.map { it.id }.toSet())
+        } finally {
+            factory.clearProfile(1)
+            factory.clearProfile(2)
+        }
+    }
 }

@@ -112,6 +112,14 @@ class MediaServersViewModel @Inject constructor(
         }
     }
 
+    fun ensureSmbSummaryLoaded(connectionId: String) {
+        if (_smbSummaries.value.containsKey(connectionId)) return
+        val smb = smbProvider ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { smb.indexSummary(connectionId) }
+        }
+    }
+
     fun toggleFavoriteBrowseFolder(
         connectionId: String,
         libraryId: String,
@@ -264,7 +272,7 @@ class MediaServersViewModel @Inject constructor(
             ServerRefreshOperation.RESCAN_INCREMENTAL
         }
         userRequestedStop.set(false)
-        AppMemoryPressure.trimNow(aggressive = false)
+        AppMemoryPressure.trimNow(aggressive = false, excludeConnectionId = connectionId)
         rescanJob = viewModelScope.launch {
             try {
                 val summary = smb.reindex(

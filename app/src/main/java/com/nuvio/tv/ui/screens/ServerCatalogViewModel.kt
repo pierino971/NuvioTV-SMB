@@ -3,6 +3,7 @@ package com.nuvio.tv.ui.screens
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.nuvio.tv.core.diagnostics.AppDiagnostics
 import com.nuvio.tv.data.mediaserver.ServerCatalog
 import com.nuvio.tv.data.mediaserver.ServerItemRef
 import com.nuvio.tv.domain.model.CatalogRow
@@ -62,6 +63,13 @@ class ServerCatalogViewModel @Inject constructor(
         } catch (error: CancellationException) {
             throw error
         } catch (_: Exception) {
+            null
+        } catch (oom: OutOfMemoryError) {
+            AppDiagnostics.recordError(
+                "ServerCatalogViewModel",
+                "Out of memory loading server catalog ${catalogId ?: collection?.itemId ?: "unknown"}",
+                oom
+            )
             null
         }
 }

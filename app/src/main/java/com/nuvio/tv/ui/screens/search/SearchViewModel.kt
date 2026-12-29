@@ -30,6 +30,7 @@ import com.nuvio.tv.domain.model.PosterShape
 import com.nuvio.tv.domain.model.enabledAddons
 import com.nuvio.tv.domain.model.PLACEHOLDER_IMAGE_URL
 import com.nuvio.tv.domain.repository.CatalogRepository
+import com.nuvio.tv.ui.util.FocusMetaPrefetcher
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
@@ -203,8 +204,11 @@ class SearchViewModel @Inject constructor(
         viewModelScope.launch { loadDiscoverCatalogs() }
     }
 
-    private val metaPrefetchedIds: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
-    private var metaPrefetchJob: Job? = null
+    private val metaPrefetcher = FocusMetaPrefetcher(
+        metaRepository = metaRepository,
+        watchProgressRepository = watchProgressRepository,
+        diagnosticsTag = "SearchViewModel"
+    )
 
     /**
      * Prefetch meta from addons in background when an item receives focus.
@@ -212,16 +216,7 @@ class SearchViewModel @Inject constructor(
      * Debounced to avoid flooding the network during rapid scrolling.
      */
     fun prefetchMetaOnFocus(id: String, type: String) {
-        if (id.isBlank() || id in metaPrefetchedIds) return
-        metaPrefetchJob?.cancel()
-        metaPrefetchJob = viewModelScope.launch {
-            delay(150)
-            if (id in metaPrefetchedIds) return@launch
-            metaPrefetchedIds.add(id)
-            metaRepository.getMetaFromAllAddons(type = type, id = id)
-                .first { it !is com.nuvio.tv.core.network.NetworkResult.Loading }
-            watchProgressRepository.getAllEpisodeProgress(id.substringBefore(":")).first()
-        }
+        metaPrefetcher.prefetchOnFocus(viewModelScope, id, type)
     }
 
     /**

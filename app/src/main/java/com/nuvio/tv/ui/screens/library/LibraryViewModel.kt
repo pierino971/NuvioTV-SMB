@@ -51,6 +51,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import com.nuvio.tv.R
+import com.nuvio.tv.ui.util.FocusMetaPrefetcher
 import java.util.Locale
 import javax.inject.Inject
 
@@ -234,8 +235,11 @@ class LibraryViewModel @Inject constructor(
         }
     }
 
-    private val metaPrefetchedIds: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
-    private var metaPrefetchJob: Job? = null
+    private val metaPrefetcher = FocusMetaPrefetcher(
+        metaRepository = metaRepository,
+        watchProgressRepository = watchProgressRepository,
+        diagnosticsTag = "LibraryViewModel"
+    )
 
     /**
      * Prefetch meta from addons in background when an item receives focus.
@@ -243,17 +247,10 @@ class LibraryViewModel @Inject constructor(
      * Debounced to avoid flooding the network during rapid scrolling.
      */
     fun prefetchMetaOnFocus(id: String, type: String) {
-        if (id.isBlank() || id in metaPrefetchedIds) return
-        metaPrefetchJob?.cancel()
-        metaPrefetchJob = viewModelScope.launch {
-            delay(150)
-            if (id in metaPrefetchedIds) return@launch
-            metaPrefetchedIds.add(id)
-            metaRepository.getMetaFromAllAddons(type = type, id = id)
-                .first { it !is com.nuvio.tv.core.network.NetworkResult.Loading }
-            watchProgressRepository.getAllEpisodeProgress(id.substringBefore(":")).first()
-        }
+        metaPrefetcher.prefetchOnFocus(viewModelScope, id, type)
     }
+
+    internal fun prefetchedMetaCountForTest(): Int = metaPrefetcher.trackedCountForTest()
 
     fun getCachedBackdrop(id: String, type: String): String? {
         return metaRepository.getCachedMeta(type, id)?.backdropUrl

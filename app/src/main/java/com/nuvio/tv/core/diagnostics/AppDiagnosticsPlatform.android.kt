@@ -1,11 +1,13 @@
 package com.nuvio.tv.core.diagnostics
 
 import android.app.ActivityManager
+import android.app.ApplicationExitInfo
 import android.content.Context
 import android.os.Build
 import com.nuvio.tv.data.backup.BackupFilePlatform
 import com.nuvio.tv.data.backup.BackupFileResult
 import java.io.File
+import java.io.FileOutputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -13,7 +15,26 @@ internal object AppDiagnosticsPlatform {
     private val lock = Any()
     private var appContext: Context? = null
     private var rootDir: File? = null
-    private var handlerInstalled = false
+    private var installedHandler: ManagedUncaughtHandler? = null
+
+    private class ManagedUncaughtHandler(
+        val previous: Thread.UncaughtExceptionHandler?,
+        private val onUncaught: (threadName: String, throwable: Throwable) -> Unit
+    ) : Thread.UncaughtExceptionHandler {
+        @Volatile
+        var active: Boolean = true
+
+        override fun uncaughtException(thread: Thread, throwable: Throwable) {
+            if (active) {
+                try {
+                    onUncaught(thread.name, throwable)
+                } catch (_: Throwable) {
+                    // Never mask original crash
+                }
+            }
+            previous?.uncaughtException(thread, throwable)
+        }
+    }
 
     fun initialize(context: Context) {
         synchronized(lock) {
@@ -34,23 +55,100 @@ internal object AppDiagnosticsPlatform {
         return File(dir, name)
     }
 
+    private fun writeFileAtomicallySynced(file: File, content: String): Boolean {
+        val bytes = try {
+            content.toByteArray(Charsets.UTF_8)
+        } catch (_: Throwable) {
+            return false
+        }
+        return try {
+            file.parentFile?.mkdirs()
+            val temp = File(file.parentFile, "${file.name}.tmp")
+            try {
+                FileOutputStream(temp).use { fos ->
+                    fos.write(bytes)
+                    fos.flush()
+                    try {
+                        fos.fd.sync()
+                    } catch (_: Throwable) {
+                        // Best-effort fsync
+                    }
+                }
+                if (temp.renameTo(file)) {
+                    return true
+                }
+                // Fallback for filesystems where rename over existing file fails.
+                if (file.exists()) {
+                    try {
+                        file.delete()
+                    } catch (_: Throwable) {
+                        // Ignore delete failure and try direct write below
+                    }
+                }
+                if (temp.renameTo(file)) {
+                    return true
+                }
+                FileOutputStream(file).use { fos ->
+                    fos.write(bytes)
+                    fos.flush()
+                    try {
+                        fos.fd.sync()
+                    } catch (_: Throwable) {
+                        // Best-effort fsync
+                    }
+                }
+                try {
+                    temp.delete()
+                } catch (_: Throwable) {
+                    // Ignore cleanup failure
+                }
+                true
+            } catch (_: Throwable) {
+                try {
+                    temp.delete()
+                } catch (_: Throwable) {
+                    // Ignore cleanup failure
+                }
+                false
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     fun readLastCrash(): String? = synchronized(lock) {
         val file = diagFile("last_crash.txt") ?: return@synchronized null
         if (!file.isFile) return@synchronized null
         runCatching { file.readText(Charsets.UTF_8) }.getOrNull()
     }
 
-    fun writeLastCrash(content: String?) {
+    fun writeLastCrash(content: String?): Boolean {
         synchronized(lock) {
-            val file = diagFile("last_crash.txt") ?: return
+            val file = diagFile("last_crash.txt") ?: return false
             if (content == null) {
                 runCatching { file.delete() }
-                return
+                runCatching { File(file.parentFile, "${file.name}.tmp").delete() }
+                return true
             }
-            runCatching {
-                file.parentFile?.mkdirs()
-                file.writeText(content, Charsets.UTF_8)
+            return writeFileAtomicallySynced(file, content)
+        }
+    }
+
+    fun readSessionState(): String? = synchronized(lock) {
+        val file = diagFile("session_state.txt") ?: return@synchronized null
+        if (!file.isFile) return@synchronized null
+        runCatching { file.readText(Charsets.UTF_8) }.getOrNull()
+    }
+
+    fun writeSessionState(content: String?): Boolean {
+        synchronized(lock) {
+            val file = diagFile("session_state.txt") ?: return false
+            if (content == null) {
+                runCatching { file.delete() }
+                runCatching { File(file.parentFile, "${file.name}.tmp").delete() }
+                return true
             }
+            return writeFileAtomicallySynced(file, content)
         }
     }
 
@@ -65,12 +163,10 @@ internal object AppDiagnosticsPlatform {
             val file = diagFile("crash_ack.txt") ?: return
             if (marker == null) {
                 runCatching { file.delete() }
+                runCatching { File(file.parentFile, "${file.name}.tmp").delete() }
                 return
             }
-            runCatching {
-                file.parentFile?.mkdirs()
-                file.writeText(marker, Charsets.UTF_8)
-            }
+            writeFileAtomicallySynced(file, marker)
         }
     }
 
@@ -85,15 +181,17 @@ internal object AppDiagnosticsPlatform {
             val file = diagFile("error_log.txt") ?: return
             runCatching {
                 file.parentFile?.mkdirs()
-                val existing = if (file.isFile && file.length() > maxBytes) {
-                    val bytes = file.readBytes()
-                    val keep = maxBytes / 2
-                    val start = (bytes.size - keep).coerceAtLeast(0)
-                    bytes.copyOfRange(start, bytes.size).decodeToString()
-                } else if (file.isFile) {
-                    file.readText(Charsets.UTF_8)
-                } else {
-                    ""
+                val fileLen = if (file.isFile) file.length() else 0L
+                val existing = when {
+                    !file.isFile -> ""
+                    fileLen > maxBytes * 4L -> ""
+                    fileLen > maxBytes -> {
+                        val bytes = file.readBytes()
+                        val keep = maxBytes / 2
+                        val start = (bytes.size - keep).coerceAtLeast(0)
+                        bytes.copyOfRange(start, bytes.size).decodeToString()
+                    }
+                    else -> file.readText(Charsets.UTF_8)
                 }
                 val combined = existing + entryText
                 val trimmed = if (combined.length > maxBytes) {
@@ -132,20 +230,52 @@ internal object AppDiagnosticsPlatform {
     fun platformSummary(): String =
         "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}), ${Build.MANUFACTURER} ${Build.MODEL}"
 
+    fun historicalExitSummary(): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        return runCatching {
+            val ctx = synchronized(lock) { appContext } ?: return@runCatching null
+            val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return@runCatching null
+            val exit = am.getHistoricalProcessExitReasons(null, 0, 1).firstOrNull() ?: return@runCatching null
+            val reasonName = when (exit.reason) {
+                ApplicationExitInfo.REASON_CRASH -> "CRASH"
+                ApplicationExitInfo.REASON_CRASH_NATIVE -> "CRASH_NATIVE"
+                ApplicationExitInfo.REASON_ANR -> "ANR"
+                ApplicationExitInfo.REASON_LOW_MEMORY -> "LOW_MEMORY"
+                ApplicationExitInfo.REASON_SIGNALED -> "SIGNALED"
+                ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "EXCESSIVE_RESOURCE_USAGE"
+                ApplicationExitInfo.REASON_USER_REQUESTED -> "USER_REQUESTED"
+                ApplicationExitInfo.REASON_EXIT_SELF -> "EXIT_SELF"
+                else -> "REASON_${exit.reason}"
+            }
+            val desc = exit.description?.trim()?.take(180).orEmpty()
+            if (desc.isNotEmpty()) {
+                "$reasonName (status=${exit.status}, $desc)"
+            } else {
+                "$reasonName (status=${exit.status})"
+            }
+        }.getOrNull()
+    }
+
     fun installUncaughtHandler(onUncaught: (threadName: String, throwable: Throwable) -> Unit) {
         synchronized(lock) {
-            if (handlerInstalled) return
-            handlerInstalled = true
-            val previous = Thread.getDefaultUncaughtExceptionHandler()
-            Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
-                try {
-                    onUncaught(thread.name, throwable)
-                } catch (_: Throwable) {
-                    // Never mask original crash
-                } finally {
-                    previous?.uncaughtException(thread, throwable)
-                }
+            val current = Thread.getDefaultUncaughtExceptionHandler()
+            val existing = installedHandler
+            if (existing != null && current === existing && existing.active) return
+            existing?.active = false
+            val next = ManagedUncaughtHandler(previous = current, onUncaught = onUncaught)
+            installedHandler = next
+            Thread.setDefaultUncaughtExceptionHandler(next)
+        }
+    }
+
+    internal fun resetUncaughtHandlerForTest() {
+        synchronized(lock) {
+            val existing = installedHandler
+            existing?.active = false
+            if (existing != null && Thread.getDefaultUncaughtExceptionHandler() === existing) {
+                Thread.setDefaultUncaughtExceptionHandler(existing.previous)
             }
+            installedHandler = null
         }
     }
 

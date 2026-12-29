@@ -84,6 +84,7 @@ object SentryInitializer {
             scope.setTag("app.version_name", BuildConfig.VERSION_NAME)
             scope.setTag("app.version_code", BuildConfig.VERSION_CODE.toString())
         }
+        AppDiagnostics.ensureUncaughtHandlerFirst()
         active = true
     }
 

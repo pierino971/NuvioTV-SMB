@@ -1189,6 +1189,7 @@ open class MainActivity : ComponentActivity() {
                         val holder = PerformanceMetricsState.getHolderForHierarchy(view)
                         if (currentRoute != null) {
                             holder.state?.putState("Screen", currentRoute)
+                            AppDiagnostics.recordBreadcrumb("screen:$currentRoute")
                         }
                     }
 

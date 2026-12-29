@@ -30,17 +30,29 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import java.lang.ref.SoftReference
+import java.lang.ref.WeakReference
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
 
 @Singleton
 @OptIn(ExperimentalCoroutinesApi::class)
-class LibraryPreferences @Inject constructor(
+class LibraryPreferences internal constructor(
     private val factory: ProfileDataStoreFactory,
-    private val profileManager: ProfileManager
+    private val profileManager: ProfileManager,
+    private val gson: Gson,
+    private val decodeJson: (String, Class<*>) -> Any? = { raw, type -> gson.fromJson(raw, type) }
 ) : LibrarySyncLocalStore {
-    private val gson = Gson()
+    @Inject
+    constructor(
+        factory: ProfileDataStoreFactory,
+        profileManager: ProfileManager
+    ) : this(
+        factory = factory,
+        profileManager = profileManager,
+        gson = Gson()
+    )
+
     private val libraryItemsKey = stringSetPreferencesKey("library_items")
     private val sortOptionKey = stringPreferencesKey("library_sort_option")
     private val lastSelectedListKey = stringPreferencesKey("library_last_selected_list")
@@ -51,7 +63,13 @@ class LibraryPreferences @Inject constructor(
     private val pendingDeleteKeysKey = stringSetPreferencesKey("library_pending_deletes")
     private val mutationRevisionKey = longPreferencesKey("library_mutation_revision")
     private val snapshotVersionKey = intPreferencesKey("library_snapshot_version")
+    private val serverItemsCompactedKey = booleanPreferencesKey("library_server_items_compacted_v1")
     private val decodedItemsCache = ConcurrentHashMap<Int, DecodedItemsCacheEntry>()
+    private val decodeProfileLocks = ConcurrentHashMap<Int, Any>()
+
+    init {
+        lastInstanceRef = WeakReference(this)
+    }
 
     private class DecodedItemsCacheEntry(
         val rawItems: Set<String>,
@@ -74,39 +92,61 @@ class LibraryPreferences @Inject constructor(
         decodedItemsCache.clear()
     }
 
+    private fun decodeLockFor(profileId: Int): Any {
+        decodeProfileLocks[profileId]?.let { return it }
+        val candidate = Any()
+        return decodeProfileLocks.putIfAbsent(profileId, candidate) ?: candidate
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun <T> decodeJsonOrNull(raw: String, type: Class<T>): T? = try {
+        decodeJson(raw, type) as? T
+    } catch (_: Exception) {
+        // Only skip malformed/corrupt JSON entries; NEVER swallow OutOfMemoryError / Error
+        // so OOM can never silently drop saved items and persist a truncated library.
+        null
+    }
+
     private fun decodeSanitizedItems(
         profileId: Int,
         rawItems: Set<String>,
         rawUpserts: Set<String>,
         rawDeletes: Set<String>,
     ): List<SavedLibraryItem> {
-        val cached = decodedItemsCache[profileId]
-        if (cached != null) {
+        decodedItemsCache[profileId]?.let { cached ->
             val cachedItems = cached.itemsRef.get()
             if (cachedItems != null && cached.matches(rawItems, rawUpserts, rawDeletes)) {
                 return cachedItems
             }
         }
-        val decoded = LibrarySyncReducer.sanitize(
-            LibrarySyncState(
-                items = rawItems.mapNotNull { value ->
-                    runCatching { gson.fromJson(value, SavedLibraryItem::class.java) }.getOrNull()
-                },
-                pendingUpsertKeys = rawUpserts.mapNotNull { value ->
-                    runCatching { gson.fromJson(value, LibrarySyncKey::class.java) }.getOrNull()
-                },
-                pendingDeleteKeys = rawDeletes.mapNotNull { value ->
-                    runCatching { gson.fromJson(value, LibrarySyncKey::class.java) }.getOrNull()
+        return synchronized(decodeLockFor(profileId)) {
+            decodedItemsCache[profileId]?.let { cached ->
+                val cachedItems = cached.itemsRef.get()
+                if (cachedItems != null && cached.matches(rawItems, rawUpserts, rawDeletes)) {
+                    return@synchronized cachedItems
                 }
+            }
+            val decoded = LibrarySyncReducer.sanitize(
+                LibrarySyncState(
+                    items = rawItems.mapNotNull { value ->
+                        decodeJsonOrNull(value, SavedLibraryItem::class.java)
+                    },
+                    pendingUpsertKeys = rawUpserts.mapNotNull { value ->
+                        decodeJsonOrNull(value, LibrarySyncKey::class.java)
+                    },
+                    pendingDeleteKeys = rawDeletes.mapNotNull { value ->
+                        decodeJsonOrNull(value, LibrarySyncKey::class.java)
+                    }
+                )
+            ).items
+            decodedItemsCache[profileId] = DecodedItemsCacheEntry(
+                rawItems = rawItems,
+                rawUpserts = rawUpserts,
+                rawDeletes = rawDeletes,
+                itemsRef = SoftReference(decoded),
             )
-        ).items
-        decodedItemsCache[profileId] = DecodedItemsCacheEntry(
-            rawItems = rawItems,
-            rawUpserts = rawUpserts,
-            rawDeletes = rawDeletes,
-            itemsRef = SoftReference(decoded),
-        )
-        return decoded
+            decoded
+        }
     }
 
     private fun store(profileId: Int = profileManager.activeProfileId.value) =
@@ -220,14 +260,24 @@ class LibraryPreferences @Inject constructor(
     suspend fun compactBloatedServerItems(
         profileId: Int = profileManager.activeProfileId.value
     ): Int {
+        if (store(profileId).data.first()[serverItemsCompactedKey] == true) {
+            return 0
+        }
         var compacted = 0
         store(profileId).edit { preferences ->
+            if (preferences[serverItemsCompactedKey] == true) {
+                compacted = 0
+                return@edit
+            }
             compacted = 0
             val rawItems = preferences[libraryItemsKey].orEmpty()
-            if (rawItems.isEmpty()) return@edit
+            if (rawItems.isEmpty()) {
+                preferences[serverItemsCompactedKey] = true
+                return@edit
+            }
             val nextRawItems = HashSet<String>(rawItems.size)
             for (raw in rawItems) {
-                val parsed = runCatching { gson.fromJson(raw, SavedLibraryItem::class.java) }.getOrNull()
+                val parsed = decodeJsonOrNull(raw, SavedLibraryItem::class.java)
                 if (parsed != null &&
                     ServerItemRef.isServerId(parsed.id) &&
                     (parsed.description != null || parsed.background != null)
@@ -242,6 +292,7 @@ class LibraryPreferences @Inject constructor(
                 preferences[libraryItemsKey] = nextRawItems
                 decodedItemsCache.remove(profileId)
             }
+            preferences[serverItemsCompactedKey] = true
         }
         return compacted
     }
@@ -264,7 +315,7 @@ class LibraryPreferences @Inject constructor(
                     val existingIdentities = HashSet<String>(rawItems.size + items.size)
                     var canUseFastPath = true
                     for (raw in rawItems) {
-                        val parsed = runCatching { gson.fromJson(raw, SavedLibraryItem::class.java) }.getOrNull()
+                        val parsed = decodeJsonOrNull(raw, SavedLibraryItem::class.java)
                         if (parsed == null || parsed.id.isBlank() || parsed.type.isBlank()) {
                             canUseFastPath = false
                             break
@@ -276,7 +327,7 @@ class LibraryPreferences @Inject constructor(
                     }
                     if (canUseFastPath && rawUpserts.isNotEmpty()) {
                         for (raw in rawUpserts) {
-                            val parsedKey = runCatching { gson.fromJson(raw, LibrarySyncKey::class.java) }.getOrNull()
+                            val parsedKey = decodeJsonOrNull(raw, LibrarySyncKey::class.java)
                             if (parsedKey == null || parsedKey.contentId.isBlank() || parsedKey.contentType.isBlank()) {
                                 canUseFastPath = false
                                 break
@@ -322,6 +373,9 @@ class LibraryPreferences @Inject constructor(
                             nextRawUpserts?.let { preferences[pendingUpsertKeysKey] = it }
                             preferences[deltaCursorKey] = (preferences[deltaCursorKey] ?: 0L).coerceAtLeast(0L)
                             preferences[mutationRevisionKey] = (preferences[mutationRevisionKey] ?: 0L).coerceAtLeast(0L) + 1L
+                            if (itemsToAdd.any { ServerItemRef.isServerId(it.id) && (it.description != null || it.background != null) }) {
+                                preferences.remove(serverItemsCompactedKey)
+                            }
                             decodedItemsCache.remove(profileId)
                         }
                         return@edit
@@ -358,6 +412,9 @@ class LibraryPreferences @Inject constructor(
             }
             if (state != initialState) {
                 preferences.writeLibrarySyncState(state, profileId)
+            }
+            if (replace || itemsToAdd.any { ServerItemRef.isServerId(it.id) && (it.description != null || it.background != null) }) {
+                preferences.remove(serverItemsCompactedKey)
             }
         }
         return added
@@ -590,11 +647,18 @@ class LibraryPreferences @Inject constructor(
         type: Class<T>
     ): List<T> {
         return this[key].orEmpty().mapNotNull { value ->
-            runCatching { gson.fromJson(value, type) }.getOrNull()
+            decodeJsonOrNull(value, type)
         }
     }
 
-    private companion object {
-        const val FEATURE = "library_preferences"
+    internal companion object {
+        private const val FEATURE = "library_preferences"
+
+        @Volatile
+        private var lastInstanceRef: WeakReference<LibraryPreferences>? = null
+
+        internal fun clearDecodeCacheIfInitialized() {
+            lastInstanceRef?.get()?.clearDecodeCache()
+        }
     }
 }

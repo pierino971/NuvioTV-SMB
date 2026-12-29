@@ -19,6 +19,7 @@ import com.nuvio.tv.domain.model.LibraryListPrivacy
 import com.nuvio.tv.domain.model.LibraryListTab
 import com.nuvio.tv.domain.model.LibrarySourceMode
 import com.nuvio.tv.domain.repository.LibraryRepository
+import com.nuvio.tv.domain.repository.MetaRepository
 import com.nuvio.tv.domain.repository.WatchProgressRepository
 import io.mockk.every
 import io.mockk.coEvery
@@ -26,7 +27,11 @@ import io.mockk.mockk
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
 
-internal class LibraryViewModelTestFixture(sorter: TrackingLibrarySorter? = null) {
+internal class LibraryViewModelTestFixture(
+    sorter: TrackingLibrarySorter? = null,
+    val metaRepository: MetaRepository = mockk(),
+    watchProgressRepositoryFactory: ((MutableStateFlow<Set<String>>) -> WatchProgressRepository)? = null
+) {
     val profile = MutableStateFlow(1)
     val source = MutableStateFlow(LibrarySourceMode.MDBLIST)
     val authenticated = MutableStateFlow(true)
@@ -37,6 +42,8 @@ internal class LibraryViewModelTestFixture(sorter: TrackingLibrarySorter? = null
     val persistedSort = MutableStateFlow<String?>(null)
     val watchedMovies = MutableStateFlow<Set<String>>(emptySet())
     val watchedSeries = MutableStateFlow<Set<String>>(emptySet())
+    val watchProgressRepository: WatchProgressRepository = watchProgressRepositoryFactory?.invoke(watchedMovies)
+        ?: mockk { every { observeWatchedMovieIds() } returns watchedMovies }
     val repository = mockk<LibraryRepository>(relaxed = true) {
         every { sourceMode } returns source
         every { isSyncing } returns flowOf(false)
@@ -54,7 +61,7 @@ internal class LibraryViewModelTestFixture(sorter: TrackingLibrarySorter? = null
     }
     val viewModel = LibraryViewModel(
         libraryRepository = repository, cloudLibraryRepository = mockk(relaxed = true), cloudPlaybackSessionStore = mockk(),
-        externalPlaybackTracker = mockk(), playerSettingsDataStore = mockk(), metaRepository = mockk(),
+        externalPlaybackTracker = mockk(), playerSettingsDataStore = mockk(), metaRepository = metaRepository,
         debridSettingsDataStore = mockk<DebridSettingsDataStore> { every { settings } returns flowOf(DebridSettings(cloudLibraryEnabled = false)) },
         layoutPreferenceDataStore = mockk<LayoutPreferenceDataStore> {
             every { posterCardWidthDp } returns flowOf(126)
@@ -70,7 +77,7 @@ internal class LibraryViewModelTestFixture(sorter: TrackingLibrarySorter? = null
         },
         authManager = mockk<AuthManager> { every { authState } returns MutableStateFlow(AuthState.SignedOut) },
         trackingProviderRegistry = TrackingLibraryProviderRegistry(setOf(provider)),
-        watchProgressRepository = mockk<WatchProgressRepository> { every { observeWatchedMovieIds() } returns watchedMovies },
+        watchProgressRepository = watchProgressRepository,
         watchedSeriesStateHolder = mockk<WatchedSeriesStateHolder> { every { fullyWatchedSeriesIds } returns watchedSeries },
         profileManager = mockk<ProfileManager> { every { activeProfileId } returns profile },
         posterOptions = mockk(relaxed = true), context = mockk(relaxed = true)

@@ -22,9 +22,10 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 internal const val SERVER_AUTO_SAVE_BATCH_SIZE = 2000
+internal const val SERVER_AUTO_SAVE_CONSTRAINED_BATCH_SIZE = 1500
 
 internal fun defaultAutoSaveBatchSize(): Int =
-    if (AppMemoryPressure.isConstrainedHeap()) 500 else SERVER_AUTO_SAVE_BATCH_SIZE
+    if (AppMemoryPressure.isConstrainedHeap()) SERVER_AUTO_SAVE_CONSTRAINED_BATCH_SIZE else SERVER_AUTO_SAVE_BATCH_SIZE
 
 internal fun MetaPreview.toServerSavedLibraryItem(addonBaseUrl: String): SavedLibraryItem? {
     val itemId = id.trim()
@@ -105,7 +106,7 @@ internal suspend fun syncServerLibraryItemsToSaved(
         } catch (error: Throwable) {
             onLibraryError(library, error)
         }
-        AppMemoryPressure.trimIfPressured()
+        AppMemoryPressure.trimIfPressured(excludeConnectionId = connection.id)
     }
 
     return totalAdded

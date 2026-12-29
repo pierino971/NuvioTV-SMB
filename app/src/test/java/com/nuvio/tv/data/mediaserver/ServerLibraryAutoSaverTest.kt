@@ -146,12 +146,50 @@ class ServerLibraryAutoSaverTest {
             AppMemoryPressure.heapProvider = {
                 AppMemoryPressure.HeapSnapshot(usedBytes = 100L * 1024 * 1024, maxBytes = 224L * 1024 * 1024)
             }
-            assertEquals(500, defaultAutoSaveBatchSize())
+            assertEquals(SERVER_AUTO_SAVE_CONSTRAINED_BATCH_SIZE, defaultAutoSaveBatchSize())
+            assertEquals(1500, defaultAutoSaveBatchSize())
 
             AppMemoryPressure.heapProvider = {
                 AppMemoryPressure.HeapSnapshot(usedBytes = 100L * 1024 * 1024, maxBytes = 512L * 1024 * 1024)
             }
             assertEquals(SERVER_AUTO_SAVE_BATCH_SIZE, defaultAutoSaveBatchSize())
+        } finally {
+            AppMemoryPressure.resetForTest()
+        }
+    }
+
+    @Test
+    fun `passes excludeConnectionId to AppMemoryPressure trimIfPressured between libraries`() = runBlocking {
+        try {
+            var now = 10_000L
+            val seenExcludeIds = mutableListOf<String?>()
+            AppMemoryPressure.nowMsProvider = { now }
+            AppMemoryPressure.apiLevelProvider = { 28 }
+            AppMemoryPressure.heapProvider = {
+                AppMemoryPressure.HeapSnapshot(usedBytes = 180L * 1024 * 1024, maxBytes = 224L * 1024 * 1024)
+            }
+            AppMemoryPressure.registerTrimHook("capture_exclude") { _, excludeId ->
+                seenExcludeIds += excludeId
+            }
+
+            val conn = connection(
+                libraries = listOf(
+                    ServerLibrary("movies", "Movies", ServerMediaKind.MOVIE),
+                    ServerLibrary("series", "Series", ServerMediaKind.SERIES)
+                )
+            )
+            syncServerLibraryItemsToSaved(
+                connection = conn,
+                isStillActive = { true },
+                loadFirstPage = { libId ->
+                    now += 5_000L
+                    row(libId, listOf(meta("srv1:c1:$libId")))
+                },
+                loadNextPage = { _, _ -> row("movies", emptyList()) },
+                importItems = { it.size }
+            )
+
+            assertEquals(listOf("c1", "c1"), seenExcludeIds)
         } finally {
             AppMemoryPressure.resetForTest()
         }

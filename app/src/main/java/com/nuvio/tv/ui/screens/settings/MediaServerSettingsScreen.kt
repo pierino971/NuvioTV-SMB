@@ -77,7 +77,12 @@ internal fun MediaServerSettingsContent(
     val provider = viewModel.provider(connection)
     val isSmb = connection.providerId == SmbProvider.ID
     val activeProgress = smbProgress[connection.id]
-    val summary = smbSummaries[connection.id] ?: viewModel.smbProvider?.indexSummary(connection.id)
+    val summary = smbSummaries[connection.id]
+    LaunchedEffect(connection.id, isSmb) {
+        if (isSmb && smbSummaries[connection.id] == null) {
+            viewModel.ensureSmbSummaryLoaded(connection.id)
+        }
+    }
     val providerName = provider?.displayName ?: connection.providerId
     var signIn by remember { mutableStateOf<ServerSignInRequest?>(null) }
     var confirmRemove by remember { mutableStateOf(false) }

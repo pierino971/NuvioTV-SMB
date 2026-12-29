@@ -20,14 +20,20 @@ var (
 
 func main() {}
 
-func startBridgeGo(stateDir string) (string, error) {
+func startBridgeGo(stateDir string) (res string, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			res = ""
+			err = fmt.Errorf("bridge start panic: %v", r)
+		}
+	}()
 	cBridgeMu.Lock()
 	defer cBridgeMu.Unlock()
 
 	if cBridge == nil {
-		bridge, err := tsbridge.StartBridge(stateDir)
-		if err != nil {
-			return "", err
+		bridge, startErr := tsbridge.StartBridge(stateDir)
+		if startErr != nil {
+			return "", startErr
 		}
 		cBridge = bridge
 	}
@@ -35,6 +41,9 @@ func startBridgeGo(stateDir string) (string, error) {
 }
 
 func stopBridgeGo() {
+	defer func() {
+		_ = recover()
+	}()
 	cBridgeMu.Lock()
 	bridge := cBridge
 	cBridge = nil

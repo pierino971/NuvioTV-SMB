@@ -46,12 +46,14 @@ import androidx.compose.material3.MenuDefaults
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusDirection
@@ -97,6 +99,7 @@ import com.nuvio.tv.core.cloud.CloudLibraryFile
 import com.nuvio.tv.core.cloud.CloudLibraryItem
 import com.nuvio.tv.core.cloud.CloudLibraryItemType
 import com.nuvio.tv.core.cloud.CloudLibraryPlaybackInfo
+import com.nuvio.tv.core.memory.AppMemoryPressure
 import com.nuvio.tv.domain.model.LibraryListTab
 import com.nuvio.tv.domain.model.LibrarySourceMode
 import com.nuvio.tv.domain.model.PosterShape
@@ -108,8 +111,11 @@ import com.nuvio.tv.ui.components.GridContentCard
 import com.nuvio.tv.ui.screens.detail.requestFocusAfterFrames
 import com.nuvio.tv.ui.screens.home.HeroBackdropState
 import com.nuvio.tv.ui.screens.stream.PlayerChoiceDialog
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.nuvio.tv.ui.components.PosterCardDefaults
 import com.nuvio.tv.domain.model.localizedTitle
 import com.nuvio.tv.ui.components.LoadingIndicator
@@ -202,6 +208,7 @@ fun LibraryScreen(
     val primaryFocusRequester = remember { FocusRequester() }
     val maintenanceFocusRequester = remember { FocusRequester() }
     val selectorFocusRequester = remember { FocusRequester() }
+    val isConstrainedHeap = remember { AppMemoryPressure.isConstrainedHeap() }
     val gridState = rememberLazyGridState()
     var pendingPrimaryFocus by remember { mutableStateOf(true) }
     var serverFocusTarget by remember {
@@ -260,6 +267,18 @@ fun LibraryScreen(
         if (viewMode == LibraryViewMode.Servers) serversViewModel.load()
     }
 
+    if (isConstrainedHeap) {
+        LaunchedEffect(gridState) {
+            snapshotFlow { gridState.firstVisibleItemIndex / 12 }
+                .distinctUntilChanged()
+                .collect {
+                    withContext(Dispatchers.Default) {
+                        AppMemoryPressure.trimIfPressured()
+                    }
+                }
+        }
+    }
+
     LaunchedEffect(uiState.isLoading) {
         if (uiState.isLoading) {
             pendingPrimaryFocus = true
@@ -271,7 +290,7 @@ fun LibraryScreen(
             pendingPrimaryFocus = false
         }
         if (!uiState.isLoading && pendingPrimaryFocus) {
-            val restoreKey = lastFocusedPosterKey
+            val restoreKey = lastFocusedPosterKey.takeIf { viewMode == LibraryViewMode.Saved }
             val restoreIndex = restoreKey?.let { visibleItemIndexByKey[it] }
             val restoreRequester = if (restoreIndex != null) {
                 posterFocusRequesters.getOrPut(restoreKey) { FocusRequester() }
@@ -348,8 +367,11 @@ fun LibraryScreen(
             .fillMaxSize()
             .background(NuvioTheme.colors.Background)
             .restoreGridFocus {
-                val key = lastFocusedPosterKey?.takeIf { it in visibleItemIndexByKey } ?: firstVisibleCardKey
-                key?.let { posterFocusRequesters[it] }
+                lastFocusedPosterKey?.takeIf { it in visibleItemIndexByKey }?.let { posterFocusRequesters[it] }
+                    ?: firstVisibleCardKey?.let { posterFocusRequesters[it] }
+                    ?: gridState.layoutInfo.visibleItemsInfo.firstNotNullOfOrNull { info ->
+                        (info.key as? String)?.let { posterFocusRequesters[it] }
+                    }
             }
             .onPreviewKeyEvent { event ->
                 val native = event.nativeKeyEvent
@@ -565,12 +587,24 @@ fun LibraryScreen(
                 val previewForLongPress = remember(item) {
                     item.toMetaPreview().copy(posterShape = PosterShape.POSTER)
                 }
+                val itemFocusRequester = remember(posterFocusRequesters, focusKey) {
+                    posterFocusRequesters.getOrPut(focusKey) { FocusRequester() }
+                }
+                DisposableEffect(posterFocusRequesters, focusKey, itemFocusRequester) {
+                    posterFocusRequesters[focusKey] = itemFocusRequester
+                    onDispose {
+                        if (posterFocusRequesters[focusKey] === itemFocusRequester) {
+                            posterFocusRequesters.remove(focusKey)
+                        }
+                    }
+                }
                 GridContentCard(
                     item = previewForLongPress,
                     posterCardStyle = posterCardStyle,
+                    imageCrossfade = !isConstrainedHeap,
                     isWatched = if (isSeries) item.id in watchedSeriesIds else item.id in watchedMovieIds,
                     isInLibrary = false,
-                    focusRequester = posterFocusRequesters.getOrPut(focusKey) { FocusRequester() },
+                    focusRequester = itemFocusRequester,
                     showLabel = true,
                     onFocused = {
                         lastFocusedPosterKey = focusKey
@@ -623,6 +657,7 @@ fun LibraryScreen(
                     GridContentCard(
                         item = preview,
                         posterCardStyle = posterCardStyle,
+                        imageCrossfade = !isConstrainedHeap,
                         isWatched = if (isSeries) fav.id in watchedSeriesIds else fav.id in watchedMovieIds,
                         isInLibrary = false,
                         showLabel = true,

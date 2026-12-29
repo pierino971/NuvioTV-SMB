@@ -48,7 +48,7 @@ import com.nuvio.tv.data.local.SentrySettingsDataStore
 import com.nuvio.tv.data.local.TmdbSettingsDataStore
 import com.nuvio.tv.data.mediaserver.ServerMatcher
 import com.nuvio.tv.data.mediaserver.ServerUserStateProjection
-import com.nuvio.tv.domain.repository.CatalogRepository
+import com.nuvio.tv.data.repository.CatalogRepositoryImpl
 import com.nuvio.tv.data.mediaserver.plex.PlexArtworkInterceptor
 import com.nuvio.tv.data.mediaserver.plex.PlexArtworkSigner
 import com.nuvio.tv.data.mediaserver.silo.SiloArtworkInterceptor
@@ -90,12 +90,12 @@ class NuvioApplication : Application(), SingletonImageLoader.Factory {
     @Inject lateinit var plexArtworkSigner: Lazy<PlexArtworkSigner>
     @Inject lateinit var siloArtworkRefresher: Lazy<SiloArtworkRefresher>
     @Inject lateinit var homeCatalogPrefetcher: Lazy<HomeCatalogPrefetcher>
-    @Inject lateinit var libraryPreferences: Lazy<LibraryPreferences>
-    @Inject lateinit var serverMatcher: Lazy<ServerMatcher>
-    @Inject lateinit var catalogRepository: Lazy<CatalogRepository>
 
     private val appStartupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val deferredServicesStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile private var imageLoaderInitialized = false
+    private var createdActivityCount = 0
+    private var startedActivityCount = 0
 
     fun startDeferredServices() {
         if (!deferredServicesStarted.compareAndSet(false, true)) return
@@ -151,6 +151,7 @@ class NuvioApplication : Application(), SingletonImageLoader.Factory {
         SmbPlatformBackend.initialize(this)
         super.onCreate()
         AppMemoryPressure.registerTrimHook("coil_main") { aggressive, _ ->
+            if (!imageLoaderInitialized) return@registerTrimHook
             runCatching {
                 val memCache = SingletonImageLoader.get(this).memoryCache ?: return@runCatching
                 if (aggressive) memCache.clear() else memCache.trimToSize(memCache.maxSize / 3)
@@ -167,32 +168,55 @@ class NuvioApplication : Application(), SingletonImageLoader.Factory {
         }
         AppMemoryPressure.registerTrimHook("library_decode_cache") { aggressive, _ ->
             if (aggressive) {
-                runCatching { libraryPreferences.get().clearDecodeCache() }
+                runCatching { LibraryPreferences.clearDecodeCacheIfInitialized() }
             }
         }
         AppMemoryPressure.registerTrimHook("server_matcher") { _, _ ->
-            runCatching { serverMatcher.get().clear() }
+            runCatching { ServerMatcher.clearIfInitialized() }
         }
         AppMemoryPressure.registerTrimHook("catalog_prefetch") { _, _ ->
-            runCatching { catalogRepository.get().clearPrefetchedCatalogs() }
+            runCatching { CatalogRepositoryImpl.clearPrefetchedCatalogsIfInitialized() }
         }
         registerActivityLifecycleCallbacks(com.nuvio.tv.core.usenet.UsenetAppLifecycle())
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
+                createdActivityCount++
+                if (startedActivityCount == 0) {
+                    AppDiagnostics.markSessionForeground("activity:${activity.javaClass.simpleName}:created")
+                }
                 if (activity is MainActivity) {
                     appStartupScope.launch { homeCatalogPrefetcher.get().startIfNeeded() }
                     appStartupScope.launch { serverUserStateProjection.get().start() }
                     appStartupScope.launch { TailscaleRepository.restoreIfEnabled() }
                 }
             }
-            override fun onActivityStarted(activity: Activity) = Unit
-            override fun onActivityResumed(activity: Activity) = Unit
+            override fun onActivityStarted(activity: Activity) {
+                startedActivityCount++
+                if (startedActivityCount == 1) {
+                    AppDiagnostics.markSessionForeground("activity:${activity.javaClass.simpleName}:started")
+                }
+            }
+            override fun onActivityResumed(activity: Activity) {
+                AppDiagnostics.recordBreadcrumb("activity:${activity.javaClass.simpleName}:resumed")
+            }
             override fun onActivityPaused(activity: Activity) = Unit
-            override fun onActivityStopped(activity: Activity) = Unit
+            override fun onActivityStopped(activity: Activity) {
+                startedActivityCount = (startedActivityCount - 1).coerceAtLeast(0)
+                if (startedActivityCount == 0 && !activity.isChangingConfigurations) {
+                    AppDiagnostics.markSessionBackground()
+                }
+            }
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
-            override fun onActivityDestroyed(activity: Activity) = Unit
+            override fun onActivityDestroyed(activity: Activity) {
+                createdActivityCount = (createdActivityCount - 1).coerceAtLeast(0)
+                if (createdActivityCount == 0 && startedActivityCount == 0 && !activity.isChangingConfigurations) {
+                    AppDiagnostics.markSessionBackground()
+                }
+            }
         })
         SentryInitializer.start(this, sentrySettingsDataStore)
+        // Re-wrap after Sentry so AppDiagnostics writes last_crash.txt first before Sentry allocates under OOM.
+        AppDiagnostics.ensureUncaughtHandlerFirst()
         // Ensure eager DataStore collection has started so TmdbApiKeyHolder is warmed before SMB scans.
         tmdbSettingsDataStore.settings.value
         PluginRuntimeHooks.onApplicationCreate(this)
@@ -210,15 +234,22 @@ class NuvioApplication : Application(), SingletonImageLoader.Factory {
             val aggressive = level >= TRIM_MEMORY_COMPLETE || level == TRIM_MEMORY_RUNNING_CRITICAL
             SmbProvider.sharedOrNull?.evictMemoryIndexes()
             trimBadgeImageCache(clear = aggressive)
+            runCatching { ServerMatcher.clearIfInitialized() }
+            runCatching { CatalogRepositoryImpl.clearPrefetchedCatalogsIfInitialized() }
+            if (aggressive || level >= TRIM_MEMORY_UI_HIDDEN) {
+                runCatching { LibraryPreferences.clearDecodeCacheIfInitialized() }
+            }
             if (aggressive) {
                 runCatching { TrailerPlayerPool.yieldIfIdleIfInitialized() }
             }
-            runCatching {
-                val memCache = SingletonImageLoader.get(this).memoryCache ?: return@runCatching
-                if (aggressive) {
-                    memCache.clear()
-                } else {
-                    memCache.trimToSize(memCache.maxSize / 2)
+            if (imageLoaderInitialized) {
+                runCatching {
+                    val memCache = SingletonImageLoader.get(this).memoryCache ?: return@runCatching
+                    if (aggressive) {
+                        memCache.clear()
+                    } else {
+                        memCache.trimToSize(memCache.maxSize / 2)
+                    }
                 }
             }
         }
@@ -228,13 +259,19 @@ class NuvioApplication : Application(), SingletonImageLoader.Factory {
         super.onLowMemory()
         SmbProvider.sharedOrNull?.evictMemoryIndexes()
         trimBadgeImageCache(clear = true)
+        runCatching { LibraryPreferences.clearDecodeCacheIfInitialized() }
+        runCatching { ServerMatcher.clearIfInitialized() }
+        runCatching { CatalogRepositoryImpl.clearPrefetchedCatalogsIfInitialized() }
         runCatching { TrailerPlayerPool.yieldIfIdleIfInitialized() }
-        runCatching { SingletonImageLoader.get(this).memoryCache?.clear() }
+        if (imageLoaderInitialized) {
+            runCatching { SingletonImageLoader.get(this).memoryCache?.clear() }
+        }
     }
 
     @OptIn(coil3.annotation.ExperimentalCoilApi::class)
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     override fun newImageLoader(context: android.content.Context): ImageLoader {
+        imageLoaderInitialized = true
         val activityManager = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val memoryInfo = ActivityManager.MemoryInfo()
         activityManager.getMemoryInfo(memoryInfo)

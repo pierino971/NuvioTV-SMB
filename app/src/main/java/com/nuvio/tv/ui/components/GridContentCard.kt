@@ -2,6 +2,7 @@ package com.nuvio.tv.ui.components
 
 import com.nuvio.tv.ui.theme.NuvioTheme
 
+import android.os.Build
 import android.view.KeyEvent as AndroidKeyEvent
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
@@ -45,6 +46,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import com.nuvio.tv.R
+import com.nuvio.tv.core.memory.AppMemoryPressure
 import androidx.tv.material3.Border
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.MaterialTheme
@@ -79,6 +81,9 @@ fun GridContentCard(
     onLongPress: (() -> Unit)? = null,
     onFocused: () -> Unit = {}
 ) {
+    val isConstrainedHeap = remember { AppMemoryPressure.isConstrainedHeap() }
+    val effectiveCrossfade = imageCrossfade && !isConstrainedHeap
+    val allowOffscreenGradient = !isConstrainedHeap && Build.VERSION.SDK_INT > Build.VERSION_CODES.P
     val cardShape = remember(posterCardStyle.cornerRadius) { RoundedCornerShape(posterCardStyle.cornerRadius) }
     val cardDepthStyle = LocalCardDepthStyle.current
     val density = LocalDensity.current
@@ -208,10 +213,10 @@ fun GridContentCard(
                     item.poster
                 }
                 val revalidationKey = com.nuvio.tv.core.image.rememberImageRevalidationKey(effectiveImageUrl)
-                val imageModel = remember(effectiveImageUrl, requestWidthPx, requestHeightPx, revalidationKey) {
+                val imageModel = remember(effectiveImageUrl, requestWidthPx, requestHeightPx, revalidationKey, effectiveCrossfade) {
                     val builder = ImageRequest.Builder(context)
                         .data(effectiveImageUrl)
-                        .crossfade(imageCrossfade)
+                        .crossfade(effectiveCrossfade)
                         .size(width = requestWidthPx, height = requestHeightPx)
                         .memoryCacheKey("${effectiveImageUrl}_${requestWidthPx}x${requestHeightPx}_v$revalidationKey")
                     if (revalidationKey > 0) {
@@ -261,10 +266,14 @@ fun GridContentCard(
                                     onDrawBehind { drawRect(gradient) }
                                 }
                         )
-                        val logoRequest = remember(item.logo) {
+                        val logoWidthPx = (requestWidthPx * 0.62f).toInt().coerceAtLeast(1)
+                        val logoHeightPx = (requestHeightPx * 0.34f).toInt().coerceAtLeast(1)
+                        val logoRequest = remember(item.logo, logoWidthPx, logoHeightPx, effectiveCrossfade) {
                             ImageRequest.Builder(context)
                                 .data(item.logo)
-                                .crossfade(true)
+                                .crossfade(effectiveCrossfade)
+                                .size(width = logoWidthPx, height = logoHeightPx)
+                                .memoryCacheKey("${item.logo}_${logoWidthPx}x${logoHeightPx}")
                                 .build()
                         }
                         AsyncImage(
@@ -312,9 +321,15 @@ fun GridContentCard(
                             .align(Alignment.BottomCenter)
                             .fillMaxWidth()
                             .height(cardHeight * 0.45f)
-                            .graphicsLayer {
-                                compositingStrategy = CompositingStrategy.Offscreen
-                            }
+                            .then(
+                                if (allowOffscreenGradient) {
+                                    Modifier.graphicsLayer {
+                                        compositingStrategy = CompositingStrategy.Offscreen
+                                    }
+                                } else {
+                                    Modifier
+                                }
+                            )
                             .drawWithCache {
                                 val gradient = Brush.verticalGradient(
                                     listOf(Color.Transparent, Color.Black.copy(alpha = 0.75f))
@@ -322,10 +337,13 @@ fun GridContentCard(
                                 onDrawBehind { drawRect(gradient) }
                             }
                     )
-                    val logoRequest = remember(item.logo) {
+                    val logoHeightPx = (requestHeightPx * 0.35f).toInt().coerceAtLeast(1)
+                    val logoRequest = remember(item.logo, requestWidthPx, logoHeightPx, effectiveCrossfade) {
                         ImageRequest.Builder(context)
                             .data(item.logo)
-                            .crossfade(true)
+                            .crossfade(effectiveCrossfade)
+                            .size(width = requestWidthPx, height = logoHeightPx)
+                            .memoryCacheKey("${item.logo}_${requestWidthPx}x${logoHeightPx}")
                             .build()
                     }
                     AsyncImage(

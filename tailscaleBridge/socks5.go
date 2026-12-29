@@ -12,6 +12,11 @@ import (
 )
 
 func (b *Bridge) serveSocks5() {
+	defer func() {
+		if r := recover(); r != nil {
+			b.logPanic("serveSocks5", r)
+		}
+	}()
 	for {
 		conn, err := b.socksListener.Accept()
 		if err != nil {
@@ -23,6 +28,11 @@ func (b *Bridge) serveSocks5() {
 
 func (b *Bridge) handleSocks5Conn(client net.Conn) {
 	defer client.Close()
+	defer func() {
+		if r := recover(); r != nil {
+			b.logPanic("handleSocks5Conn", r)
+		}
+	}()
 	_ = client.SetDeadline(time.Now().Add(20 * time.Second))
 
 	header := make([]byte, 2)
@@ -142,6 +152,11 @@ func (b *Bridge) handleSocks5Conn(client net.Conn) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
+		defer func() {
+			if r := recover(); r != nil {
+				b.logPanic("socks5.copyToUpstream", r)
+			}
+		}()
 		_, _ = io.Copy(upstream, client)
 		if tcp, ok := upstream.(interface{ CloseWrite() error }); ok {
 			_ = tcp.CloseWrite()
@@ -149,6 +164,11 @@ func (b *Bridge) handleSocks5Conn(client net.Conn) {
 	}()
 	go func() {
 		defer wg.Done()
+		defer func() {
+			if r := recover(); r != nil {
+				b.logPanic("socks5.copyToClient", r)
+			}
+		}()
 		_, _ = io.Copy(client, upstream)
 		if tcp, ok := client.(interface{ CloseWrite() error }); ok {
 			_ = tcp.CloseWrite()

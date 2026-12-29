@@ -225,6 +225,13 @@ class LibraryServersViewModel @Inject constructor(
             throw error
         } catch (error: Exception) {
             LibraryServerShelf(key, ref.title, failure = error.serverFailure())
+        } catch (oom: OutOfMemoryError) {
+            AppDiagnostics.recordError(
+                "LibraryServersViewModel",
+                "Out of memory loading shelf ${ref.title}",
+                oom
+            )
+            LibraryServerShelf(key, ref.title, failure = oom.serverFailure())
         }
     }
 }

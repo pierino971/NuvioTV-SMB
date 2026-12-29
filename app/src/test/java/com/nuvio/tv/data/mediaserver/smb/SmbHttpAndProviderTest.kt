@@ -2,18 +2,23 @@ package com.nuvio.tv.data.mediaserver.smb
 
 import com.nuvio.tv.core.memory.AppMemoryPressure
 import com.nuvio.tv.data.mediaserver.ServerConnection
+import com.nuvio.tv.data.mediaserver.ServerException
+import com.nuvio.tv.data.mediaserver.ServerFailure
 import com.nuvio.tv.data.mediaserver.ServerLibrary
 import com.nuvio.tv.data.mediaserver.ServerMediaKind
 import com.nuvio.tv.data.mediaserver.ServerPersistence
 import com.nuvio.tv.data.mediaserver.ServerRepository
 import com.nuvio.tv.data.mediaserver.ServerSession
+import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.io.path.createTempDirectory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -22,10 +27,13 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 
 class SmbHttpAndProviderTest {
@@ -340,8 +348,8 @@ class SmbHttpAndProviderTest {
             assertTrue("Expected notifyIndexUpdated() not to fire mid-scan, got $revisionsSeenMidEnrich vs initial=$initialRevision",
                 revisionsSeenMidEnrich.all { it == initialRevision })
             assertEquals("Expected exactly one notifyIndexUpdated() on completion", initialRevision + 1, repo.uiState.value.revision)
-            assertEquals("Expected strong index cache cleared when idle on constrained heap", 0, provider.strongMemoryIndexCountForTest())
-            assertEquals("Expected soft index cache retained when idle on constrained heap", 1, provider.softMemoryIndexCountForTest())
+            assertEquals("Expected active MRU index kept strong on constrained heap", 1, provider.strongMemoryIndexCountForTest())
+            assertEquals("Expected no soft entries for single MRU connection", 0, provider.softMemoryIndexCountForTest())
 
             // Verify direct MOVIE and SERIES slicing matches pagination offsets and totalCount.
             val session = repo.session("c1")!!
@@ -391,6 +399,440 @@ class SmbHttpAndProviderTest {
         } finally {
             repoScope.cancel()
             AppMemoryPressure.resetForTest()
+        }
+    }
+
+    @Test
+    fun constrainedHeapKeepsMruStrongAndDemotesOlderConnectionToSoftReference() = runBlocking {
+        try {
+            AppMemoryPressure.apiLevelProvider = { 28 }
+            AppMemoryPressure.heapProvider = {
+                AppMemoryPressure.HeapSnapshot(usedBytes = 100L * 1024 * 1024, maxBytes = 224L * 1024 * 1024)
+            }
+            val json = Json { ignoreUnknownKeys = true; encodeDefaults = false }
+            val index1 = SmbConnectionIndex(
+                version = SMB_INDEX_VERSION,
+                indexedAtEpochMs = 1_000L,
+                libraries = mapOf("Movies" to SmbIndexedLibrary("Movies", "Movies", ServerMediaKind.MOVIE))
+            )
+            val index2 = SmbConnectionIndex(
+                version = SMB_INDEX_VERSION,
+                indexedAtEpochMs = 2_000L,
+                libraries = mapOf("Series" to SmbIndexedLibrary("Series", "Series", ServerMediaKind.SERIES))
+            )
+            val stored = mapOf(
+                "c1" to json.encodeToString(SmbConnectionIndex.serializer(), index1),
+                "c2" to json.encodeToString(SmbConnectionIndex.serializer(), index2),
+            )
+            val provider = SmbProvider(
+                transportProvider = { FakeSmbTransport() },
+                discoveryProvider = { EmptySmbDiscovery },
+                indexStorageRead = { id -> stored[id] },
+                indexStorageWrite = { _, _ -> },
+                indexStorageClear = {},
+                workDispatcher = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+
+            assertNotNull(provider.cachedIndexOrLoad("c1"))
+            assertEquals(1, provider.strongMemoryIndexCountForTest())
+            assertEquals(0, provider.softMemoryIndexCountForTest())
+
+            assertNotNull(provider.cachedIndexOrLoad("c2"))
+            assertEquals("Only MRU connection should remain strong on constrained heap", 1, provider.strongMemoryIndexCountForTest())
+            assertEquals("Older connection should be demoted to soft cache", 1, provider.softMemoryIndexCountForTest())
+
+            provider.evictMemoryIndexes(excludeConnectionId = "c2")
+            assertEquals(1, provider.strongMemoryIndexCountForTest())
+            assertEquals(0, provider.softMemoryIndexCountForTest())
+
+            provider.evictMemoryIndexes()
+            assertEquals(0, provider.strongMemoryIndexCountForTest())
+            assertEquals(0, provider.softMemoryIndexCountForTest())
+        } finally {
+            AppMemoryPressure.resetForTest()
+        }
+    }
+
+    @Test
+    fun oomDuringIndexLoadThrowsFailedWithoutRescanOrDiskOverwrite() = runBlocking {
+        val listDirCalls = AtomicInteger(0)
+        val writeCalls = AtomicInteger(0)
+        val failReadWithOom = AtomicBoolean(true)
+        val stored = mutableMapOf("c1" to """{"version":$SMB_INDEX_VERSION,"indexedAtEpochMs":1000,"libraries":{}}""")
+        val transport = object : SmbTransport {
+            override val isSupported: Boolean = true
+            override suspend fun testConnection(location: SmbLocation, credentials: SmbCredentials) = SmbConnectionCheck("NAS")
+            override suspend fun listDirectory(location: SmbLocation, credentials: SmbCredentials, relativePath: String): List<SmbFileEntry> {
+                listDirCalls.incrementAndGet()
+                return emptyList()
+            }
+            override suspend fun readTextFile(location: SmbLocation, credentials: SmbCredentials, relativePath: String, maxBytes: Int): String? = null
+            override suspend fun readBinaryFile(location: SmbLocation, credentials: SmbCredentials, relativePath: String, maxBytes: Int): ByteArray? = null
+            override suspend fun openStreamUrl(connectionId: String, location: SmbLocation, credentials: SmbCredentials, relativePath: String, fileName: String, sizeBytes: Long?): SmbStreamHandle =
+                SmbStreamHandle("tok", "http://127.0.0.1:1234/smb/tok/$fileName")
+            override fun releaseStream(token: String) = Unit
+            override fun releaseConnectionStreams(connectionId: String) = Unit
+        }
+        val provider = SmbProvider(
+            transportProvider = { transport },
+            discoveryProvider = { EmptySmbDiscovery },
+            indexStorageRead = { id ->
+                if (failReadWithOom.get()) throw OutOfMemoryError("Simulated OOM decoding SMB index")
+                stored[id]
+            },
+            indexStorageWrite = { id, raw ->
+                writeCalls.incrementAndGet()
+                if (raw == null) stored.remove(id) else stored[id] = raw
+            },
+            indexStorageClear = { stored.clear() },
+            workDispatcher = Dispatchers.Unconfined,
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        val lib = ServerLibrary("Movies", "Movies", ServerMediaKind.MOVIE, selected = true)
+        val creds = SmbCredentials.fromInputs("", "", "", guest = true)
+        val session = ServerSession(
+            ServerConnection(
+                id = "c1",
+                providerId = SmbProvider.ID,
+                name = "NAS",
+                address = "smb://192.168.1.2/Media",
+                remoteServerId = "s1",
+                remoteUserId = "guest",
+                userName = "Guest",
+                credentialRef = "k1",
+                libraries = listOf(lib),
+                enabled = true,
+            ),
+            creds.encode(),
+        )
+
+        try {
+            provider.libraryPage(session, lib, start = 0, limit = 20)
+            fail("Expected ServerException(FAILED) when index read throws OOM")
+        } catch (err: ServerException) {
+            assertEquals(ServerFailure.FAILED, err.failure)
+            assertTrue("Cause should preserve OutOfMemoryError", err.cause is OutOfMemoryError)
+        }
+
+        assertEquals("OOM on index load must NOT trigger a surprise SMB rescan", 0, listDirCalls.get())
+        assertEquals("OOM on index load must NOT overwrite intact disk index", 0, writeCalls.get())
+        assertTrue("Intact disk index entry must still exist", stored.containsKey("c1"))
+    }
+
+    @Test
+    fun progressiveSaveFollowedByUnchangedLibraryStillFinalizesSummaryAndNotifies() = runBlocking {
+        val now = AtomicLong(10_000L)
+        val storedRaw = mutableMapOf<String, String?>()
+        val movieFiles = (1..25).map { idx ->
+            SmbFileEntry(
+                relativePath = "Movies/Film $idx (2022).mkv",
+                name = "Film $idx (2022).mkv",
+                isDirectory = false,
+                sizeBytes = 500_000_000L,
+                lastModifiedEpochMs = 100L + idx,
+            )
+        }
+        val showFiles = listOf(
+            SmbFileEntry(
+                relativePath = "Series/Test Show/Test Show S01E01.mkv",
+                name = "Test Show S01E01.mkv",
+                isDirectory = false,
+                sizeBytes = 300_000_000L,
+                lastModifiedEpochMs = 500L,
+            )
+        )
+        val includeMovies = AtomicBoolean(false)
+        val transport = object : SmbTransport {
+            override val isSupported: Boolean = true
+            override suspend fun testConnection(location: SmbLocation, credentials: SmbCredentials) = SmbConnectionCheck("NAS")
+            override suspend fun listDirectory(location: SmbLocation, credentials: SmbCredentials, relativePath: String): List<SmbFileEntry> =
+                when (normalizeSmbRelativePath(relativePath)) {
+                    "Movies" -> if (includeMovies.get()) movieFiles else emptyList()
+                    "Series" -> listOf(SmbFileEntry("Series/Test Show", "Test Show", isDirectory = true, sizeBytes = 0L, lastModifiedEpochMs = 500L))
+                    "Series/Test Show" -> showFiles
+                    else -> emptyList()
+                }
+            override suspend fun readTextFile(location: SmbLocation, credentials: SmbCredentials, relativePath: String, maxBytes: Int): String? = null
+            override suspend fun readBinaryFile(location: SmbLocation, credentials: SmbCredentials, relativePath: String, maxBytes: Int): ByteArray? = null
+            override suspend fun openStreamUrl(connectionId: String, location: SmbLocation, credentials: SmbCredentials, relativePath: String, fileName: String, sizeBytes: Long?): SmbStreamHandle =
+                SmbStreamHandle("tok", "http://127.0.0.1:1234/smb/tok/$fileName")
+            override fun releaseStream(token: String) = Unit
+            override fun releaseConnectionStreams(connectionId: String) = Unit
+        }
+        val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val provider = SmbProvider(
+                transportProvider = { transport },
+                discoveryProvider = { EmptySmbDiscovery },
+                enricher = SmbMetadataEnricher(apiKeyProvider = { "" }, nowMs = now::get),
+                indexStorageRead = { id -> storedRaw[id] },
+                indexStorageWrite = { id, raw -> storedRaw[id] = raw },
+                indexStorageClear = { storedRaw.clear() },
+                nowMs = now::get,
+                workDispatcher = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            val moviesLib = ServerLibrary(id = "Movies", name = "Movies", kind = ServerMediaKind.MOVIE, selected = true)
+            val seriesLib = ServerLibrary(id = "Series", name = "Series", kind = ServerMediaKind.SERIES, selected = true)
+            val conn = ServerConnection(
+                id = "c1",
+                providerId = SmbProvider.ID,
+                name = "NAS",
+                address = "smb://192.168.1.2/Media",
+                remoteServerId = "s1",
+                remoteUserId = "guest",
+                userName = "Guest",
+                credentialRef = "k1",
+                libraries = listOf(moviesLib, seriesLib),
+                enabled = true,
+            )
+            val persistence = object : ServerPersistence {
+                private val saved = mutableMapOf<Int, String?>()
+                override fun read(profileId: Int): String? = saved[profileId]
+                override fun write(profileId: Int, value: String?) { saved[profileId] = value }
+                override fun clear() { saved.clear() }
+            }
+            val repo = ServerRepository(persistence = persistence, providers = listOf(provider), scope = repoScope, initialProfileId = 1)
+            provider.attachRepository(repo)
+            repo.store(conn, SmbCredentials.fromInputs("", "", "", guest = true).encode())
+
+            // Pass 1: index Series while Movies is empty.
+            provider.reindex("c1")
+            val revAfterFirst = repo.uiState.value.revision
+
+            // Pass 2: Movies now has 25 files (>= 20 progressive persist threshold) so lib 0 triggers
+            // progressive save (savedPartially=true, needsFinalPersist=false), while lib 1 (Series) is unchanged!
+            includeMovies.set(true)
+            now.addAndGet(10_000L)
+            val summary = provider.reindex("c1")
+
+            assertEquals("notifyIndexUpdated must fire even when savedPartially && !needsFinalPersist", revAfterFirst + 1, repo.uiState.value.revision)
+            assertEquals(25, summary.movieCount)
+            assertEquals(1, summary.seriesCount)
+            assertEquals(25, provider.summaries.value["c1"]?.movieCount)
+            assertEquals(1, provider.summaries.value["c1"]?.seriesCount)
+        } finally {
+            repoScope.cancel()
+        }
+    }
+
+    @Test
+    fun loadIndexFromCacheReusesValidOnDiskSummarySidecarWithoutRewriting() {
+        val tempDir = createTempDirectory("nuvio-smb-sidecar-test").toFile()
+        try {
+            SmbIndexStorage.initializeForDirectory(tempDir)
+            val json = Json { ignoreUnknownKeys = true; encodeDefaults = false }
+            val index = SmbConnectionIndex(
+                version = SMB_INDEX_VERSION,
+                indexedAtEpochMs = 42_000L,
+                negativeCacheEpoch = SMB_NEGATIVE_CACHE_EPOCH,
+                libraries = mapOf("Movies" to SmbIndexedLibrary("Movies", "Movies", ServerMediaKind.MOVIE)),
+            )
+            val sidecar = SmbIndexSummarySidecar(
+                version = SMB_INDEX_VERSION,
+                indexedAtEpochMs = 42_000L,
+                movieCount = 7,
+                seriesCount = 3,
+                episodeCount = 24,
+                fileCount = 31,
+                libraryIds = listOf("Movies"),
+                libraryItemCounts = mapOf("Movies" to 7),
+            )
+            SmbIndexStorage.writeIndex("c1", index, json)
+            SmbIndexStorage.writeSummary("c1", sidecar, json)
+
+            val summaryFile = File(tempDir, "c1.summary.json")
+            assertTrue(summaryFile.isFile)
+            val sentinelMtime = 1_600_000_000_000L
+            assertTrue(summaryFile.setLastModified(sentinelMtime))
+            val recordedMtime = summaryFile.lastModified()
+
+            val provider = SmbProvider(
+                transportProvider = { FakeSmbTransport() },
+                discoveryProvider = { EmptySmbDiscovery },
+                workDispatcher = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            val loaded = provider.cachedIndexOrLoad("c1")
+            assertNotNull(loaded)
+            assertEquals(7, provider.summaries.value["c1"]?.movieCount)
+            assertEquals(3, provider.summaries.value["c1"]?.seriesCount)
+            assertEquals("Valid on-disk summary sidecar must NOT be rewritten on load", recordedMtime, summaryFile.lastModified())
+
+            // Verify SmbIndexStorage.readIndexResult distinguishes NotFound vs Loaded.
+            assertTrue(SmbIndexStorage.readIndexResult("missing-conn", json) is SmbIndexLoadResult.NotFound)
+            assertTrue(SmbIndexStorage.readIndexResult("c1", json) is SmbIndexLoadResult.Loaded)
+        } finally {
+            SmbIndexStorage.initializeForDirectory(null)
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun loadIndexFromCacheIgnoresStaleSummarySidecarWhenSelectedLibrariesShrank() = runBlocking {
+        val tempDir = createTempDirectory("nuvio-smb-stale-sidecar-test").toFile()
+        val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            SmbIndexStorage.initializeForDirectory(tempDir)
+            val json = Json { ignoreUnknownKeys = true; encodeDefaults = false }
+            val movie = SmbIndexedMovie(
+                id = "m1",
+                libraryId = "Movies",
+                parsedTitle = "Film 1",
+                files = listOf(SmbMediaFile("Movies/Film 1.mkv", "Film 1.mkv", 100L, 1L, container = "mkv")),
+            )
+            val show = SmbIndexedSeries(
+                id = "s1",
+                libraryId = "Series",
+                parsedTitle = "Show 1",
+                episodes = listOf(
+                    SmbIndexedEpisode(
+                        id = "e1",
+                        seriesId = "s1",
+                        season = 1,
+                        episode = 1,
+                        title = "Ep 1",
+                        files = listOf(SmbMediaFile("Series/Show 1/S01E01.mkv", "S01E01.mkv", 100L, 1L, container = "mkv")),
+                    )
+                ),
+            )
+            val index = SmbConnectionIndex(
+                version = SMB_INDEX_VERSION,
+                indexedAtEpochMs = 55_000L,
+                negativeCacheEpoch = SMB_NEGATIVE_CACHE_EPOCH,
+                libraries = mapOf(
+                    "Movies" to SmbIndexedLibrary("Movies", "Movies", ServerMediaKind.MOVIE, movies = listOf(movie)),
+                    "Series" to SmbIndexedLibrary("Series", "Series", ServerMediaKind.SERIES, series = listOf(show)),
+                ),
+            )
+            // Sidecar still reflects both Movies and Series, while connection now only selects Movies.
+            val staleSidecar = SmbIndexSummarySidecar(
+                version = SMB_INDEX_VERSION,
+                indexedAtEpochMs = 55_000L,
+                movieCount = 1,
+                seriesCount = 1,
+                episodeCount = 1,
+                fileCount = 2,
+                libraryIds = listOf("Movies", "Series"),
+                libraryItemCounts = mapOf("Movies" to 1, "Series" to 1),
+            )
+            SmbIndexStorage.writeIndex("c1", index, json)
+            SmbIndexStorage.writeSummary("c1", staleSidecar, json)
+
+            val provider = SmbProvider(
+                transportProvider = { FakeSmbTransport() },
+                discoveryProvider = { EmptySmbDiscovery },
+                workDispatcher = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            val persistence = object : ServerPersistence {
+                private val saved = mutableMapOf<Int, String?>()
+                override fun read(profileId: Int): String? = saved[profileId]
+                override fun write(profileId: Int, value: String?) { saved[profileId] = value }
+                override fun clear() { saved.clear() }
+            }
+            val repo = ServerRepository(persistence = persistence, providers = listOf(provider), scope = repoScope, initialProfileId = 1)
+            provider.attachRepository(repo)
+            val conn = ServerConnection(
+                id = "c1",
+                providerId = SmbProvider.ID,
+                name = "NAS",
+                address = "smb://192.168.1.2/Media",
+                remoteServerId = "s1",
+                remoteUserId = "guest",
+                userName = "Guest",
+                credentialRef = "k1",
+                libraries = listOf(
+                    ServerLibrary("Movies", "Movies", ServerMediaKind.MOVIE, selected = true),
+                    ServerLibrary("Series", "Series", ServerMediaKind.SERIES, selected = false),
+                ),
+                enabled = true,
+            )
+            repo.store(conn, SmbCredentials.fromInputs("", "", "", guest = true).encode())
+
+            val summary = provider.indexSummary("c1")
+            assertNotNull(summary)
+            assertEquals("Selected Movies count must be preserved", 1, summary!!.movieCount)
+            assertEquals("Unselected Series must not leak from stale summary sidecar", 0, summary.seriesCount)
+        } finally {
+            repoScope.cancel()
+            SmbIndexStorage.initializeForDirectory(null)
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun streamingIndexStorageIoErrorPreservesDiskFileAndFailsWithoutRescan() = runBlocking {
+        val tempDir = createTempDirectory("nuvio-smb-io-err-test").toFile()
+        val indexFile = File(tempDir, "c1.json")
+        try {
+            SmbIndexStorage.initializeForDirectory(tempDir)
+            val json = Json { ignoreUnknownKeys = true; encodeDefaults = false }
+            val index = SmbConnectionIndex(
+                version = SMB_INDEX_VERSION,
+                indexedAtEpochMs = 99_000L,
+                negativeCacheEpoch = SMB_NEGATIVE_CACHE_EPOCH,
+                libraries = mapOf("Movies" to SmbIndexedLibrary("Movies", "Movies", ServerMediaKind.MOVIE)),
+            )
+            SmbIndexStorage.writeIndex("c1", index, json)
+            assertTrue(indexFile.isFile)
+            // Revoke read permission to force an IOException (FileNotFoundException) during FileInputStream open.
+            assertTrue("Expected setReadable(false) to succeed", indexFile.setReadable(false))
+            assertFalse("Expected indexFile to be unreadable", indexFile.canRead())
+            val res = SmbIndexStorage.readIndexResult("c1", json)
+            assertTrue("Unreadable disk file must return Failed, got $res", res is SmbIndexLoadResult.Failed)
+            assertTrue("Disk index file must be preserved on IO error", indexFile.isFile)
+
+            val listCalls = AtomicInteger(0)
+            val transport = object : SmbTransport {
+                override val isSupported: Boolean = true
+                override suspend fun testConnection(location: SmbLocation, credentials: SmbCredentials) = SmbConnectionCheck("NAS")
+                override suspend fun listDirectory(location: SmbLocation, credentials: SmbCredentials, relativePath: String): List<SmbFileEntry> {
+                    listCalls.incrementAndGet()
+                    return emptyList()
+                }
+                override suspend fun readTextFile(location: SmbLocation, credentials: SmbCredentials, relativePath: String, maxBytes: Int): String? = null
+                override suspend fun openStreamUrl(connectionId: String, location: SmbLocation, credentials: SmbCredentials, relativePath: String, fileName: String, sizeBytes: Long?): SmbStreamHandle =
+                    SmbStreamHandle("tok", "http://127.0.0.1:1234/smb/tok/$fileName")
+                override fun releaseStream(token: String) = Unit
+                override fun releaseConnectionStreams(connectionId: String) = Unit
+            }
+            val provider = SmbProvider(
+                transportProvider = { transport },
+                discoveryProvider = { EmptySmbDiscovery },
+                workDispatcher = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            val lib = ServerLibrary("Movies", "Movies", ServerMediaKind.MOVIE, selected = true)
+            val creds = SmbCredentials.fromInputs("", "", "", guest = true)
+            val session = ServerSession(
+                ServerConnection(
+                    id = "c1",
+                    providerId = SmbProvider.ID,
+                    name = "NAS",
+                    address = "smb://192.168.1.2/Media",
+                    remoteServerId = "s1",
+                    remoteUserId = "guest",
+                    userName = "Guest",
+                    credentialRef = "k1",
+                    libraries = listOf(lib),
+                    enabled = true,
+                ),
+                creds.encode(),
+            )
+            try {
+                provider.libraryPage(session, lib, start = 0, limit = 10)
+                fail("Expected ServerException(FAILED) on streaming IO failure")
+            } catch (err: ServerException) {
+                assertEquals(ServerFailure.FAILED, err.failure)
+            }
+            assertEquals("Streaming IO failure must not trigger surprise rescan", 0, listCalls.get())
+            assertTrue("Disk index file must remain intact", indexFile.isFile)
+        } finally {
+            indexFile.setReadable(true)
+            SmbIndexStorage.initializeForDirectory(null)
+            tempDir.deleteRecursively()
         }
     }
 

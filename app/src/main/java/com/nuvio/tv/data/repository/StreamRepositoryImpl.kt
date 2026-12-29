@@ -3,6 +3,7 @@ package com.nuvio.tv.data.repository
 import android.content.Context
 import android.util.Log
 import com.nuvio.tv.R
+import com.nuvio.tv.core.diagnostics.AppDiagnostics
 import com.nuvio.tv.core.network.NetworkResult
 import com.nuvio.tv.core.network.safeApiCall
 import com.nuvio.tv.core.debrid.DebridStreamPresentation
@@ -395,6 +396,17 @@ class StreamRepositoryImpl @Inject constructor(
                                 addonName = source.name,
                                 kind = StreamFailureKind.REQUEST_FAILED,
                                 detail = context.getString(e.serverFailure().messageRes())
+                            )
+                        } catch (oom: OutOfMemoryError) {
+                            AppDiagnostics.recordError(
+                                "StreamRepository",
+                                "Out of memory loading server streams from ${source.name}",
+                                oom
+                            )
+                            attemptedFailures += StreamAttemptFailure(
+                                addonName = source.name,
+                                kind = StreamFailureKind.REQUEST_FAILED,
+                                detail = context.getString(oom.serverFailure().messageRes())
                             )
                         } finally {
                             if (completedJobs.incrementAndGet() >= totalJobs) {

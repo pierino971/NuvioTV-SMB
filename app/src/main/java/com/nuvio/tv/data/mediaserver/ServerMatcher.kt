@@ -9,6 +9,7 @@ import com.nuvio.tv.core.tracking.parseTrackingExternalIds
 import com.nuvio.tv.domain.model.ContentType
 import com.nuvio.tv.domain.model.Meta
 import com.nuvio.tv.domain.repository.MetaRepository
+import java.lang.ref.WeakReference
 import java.time.LocalDate
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -91,6 +92,10 @@ class ServerMatcher internal constructor(
     private val titleNames = object : LinkedHashMap<String, TitleName>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, TitleName>): Boolean =
             size > TITLE_NAME_CACHE_SIZE
+    }
+
+    init {
+        lastInstanceRef = WeakReference(this)
     }
 
     fun clear() {
@@ -321,17 +326,24 @@ class ServerMatcher internal constructor(
         var failed = false
     }
 
-    private companion object {
-        const val TAG = "ServerMatcher"
-        const val INDEX_PAGE_SIZE = 500
-        const val INDEX_TTL_MS = 10 * 60_000L
-        const val INDEX_WAIT_MS = 12_000L
-        const val LOOKUP_TTL_MS = 10 * 60_000L
-        const val LOOKUP_WAIT_MS = 6_000L
-        const val LOOKUP_CACHE_SIZE = 300
-        const val CONVERSION_TIMEOUT_MS = 5_000L
-        const val META_WAIT_MS = 3_000L
-        const val TITLE_NAME_CACHE_SIZE = 200
+    internal companion object {
+        private const val TAG = "ServerMatcher"
+        private const val INDEX_PAGE_SIZE = 500
+        private const val INDEX_TTL_MS = 10 * 60_000L
+        private const val INDEX_WAIT_MS = 12_000L
+        private const val LOOKUP_TTL_MS = 10 * 60_000L
+        private const val LOOKUP_WAIT_MS = 6_000L
+        private const val LOOKUP_CACHE_SIZE = 300
+        private const val CONVERSION_TIMEOUT_MS = 5_000L
+        private const val META_WAIT_MS = 3_000L
+        private const val TITLE_NAME_CACHE_SIZE = 200
+
+        @Volatile
+        private var lastInstanceRef: WeakReference<ServerMatcher>? = null
+
+        internal fun clearIfInitialized() {
+            lastInstanceRef?.get()?.clear()
+        }
     }
 }
 

@@ -2,6 +2,7 @@ package com.nuvio.tv.data.repository
 
 import android.content.Context
 import android.util.Log
+import com.nuvio.tv.core.diagnostics.AppDiagnostics
 import com.nuvio.tv.core.network.NetworkResult
 import com.nuvio.tv.data.mapper.toDomain
 import com.nuvio.tv.data.mapper.toEpisodeSchedule
@@ -871,6 +872,14 @@ class MetaRepositoryImpl @Inject constructor(
             throw error
         } catch (error: Exception) {
             emit(NetworkResult.Error(context.getString(error.serverFailure().messageRes())))
+            return@flow
+        } catch (oom: OutOfMemoryError) {
+            AppDiagnostics.recordError(
+                "MetaRepository",
+                "Out of memory loading server metadata ${ref.itemId}",
+                oom
+            )
+            emit(NetworkResult.Error(context.getString(oom.serverFailure().messageRes())))
             return@flow
         }
         serverMetaCache[key] = CachedMeta(meta, System.currentTimeMillis() + SERVER_META_TTL_MS)

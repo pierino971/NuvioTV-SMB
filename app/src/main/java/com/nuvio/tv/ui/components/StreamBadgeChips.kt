@@ -45,7 +45,9 @@ import coil3.request.allowHardware
 import coil3.request.allowRgb565
 import coil3.request.crossfade
 import coil3.size.Precision
+import com.nuvio.tv.core.image.HardwareBitmapSettingInterceptor
 import com.nuvio.tv.core.network.imageNetworkFetcherFactory
+import com.nuvio.tv.data.local.ImagePerformancePreferences
 import com.nuvio.tv.domain.model.StreamBadge
 import okio.Path.Companion.toOkioPath
 import kotlin.math.round
@@ -76,6 +78,7 @@ private fun getBadgeImageLoader(context: android.content.Context): ImageLoader {
     }
     val loader = ImageLoader.Builder(appContext)
         .components {
+            add(HardwareBitmapSettingInterceptor { ImagePerformancePreferences.isHardwareBitmapsEnabled(appContext) })
             add(imageNetworkFetcherFactory())
         }
         .memoryCache {
@@ -91,7 +94,7 @@ private fun getBadgeImageLoader(context: android.content.Context): ImageLoader {
         }
         .precision(Precision.INEXACT)
         .crossfade(false)
-        .allowHardware(true)
+        .allowHardware(false)
         .allowRgb565(true)
         .build()
     badgeImageLoader = loader
