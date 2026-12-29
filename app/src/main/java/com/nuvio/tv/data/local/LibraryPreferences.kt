@@ -257,6 +257,84 @@ class LibraryPreferences internal constructor(
         return ids
     }
 
+    suspend fun getExistingServerItems(
+        profileId: Int = profileManager.activeProfileId.value
+    ): Map<String, SavedLibraryItem> {
+        val preferences = store(profileId).data.first()
+        val items = decodeSanitizedItems(
+            profileId = profileId,
+            rawItems = preferences[libraryItemsKey].orEmpty(),
+            rawUpserts = preferences[pendingUpsertKeysKey].orEmpty(),
+            rawDeletes = preferences[pendingDeleteKeysKey].orEmpty(),
+        )
+        if (items.isEmpty()) return emptyMap()
+        val serverItems = HashMap<String, SavedLibraryItem>()
+        items.forEach { item ->
+            if (item.id.isNotBlank() && item.type.isNotBlank() && ServerItemRef.isServerId(item.id)) {
+                serverItems[librarySyncIdentity(item.id, item.type)] = item
+            }
+        }
+        return serverItems
+    }
+
+    /**
+     * Updates compact display fields on existing media-server (`srv1:`) saved library items after a
+     * rescan or metadata/artwork preference change. Strictly strips `background` and `description`
+     * to preserve low-RAM TV heap limits, preserves user status/timestamps, never queues remote
+     * sync upserts, and performs zero writes when nothing changed.
+     */
+    suspend fun upsertServerDisplayItems(
+        items: List<SavedLibraryItem>,
+        profileId: Int = profileManager.activeProfileId.value
+    ): Int {
+        val incomingByIdentity = HashMap<String, SavedLibraryItem>()
+        items.forEach { item ->
+            if (item.id.isNotBlank() && item.type.isNotBlank() && ServerItemRef.isServerId(item.id)) {
+                incomingByIdentity[librarySyncIdentity(item.id, item.type)] = item
+            }
+        }
+        if (incomingByIdentity.isEmpty()) return 0
+
+        var updated = 0
+        store(profileId).edit { preferences ->
+            updated = 0
+            val rawItems = preferences[libraryItemsKey].orEmpty()
+            if (rawItems.isEmpty()) return@edit
+            val nextRawItems = HashSet<String>(rawItems.size)
+            for (raw in rawItems) {
+                val parsed = decodeJsonOrNull(raw, SavedLibraryItem::class.java)
+                if (parsed != null && parsed.id.isNotBlank() && parsed.type.isNotBlank() && ServerItemRef.isServerId(parsed.id)) {
+                    val incoming = incomingByIdentity[librarySyncIdentity(parsed.id, parsed.type)]
+                    if (incoming != null && (!parsed.serverDisplayFieldsEqual(incoming) || parsed.background != null || parsed.description != null)) {
+                        val compacted = parsed.copy(
+                            name = incoming.name,
+                            poster = incoming.poster,
+                            posterShape = incoming.posterShape,
+                            background = null,
+                            description = null,
+                            releaseInfo = incoming.releaseInfo,
+                            imdbRating = incoming.imdbRating,
+                            genres = incoming.genres,
+                            addonBaseUrl = incoming.addonBaseUrl,
+                            logo = incoming.logo
+                        )
+                        nextRawItems.add(gson.toJson(compacted))
+                        updated++
+                    } else {
+                        nextRawItems.add(raw)
+                    }
+                } else {
+                    nextRawItems.add(raw)
+                }
+            }
+            if (updated > 0) {
+                preferences[libraryItemsKey] = nextRawItems
+                decodedItemsCache.remove(profileId)
+            }
+        }
+        return updated
+    }
+
     suspend fun compactBloatedServerItems(
         profileId: Int = profileManager.activeProfileId.value
     ): Int {
@@ -662,3 +740,13 @@ class LibraryPreferences internal constructor(
         }
     }
 }
+
+internal fun SavedLibraryItem.serverDisplayFieldsEqual(other: SavedLibraryItem): Boolean =
+    name == other.name &&
+        poster == other.poster &&
+        posterShape == other.posterShape &&
+        logo == other.logo &&
+        releaseInfo == other.releaseInfo &&
+        imdbRating == other.imdbRating &&
+        genres == other.genres &&
+        addonBaseUrl == other.addonBaseUrl

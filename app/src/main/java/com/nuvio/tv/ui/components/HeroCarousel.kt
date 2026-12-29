@@ -317,13 +317,14 @@ private fun HeroCarouselSlide(
         status = item.status,
         isSeries = item.apiType.equals("series", ignoreCase = true) || item.apiType.equals("tv", ignoreCase = true)
     )
+    val metadataSourceBadge = rememberMetadataSourceBadgeText(item.metadataSource)
     val ratingText = remember(item.imdbRating, showImdbRatings) {
         item.imdbRating
             ?.takeIf { showImdbRatings }
             ?.let { String.format("%.1f", it) }
     }
     val hasMdbListRatings = mdbListShowOnHero && item.mdbListRatings?.isEmpty() == false
-    val hasMetaBadge = ageRatingBadge != null || statusBadge != null
+    val hasMetaBadge = ageRatingBadge != null || statusBadge != null || metadataSourceBadge != null
     // As in the Modern hero: MDBList replaces the IMDb entry, and badges pull IMDb into the second row.
     val showImdb = ratingText != null && !hasMdbListRatings
     val showImdbInPrimary = showImdb && !hasMetaBadge
@@ -426,6 +427,13 @@ private fun HeroCarouselSlide(
                         textStyle = MaterialTheme.typography.labelMedium,
                         contentColor = NuvioTheme.colors.TextPrimary
                     )
+                    if (metadataSourceBadge != null && item.metadataSource != null) {
+                        HeroMetadataSourceBadge(
+                            text = metadataSourceBadge,
+                            source = item.metadataSource,
+                            textStyle = MaterialTheme.typography.labelMedium
+                        )
+                    }
                     if (hasMetaBadge && (showImdb || hasMdbListRatings)) HeroCarouselMetaDivider()
                     if (showImdb) HeroCarouselImdbMeta(ratingText.orEmpty())
                     if (hasMdbListRatings) {

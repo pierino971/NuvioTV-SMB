@@ -9,6 +9,7 @@ import com.nuvio.tv.data.mediaserver.ServerTitle
 import com.nuvio.tv.domain.model.ContentType
 import com.nuvio.tv.domain.model.Meta
 import com.nuvio.tv.domain.model.MetaCastMember
+import com.nuvio.tv.domain.model.MetaCompany
 import com.nuvio.tv.domain.model.MetaPreview
 import com.nuvio.tv.domain.model.PosterShape
 import com.nuvio.tv.domain.model.Video
@@ -16,9 +17,17 @@ import kotlin.math.roundToInt
 
 internal class SmbMapper(
     private val connectionId: String,
+    private val preferLocalArtwork: Boolean = true,
     private val resolveLocalArtUrl: (String?) -> String? = { null }
 ) {
     fun ref(itemId: String): String = ServerItemRef(connectionId, itemId).encode()
+
+    private fun resolveArt(localPath: String?, remoteUrl: String?): String? =
+        if (preferLocalArtwork) {
+            resolveLocalArtUrl(localPath) ?: remoteUrl
+        } else {
+            remoteUrl ?: resolveLocalArtUrl(localPath)
+        }
 
     fun movieTitle(movie: SmbIndexedMovie): ServerTitle = ServerTitle(
         preview = MetaPreview(
@@ -26,39 +35,65 @@ internal class SmbMapper(
             type = ContentType.MOVIE,
             rawType = ServerMediaKind.MOVIE.contentType,
             name = movie.displayTitle,
-            poster = movie.metadata.posterUrl ?: resolveLocalArtUrl(movie.localPosterPath),
+            poster = resolveArt(movie.localPosterPath, movie.metadata.posterUrl),
             posterShape = PosterShape.POSTER,
-            background = movie.metadata.backdropUrl ?: resolveLocalArtUrl(movie.localBackdropPath),
-            logo = movie.metadata.logoUrl ?: resolveLocalArtUrl(movie.localLogoPath),
+            background = resolveArt(movie.localBackdropPath, movie.metadata.backdropUrl),
+            logo = resolveArt(movie.localLogoPath, movie.metadata.logoUrl),
             description = movie.metadata.overview,
             releaseInfo = movie.displayYear?.toString(),
             imdbRating = movie.metadata.rating?.toRoundedRatingFloat(),
             genres = movie.metadata.genres,
+            runtime = movie.metadata.runtimeMinutes?.let { "$it min" },
+            status = movie.metadata.status,
+            ageRating = movie.metadata.ageRating,
+            language = movie.metadata.language,
             released = movie.metadata.releaseDate,
-            imdbId = movie.externalIds.imdb
+            country = movie.metadata.country,
+            imdbId = movie.externalIds.imdb,
+            director = movie.metadata.directors,
+            writer = movie.metadata.writers,
+            metadataSource = movie.metadata.effectiveMetadataSource.toDomain()
         ),
         externalIds = movie.externalIds.toTrackingExternalIds()
     )
 
-    fun seriesTitle(series: SmbIndexedSeries): ServerTitle = ServerTitle(
-        preview = MetaPreview(
-            id = ref(series.id),
-            type = ContentType.SERIES,
-            rawType = ServerMediaKind.SERIES.contentType,
-            name = series.displayTitle,
-            poster = series.metadata.posterUrl ?: resolveLocalArtUrl(series.localPosterPath),
-            posterShape = PosterShape.POSTER,
-            background = series.metadata.backdropUrl ?: resolveLocalArtUrl(series.localBackdropPath),
-            logo = series.metadata.logoUrl ?: resolveLocalArtUrl(series.localLogoPath),
-            description = series.metadata.overview,
-            releaseInfo = series.releaseInfo(),
-            imdbRating = series.metadata.rating?.toRoundedRatingFloat(),
-            genres = series.metadata.genres,
-            released = series.metadata.releaseDate,
-            imdbId = series.externalIds.imdb
-        ),
-        externalIds = series.externalIds.toTrackingExternalIds()
-    )
+    fun seriesTitle(series: SmbIndexedSeries): ServerTitle {
+        val seasonCount = series.episodes
+            .asSequence()
+            .map { it.season }
+            .filter { it > 0 }
+            .distinct()
+            .count()
+            .takeIf { it > 0 }
+        return ServerTitle(
+            preview = MetaPreview(
+                id = ref(series.id),
+                type = ContentType.SERIES,
+                rawType = ServerMediaKind.SERIES.contentType,
+                name = series.displayTitle,
+                poster = resolveArt(series.localPosterPath, series.metadata.posterUrl),
+                posterShape = PosterShape.POSTER,
+                background = resolveArt(series.localBackdropPath, series.metadata.backdropUrl),
+                logo = resolveArt(series.localLogoPath, series.metadata.logoUrl),
+                description = series.metadata.overview,
+                releaseInfo = series.releaseInfo(),
+                imdbRating = series.metadata.rating?.toRoundedRatingFloat(),
+                genres = series.metadata.genres,
+                runtime = series.metadata.runtimeMinutes?.let { "$it min" },
+                status = series.metadata.status,
+                ageRating = series.metadata.ageRating,
+                language = series.metadata.language,
+                released = series.metadata.releaseDate,
+                country = series.metadata.country,
+                imdbId = series.externalIds.imdb,
+                director = series.metadata.directors,
+                writer = series.metadata.writers,
+                seasonCount = seasonCount,
+                metadataSource = series.metadata.effectiveMetadataSource.toDomain()
+            ),
+            externalIds = series.externalIds.toTrackingExternalIds()
+        )
+    }
 
     fun movieDetails(movie: SmbIndexedMovie): ServerItemDetails {
         val externalIds = movie.externalIds.toTrackingExternalIds()
@@ -68,10 +103,10 @@ internal class SmbMapper(
                 type = ContentType.MOVIE,
                 rawType = ServerMediaKind.MOVIE.contentType,
                 name = movie.displayTitle,
-                poster = movie.metadata.posterUrl ?: resolveLocalArtUrl(movie.localPosterPath),
+                poster = resolveArt(movie.localPosterPath, movie.metadata.posterUrl),
                 posterShape = PosterShape.POSTER,
-                background = movie.metadata.backdropUrl ?: resolveLocalArtUrl(movie.localBackdropPath),
-                logo = movie.metadata.logoUrl ?: resolveLocalArtUrl(movie.localLogoPath),
+                background = resolveArt(movie.localBackdropPath, movie.metadata.backdropUrl),
+                logo = resolveArt(movie.localLogoPath, movie.metadata.logoUrl),
                 description = movie.metadata.overview,
                 releaseInfo = movie.displayYear?.toString(),
                 status = movie.metadata.status,
@@ -85,13 +120,15 @@ internal class SmbMapper(
                     MetaCastMember(name = person.name, character = person.role, photo = person.photo)
                 },
                 videos = emptyList(),
+                productionCompanies = movie.metadata.studios.map { MetaCompany(name = it) },
                 ageRating = movie.metadata.ageRating,
-                country = null,
+                country = movie.metadata.country,
                 awards = null,
-                language = null,
+                language = movie.metadata.language,
                 links = emptyList(),
                 imdbId = externalIds.imdb,
-                released = movie.metadata.releaseDate
+                released = movie.metadata.releaseDate,
+                metadataSource = movie.metadata.effectiveMetadataSource.toDomain()
             ),
             externalIds = externalIds
         )
@@ -99,16 +136,17 @@ internal class SmbMapper(
 
     fun seriesDetails(series: SmbIndexedSeries): ServerItemDetails {
         val externalIds = series.externalIds.toTrackingExternalIds()
+        val seasonPosters = resolveSeasonPosters(series)
         return ServerItemDetails(
             meta = Meta(
                 id = ref(series.id),
                 type = ContentType.SERIES,
                 rawType = ServerMediaKind.SERIES.contentType,
                 name = series.displayTitle,
-                poster = series.metadata.posterUrl ?: resolveLocalArtUrl(series.localPosterPath),
+                poster = resolveArt(series.localPosterPath, series.metadata.posterUrl),
                 posterShape = PosterShape.POSTER,
-                background = series.metadata.backdropUrl ?: resolveLocalArtUrl(series.localBackdropPath),
-                logo = series.metadata.logoUrl ?: resolveLocalArtUrl(series.localLogoPath),
+                background = resolveArt(series.localBackdropPath, series.metadata.backdropUrl),
+                logo = resolveArt(series.localLogoPath, series.metadata.logoUrl),
                 description = series.metadata.overview,
                 releaseInfo = series.releaseInfo(),
                 status = series.metadata.status,
@@ -121,20 +159,34 @@ internal class SmbMapper(
                 castMembers = series.metadata.cast.map { person ->
                     MetaCastMember(name = person.name, character = person.role, photo = person.photo)
                 },
-                videos = series.episodes.map(::episodeVideo),
+                videos = series.episodes.map { episode ->
+                    episodeVideo(episode, seasonPosters[episode.season])
+                },
+                networks = series.metadata.studios.map { MetaCompany(name = it) },
                 ageRating = series.metadata.ageRating,
-                country = null,
+                country = series.metadata.country,
                 awards = null,
-                language = null,
+                language = series.metadata.language,
                 links = emptyList(),
                 imdbId = externalIds.imdb,
-                released = series.metadata.releaseDate
+                released = series.metadata.releaseDate,
+                seasonPosters = seasonPosters,
+                metadataSource = series.metadata.effectiveMetadataSource.toDomain()
             ),
             externalIds = externalIds
         )
     }
 
-    fun episodeVideo(episode: SmbIndexedEpisode): Video {
+    fun resolveSeasonPosters(series: SmbIndexedSeries): Map<Int, String> {
+        if (series.localSeasonPosterPaths.isEmpty()) return emptyMap()
+        return buildMap(series.localSeasonPosterPaths.size) {
+            series.localSeasonPosterPaths.forEach { (season, path) ->
+                resolveLocalArtUrl(path)?.let { url -> put(season, url) }
+            }
+        }
+    }
+
+    fun episodeVideo(episode: SmbIndexedEpisode, seasonPoster: String? = null): Video {
         val defaultTitle = if (episode.endEpisode != null && episode.endEpisode > episode.episode) {
             "Episodes ${episode.episode}-${episode.endEpisode}"
         } else {
@@ -144,13 +196,14 @@ internal class SmbMapper(
             id = ref(episode.id),
             title = episode.title?.takeIf { it.isNotBlank() } ?: defaultTitle,
             released = episode.airDate,
-            thumbnail = episode.thumbnailUrl,
+            thumbnail = resolveArt(episode.localThumbnailPath, episode.thumbnailUrl),
             season = episode.season,
             episode = episode.episode,
             overview = episode.overview,
             runtime = episode.runtimeMinutes,
             rating = episode.rating,
-            available = episode.files.isNotEmpty()
+            available = episode.files.isNotEmpty(),
+            seasonPoster = seasonPoster
         )
     }
 

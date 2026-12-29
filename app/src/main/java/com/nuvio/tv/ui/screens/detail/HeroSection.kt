@@ -83,9 +83,11 @@ import com.nuvio.tv.domain.model.Video
 import com.nuvio.tv.domain.model.NextToWatch
 import com.nuvio.tv.domain.model.isSeriesWithWatchableEpisodes
 import com.nuvio.tv.domain.model.isWatchedAsOneItem
+import com.nuvio.tv.ui.components.HeroMetadataSourceBadge
 import com.nuvio.tv.ui.components.ImdbRatingSourceLabel
 import com.nuvio.tv.ui.components.MDBListRatingsRow
 import com.nuvio.tv.ui.components.SynopsisDescription
+import com.nuvio.tv.ui.components.rememberMetadataSourceBadgeText
 import com.nuvio.tv.ui.theme.NuvioTheme
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bookmark
@@ -99,6 +101,7 @@ import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.graphics.painter.Painter
 import coil3.request.ImageRequest
 import coil3.request.crossfade
@@ -155,10 +158,19 @@ fun HeroContentSection(
     val canToggleWatched = remember(meta) {
         meta.isWatchedAsOneItem() || meta.isSeriesWithWatchableEpisodes()
     }
-    val logoModel =remember(context, meta.logo) {
+    val density = LocalDensity.current
+    val configuration = LocalConfiguration.current
+    val logoMaxWidthPx = remember(density, configuration.screenWidthDp) {
+        with(density) { (configuration.screenWidthDp.dp * 0.4f).roundToPx().coerceIn(240, 960) }
+    }
+    val logoMaxHeightPx = remember(density) {
+        with(density) { 100.dp.roundToPx().coerceIn(80, 320) }
+    }
+    val logoModel = remember(context, meta.logo, logoMaxWidthPx, logoMaxHeightPx) {
         meta.logo?.let { logo ->
             ImageRequest.Builder(context)
                 .data(logo)
+                .size(width = logoMaxWidthPx, height = logoMaxHeightPx)
                 .crossfade(true)
                 .build()
         }
@@ -901,8 +913,10 @@ private fun MetaInfoRow(
             }
         }
 
-        // Secondary row: Runtime, Age Rating, Status, Country, Language
-        if (ageRatingBadge != null || statusBadge != null || secondaryItems.isNotEmpty()) {
+        // Secondary row: Runtime, Age Rating, Status, Metadata Source, Country, Language
+        val metadataSourceBadge = rememberMetadataSourceBadgeText(meta.metadataSource)
+        val hasPrimaryBadges = ageRatingBadge != null || statusBadge != null || metadataSourceBadge != null
+        if (hasPrimaryBadges || secondaryItems.isNotEmpty()) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.md),
                 verticalAlignment = Alignment.CenterVertically
@@ -925,7 +939,14 @@ private fun MetaInfoRow(
                         )
                     }
                 }
-                if ((ageRatingBadge != null || statusBadge != null) && secondaryItems.isNotEmpty()) {
+                if (metadataSourceBadge != null && meta.metadataSource != null) {
+                    HeroMetadataSourceBadge(
+                        text = metadataSourceBadge,
+                        source = meta.metadataSource,
+                        textStyle = MaterialTheme.typography.labelMedium
+                    )
+                }
+                if (hasPrimaryBadges && secondaryItems.isNotEmpty()) {
                     MetaInfoDivider()
                 }
                 secondaryItems.forEachIndexed { index, value ->

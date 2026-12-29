@@ -39,6 +39,7 @@ import com.nuvio.tv.data.mediaserver.formatEpochDateTime
 import com.nuvio.tv.data.mediaserver.formatExternalIdsSummary
 import com.nuvio.tv.data.mediaserver.formatFileSizeWithBytes
 import com.nuvio.tv.data.mediaserver.formatMediaFileDetailsReport
+import com.nuvio.tv.data.mediaserver.formatMetadataSourceLabel
 import com.nuvio.tv.data.mediaserver.loadMediaFileDetails
 import com.nuvio.tv.ui.screens.settings.SettingsDialogActionButton
 import com.nuvio.tv.ui.screens.settings.SettingsDialogActionRow
@@ -136,6 +137,15 @@ fun MediaFileDetailsDialog(
                                 }
                                 formatExternalIdsSummary(details.externalIds)?.let { ids ->
                                     DetailLine("Matched IDs", ids)
+                                }
+                                details.metadataSource?.let { source ->
+                                    DetailLine("Metadata Source", formatMetadataSourceLabel(source))
+                                }
+                                details.nfoPath?.takeIf { it.isNotBlank() }?.let { nfo ->
+                                    DetailLine("NFO File", nfo)
+                                }
+                                details.artworkSource?.takeIf { it.isNotBlank() }?.let { artSrc ->
+                                    DetailLine("Artwork Source", artSrc)
                                 }
                                 details.tmdbMatched?.let { matched ->
                                     DetailLine("TMDB", if (matched) "Matched" else "Not matched")

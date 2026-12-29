@@ -17,7 +17,7 @@ import kotlinx.coroutines.withContext
 
 internal object SmbArtworkLink {
     internal const val PATH_PREFIX = "/smb-art/"
-    private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp")
+    private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "tbn")
 
     fun isArtworkExtension(path: String): Boolean {
         val ext = path.substringAfterLast('.', "").lowercase()
@@ -29,23 +29,37 @@ internal object SmbArtworkLink {
         return parse(url) != null
     }
 
-    fun cacheKey(connectionId: String, relativePath: String): String {
+    fun cacheKey(connectionId: String, relativePath: String, version: String? = null): String {
         val norm = normalizeSmbRelativePath(relativePath)
-        return "smb-art:$connectionId:$norm"
+        val cleanVersion = version?.trim()?.takeIf { it.isNotEmpty() }
+        return if (cleanVersion != null) {
+            "smb-art:$connectionId:$norm:$cleanVersion"
+        } else {
+            "smb-art:$connectionId:$norm"
+        }
     }
 
     fun buildUrl(
         port: Int,
         connectionId: String,
         relativePath: String,
-        sessionToken: String
+        sessionToken: String,
+        version: String? = null
     ): String {
         val norm = normalizeSmbRelativePath(relativePath)
         val encodedConnId = URLEncoder.encode(connectionId, "UTF-8").replace("+", "%20")
         val encodedPath = encodeBase64UrlNoPad(norm.encodeToByteArray())
         val fileName = norm.substringAfterLast('/').ifBlank { "poster.jpg" }
         val encodedFileName = URLEncoder.encode(fileName, "UTF-8").replace("+", "%20")
-        return "http://127.0.0.1:$port$PATH_PREFIX$encodedConnId/$encodedPath/$encodedFileName?t=$sessionToken"
+        val base = "http://127.0.0.1:$port$PATH_PREFIX$encodedConnId/$encodedPath/$encodedFileName?t=$sessionToken"
+        return withVersion(base, version)
+    }
+
+    fun withVersion(url: String, version: String?): String {
+        val cleanVersion = version?.trim()?.takeIf { it.isNotEmpty() } ?: return url
+        if (extractQueryParam(url, "v") != null) return url
+        val sep = if ('?' in url) '&' else '?'
+        return "$url${sep}v=${URLEncoder.encode(cleanVersion, "UTF-8")}"
     }
 
     fun parse(url: String): Pair<String, String>? {
@@ -151,10 +165,16 @@ class SmbArtworkInterceptor(
         val request = chain.request
         val url = request.data as? String ?: return chain.proceed()
         val (connectionId, relativePath) = SmbArtworkLink.parse(url) ?: return chain.proceed()
-        val cacheKey = SmbArtworkLink.cacheKey(connectionId, relativePath)
-        val liveUrl = withContext(resolveDispatcher) {
+        val version = SmbArtworkLink.extractQueryParam(url, "v")?.takeIf { it.isNotBlank() }
+        val cacheKey = SmbArtworkLink.cacheKey(connectionId, relativePath, version)
+        val resolvedLiveUrl = withContext(resolveDispatcher) {
             resolveLiveUrl(connectionId, relativePath)
-        } ?: url
+        }
+        val liveUrl = if (resolvedLiveUrl != null) {
+            SmbArtworkLink.withVersion(resolvedLiveUrl, version)
+        } else {
+            url
+        }
         val rewritten = request.newBuilder()
             .data(liveUrl)
             .diskCacheKey(request.diskCacheKey ?: cacheKey)

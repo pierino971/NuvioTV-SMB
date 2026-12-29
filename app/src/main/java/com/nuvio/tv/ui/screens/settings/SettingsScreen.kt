@@ -46,6 +46,7 @@ import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.FastForward
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Link
@@ -109,6 +110,7 @@ private enum class IntegrationSettingsSection {
     Hub,
     Debrid,
     Usenet,
+    Local,
     Tmdb,
     MdbList,
     AnimeSkip
@@ -252,6 +254,7 @@ fun SettingsScreen(
     val integrationHubFocusRequester = remember { FocusRequester() }
     val integrationDebridFocusRequester = remember { FocusRequester() }
     val integrationUsenetFocusRequester = remember { FocusRequester() }
+    val integrationLocalFocusRequester = remember { FocusRequester() }
     val integrationTmdbFocusRequester = remember { FocusRequester() }
     val integrationMdbListFocusRequester = remember { FocusRequester() }
     val integrationAnimeSkipFocusRequester = remember { FocusRequester() }
@@ -670,6 +673,7 @@ fun SettingsScreen(
                                 integrationHubFocusRequester = integrationHubFocusRequester,
                                 integrationDebridFocusRequester = integrationDebridFocusRequester,
                                 integrationUsenetFocusRequester = integrationUsenetFocusRequester,
+                                integrationLocalFocusRequester = integrationLocalFocusRequester,
                                 integrationTmdbFocusRequester = integrationTmdbFocusRequester,
                                 integrationMdbListFocusRequester = integrationMdbListFocusRequester,
                                 integrationAnimeSkipFocusRequester = integrationAnimeSkipFocusRequester,
@@ -836,6 +840,7 @@ fun SettingsScreen(
                         integrationHubFocusRequester = integrationHubFocusRequester,
                         integrationDebridFocusRequester = integrationDebridFocusRequester,
                         integrationUsenetFocusRequester = integrationUsenetFocusRequester,
+                        integrationLocalFocusRequester = integrationLocalFocusRequester,
                         integrationTmdbFocusRequester = integrationTmdbFocusRequester,
                         integrationMdbListFocusRequester = integrationMdbListFocusRequester,
                         integrationAnimeSkipFocusRequester = integrationAnimeSkipFocusRequester,
@@ -872,6 +877,7 @@ private fun SettingsDetailPane(
     integrationHubFocusRequester: FocusRequester,
     integrationDebridFocusRequester: FocusRequester,
     integrationUsenetFocusRequester: FocusRequester,
+    integrationLocalFocusRequester: FocusRequester,
     integrationTmdbFocusRequester: FocusRequester,
     integrationMdbListFocusRequester: FocusRequester,
     integrationAnimeSkipFocusRequester: FocusRequester,
@@ -975,6 +981,7 @@ private fun SettingsDetailPane(
             hubFocusRequester = integrationHubFocusRequester,
             debridFocusRequester = integrationDebridFocusRequester,
             usenetFocusRequester = integrationUsenetFocusRequester,
+            localFocusRequester = integrationLocalFocusRequester,
             tmdbFocusRequester = integrationTmdbFocusRequester,
             mdbListFocusRequester = integrationMdbListFocusRequester,
             animeSkipFocusRequester = integrationAnimeSkipFocusRequester,
@@ -1103,6 +1110,7 @@ private fun IntegrationSettingsContent(
     hubFocusRequester: FocusRequester,
     debridFocusRequester: FocusRequester,
     usenetFocusRequester: FocusRequester,
+    localFocusRequester: FocusRequester,
     tmdbFocusRequester: FocusRequester,
     mdbListFocusRequester: FocusRequester,
     animeSkipFocusRequester: FocusRequester,
@@ -1116,6 +1124,7 @@ private fun IntegrationSettingsContent(
             initialFocusRequester ?: hubFocusRequester
         IntegrationSettingsSection.Debrid -> debridFocusRequester
         IntegrationSettingsSection.Usenet -> usenetFocusRequester
+        IntegrationSettingsSection.Local -> localFocusRequester
         IntegrationSettingsSection.Tmdb -> tmdbFocusRequester
         IntegrationSettingsSection.MdbList -> mdbListFocusRequester
         IntegrationSettingsSection.AnimeSkip -> animeSkipFocusRequester
@@ -1130,6 +1139,7 @@ private fun IntegrationSettingsContent(
             IntegrationSettingsSection.Hub -> hubEntryFocusRequester
             IntegrationSettingsSection.Debrid -> debridFocusRequester
             IntegrationSettingsSection.Usenet -> usenetFocusRequester
+            IntegrationSettingsSection.Local -> localFocusRequester
             IntegrationSettingsSection.Tmdb -> tmdbFocusRequester
             IntegrationSettingsSection.MdbList -> mdbListFocusRequester
             IntegrationSettingsSection.AnimeSkip -> animeSkipFocusRequester
@@ -1179,6 +1189,19 @@ private fun IntegrationSettingsContent(
                                     leadingIcon = Icons.Default.Dns,
                                     onClick = { onSelectSection(IntegrationSettingsSection.Usenet) },
                                     modifier = if (hubEntryTargetSection == IntegrationSettingsSection.Usenet) {
+                                        Modifier.focusRequester(hubEntryFocusRequester)
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                            }
+                            item(key = "integration_hub_local") {
+                                SettingsActionRow(
+                                    title = stringResource(R.string.local_metadata_nav_title),
+                                    subtitle = stringResource(R.string.local_metadata_nav_subtitle),
+                                    leadingIcon = Icons.Default.Folder,
+                                    onClick = { onSelectSection(IntegrationSettingsSection.Local) },
+                                    modifier = if (hubEntryTargetSection == IntegrationSettingsSection.Local) {
                                         Modifier.focusRequester(hubEntryFocusRequester)
                                     } else {
                                         Modifier
@@ -1239,6 +1262,12 @@ private fun IntegrationSettingsContent(
 
         IntegrationSettingsSection.Usenet -> {
             UsenetSettingsContent(initialFocusRequester = usenetFocusRequester)
+        }
+
+        IntegrationSettingsSection.Local -> {
+            LocalMetadataSettingsContent(
+                initialFocusRequester = localFocusRequester
+            )
         }
 
         IntegrationSettingsSection.Tmdb -> {

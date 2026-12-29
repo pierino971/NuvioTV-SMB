@@ -4,6 +4,7 @@ import com.nuvio.tv.core.tracking.TrackingExternalIds
 import com.nuvio.tv.domain.model.ContentType
 import com.nuvio.tv.domain.model.Meta
 import com.nuvio.tv.domain.model.MetaPreview
+import com.nuvio.tv.domain.model.MetadataSource
 import com.nuvio.tv.domain.model.Subtitle
 import kotlinx.serialization.Serializable
 
@@ -303,6 +304,9 @@ data class ServerItemFileDetails(
     val parsedYear: Int? = null,
     val externalIds: TrackingExternalIds = TrackingExternalIds(),
     val tmdbMatched: Boolean? = null,
+    val metadataSource: MetadataSource? = null,
+    val nfoPath: String? = null,
+    val artworkSource: String? = null,
     val localArtworkPaths: List<String> = emptyList(),
     val files: List<ServerFileDetailEntry> = emptyList(),
     val note: String? = null

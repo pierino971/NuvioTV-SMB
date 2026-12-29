@@ -72,8 +72,10 @@ import com.nuvio.tv.core.player.LocalBackgroundTrailerController
 import com.nuvio.tv.ui.components.BackgroundTrailerRequestEffect
 import com.nuvio.tv.ui.components.AutoScrollingText
 import com.nuvio.tv.ui.components.HeroAgeRatingStatusBadges
+import com.nuvio.tv.ui.components.HeroMetadataSourceBadge
 import com.nuvio.tv.ui.components.heroAgeRatingBadgeText
 import com.nuvio.tv.ui.components.rememberHeroStatusBadgeText
+import com.nuvio.tv.ui.components.rememberMetadataSourceBadgeText
 
 private data class ModernHeroSecondaryMeta(
     val highlightText: String?,
@@ -784,8 +786,9 @@ private fun HeroTitleContent(
         val secondaryHighlightText = secondaryMeta.highlightText
         val ageRatingBadge = secondaryMeta.ageRating
         val statusBadge = secondaryMeta.status
+        val metadataSourceBadge = rememberMetadataSourceBadgeText(preview.metadataSource)
         val secondaryDetails = secondaryMeta.details
-        val hasSecondaryBadge = ageRatingBadge != null || statusBadge != null
+        val hasSecondaryBadge = ageRatingBadge != null || statusBadge != null || metadataSourceBadge != null
         val hasImdbRatingForLayout = !preview.imdbText.isNullOrBlank()
         val hasMdbListRatings = mdbListShowOnHero && preview.mdbListRatings != null && !preview.mdbListRatings.isEmpty()
         // When MDBList ratings are shown, don't reserve space for standalone IMDb badge.
@@ -875,7 +878,7 @@ private fun HeroTitleContent(
             }
         }
 
-        if (secondaryHighlightText != null || ageRatingBadge != null || reserveImdbInSecondary || statusBadge != null || secondaryDetails.isNotEmpty() || hasMdbListRatings) {
+        if (secondaryHighlightText != null || hasSecondaryBadge || reserveImdbInSecondary || secondaryDetails.isNotEmpty() || hasMdbListRatings) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -884,7 +887,7 @@ private fun HeroTitleContent(
                 horizontalArrangement = Arrangement.spacedBy(metaSpacing)
             ) {
                 val semiBoldLabelMedium = remember(labelMedium) { labelMedium.copy(fontWeight = FontWeight.SemiBold) }
-        secondaryHighlightText?.let { text ->
+                secondaryHighlightText?.let { text ->
                     NuvioFastText(
                         text = text,
                         style = semiBoldLabelMedium,
@@ -905,7 +908,14 @@ private fun HeroTitleContent(
                     textStyle = labelMedium,
                     contentColor = NuvioTheme.colors.TextPrimary
                 )
-                if ((ageRatingBadge != null || statusBadge != null) && (reserveImdbInSecondary || secondaryDetails.isNotEmpty() || hasMdbListRatings)) {
+                if (metadataSourceBadge != null && preview.metadataSource != null) {
+                    HeroMetadataSourceBadge(
+                        text = metadataSourceBadge,
+                        source = preview.metadataSource,
+                        textStyle = labelMedium
+                    )
+                }
+                if (hasSecondaryBadge && (reserveImdbInSecondary || secondaryDetails.isNotEmpty() || hasMdbListRatings)) {
                     HeroMetaDivider(
                         scale = metaScale,
                         visible = showImdbInSecondary || secondaryDetails.isNotEmpty() || hasMdbListRatings

@@ -11,6 +11,7 @@ import com.nuvio.tv.core.tmdb.TmdbCollectionSourceResolver
 import com.nuvio.tv.core.util.hasNoReleaseInfo
 import com.nuvio.tv.core.util.isUnreleased
 import com.nuvio.tv.core.trakt.TraktPublicListSourceResolver
+import com.nuvio.tv.data.mediaserver.ServerItemRef
 import com.nuvio.tv.data.trailer.TrailerPlaybackSource
 import com.nuvio.tv.data.trailer.TrailerService
 import com.nuvio.tv.data.local.CollectionsDataStore
@@ -683,6 +684,7 @@ class FolderDetailViewModel @Inject constructor(
                     if (meta.mdbListRatings != null) continue
                     if (meta.id in mdbBatchNegativeIds) continue
                     if (meta.id.startsWith("__placeholder")) continue
+                    if (ServerItemRef.isServerId(meta.id)) continue
                     itemsToFetch.add(meta)
                 }
             }
@@ -1250,6 +1252,11 @@ class FolderDetailViewModel @Inject constructor(
     }
 
     fun onItemFocused(item: MetaPreview) {
+        if (ServerItemRef.isServerId(item.id)) {
+            if (_enrichingItemId.value != null) _enrichingItemId.value = null
+            enrichFocusJob?.cancel()
+            return
+        }
         // Clear enriching for previous item immediately.
         if (_enrichingItemId.value != null && _enrichingItemId.value != item.id) {
             _enrichingItemId.value = null
@@ -1491,6 +1498,7 @@ class FolderDetailViewModel @Inject constructor(
         fallbackUrl: String? = null
     ) {
         if (!AppFeaturePolicy.inAppTrailerPlaybackEnabled) return
+        if (ServerItemRef.isServerId(itemId)) return
         // The Modern layout only passes the item id: take the addon's trailers
         // from the item itself, as the home screen does.
         val folderItem = if (fallbackYtId == null || fallbackUrl == null) findItemById(itemId) else null
@@ -1642,6 +1650,7 @@ class FolderDetailViewModel @Inject constructor(
      * Mirrors HomeViewModel.preloadAdjacentItem behavior.
      */
     fun preloadAdjacentItem(item: MetaPreview) {
+        if (ServerItemRef.isServerId(item.id)) return
         if (item.id in enrichedItemIds) return
         if (item.id in prefetchedTmdbIds || item.id in prefetchedExternalMetaIds) return
         if (pendingAdjacentPrefetchItemId == item.id) return

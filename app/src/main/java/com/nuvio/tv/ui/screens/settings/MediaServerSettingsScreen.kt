@@ -249,10 +249,23 @@ internal fun MediaServerSettingsContent(
                     if (isSmb) {
                         item(key = "smb_status_row") {
                             val statusText = when {
-                                activeProgress != null ->
-                                    "${activeProgress.phase.name}: ${activeProgress.scannedDirs} dirs, ${activeProgress.foundVideos} videos (${activeProgress.enrichedItems}/${activeProgress.totalToEnrich} TMDB)"
-                                summary != null ->
-                                    "${summary.movieCount} movies · ${summary.seriesCount} series · ${summary.episodeCount} episodes (${summary.fileCount} files)"
+                                activeProgress != null -> {
+                                    val tmdbSuffix = if (activeProgress.totalToEnrich > 0) {
+                                        " (${activeProgress.enrichedItems}/${activeProgress.totalToEnrich} TMDB)"
+                                    } else {
+                                        ""
+                                    }
+                                    "${activeProgress.phase.name}: ${activeProgress.scannedDirs} dirs, ${activeProgress.foundVideos} videos$tmdbSuffix"
+                                }
+                                summary != null -> {
+                                    val base = "${summary.movieCount} movies · ${summary.seriesCount} series · ${summary.episodeCount} episodes (${summary.fileCount} files)"
+                                    val sourceParts = buildList {
+                                        if (summary.localMetadataCount > 0) add("Local: ${summary.localMetadataCount}")
+                                        if (summary.hybridMetadataCount > 0) add("Local+TMDB: ${summary.hybridMetadataCount}")
+                                        if (summary.tmdbMetadataCount > 0) add("TMDB: ${summary.tmdbMetadataCount}")
+                                    }
+                                    if (sourceParts.isNotEmpty()) "$base · ${sourceParts.joinToString(" · ")}" else base
+                                }
                                 else -> "Not indexed yet. Trigger a manual scan below."
                             }
                             SettingsActionRow(
@@ -301,11 +314,11 @@ internal fun MediaServerSettingsContent(
                             val isThisRebuilding = refreshing == connection.id &&
                                 activeRefreshOp == ServerRefreshOperation.RESCAN_FORCE_REBUILD
                             SettingsActionRow(
-                                title = if (isThisRebuilding) "Stop Metadata Rebuild" else "Force Rebuild TMDB Metadata",
+                                title = if (isThisRebuilding) "Stop Metadata Rebuild" else "Force Rebuild Metadata",
                                 subtitle = if (isThisRebuilding) {
                                     "Tap to stop — fetched items will be kept"
                                 } else {
-                                    "Re-fetch metadata & covers for all indexed files"
+                                    "Re-read .nfo files, local covers, and fallback metadata for all indexed files"
                                 },
                                 value = if (isThisRebuilding) "Stop Scan" else null,
                                 enabled = connection.enabled && (refreshing == null || isThisRebuilding),

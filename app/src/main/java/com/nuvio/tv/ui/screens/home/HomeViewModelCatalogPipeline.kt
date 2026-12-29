@@ -4,6 +4,7 @@ import android.util.Log
 import androidx.lifecycle.viewModelScope
 import com.nuvio.tv.R
 import com.nuvio.tv.core.network.NetworkResult
+import com.nuvio.tv.data.mediaserver.ServerItemRef
 import com.nuvio.tv.domain.model.Addon
 import com.nuvio.tv.domain.model.CatalogDescriptor
 import com.nuvio.tv.domain.model.CatalogRow
@@ -244,6 +245,35 @@ internal suspend fun HomeViewModel.loadAllCatalogsPipeline(
     tmdbEnrichFocusJob?.cancel()
     pendingTmdbEnrichItemId = null
     clearEnrichmentFailures()
+    _enrichedPreviews.update { current ->
+        if (current.keys.none(ServerItemRef::isServerId)) current
+        else current.filterKeys { !ServerItemRef.isServerId(it) }
+    }
+    if (_lastEnrichedPreview.value?.id?.let(ServerItemRef::isServerId) == true) {
+        _lastEnrichedPreview.value = null
+    }
+    synchronized(enrichmentMergedIds) {
+        enrichmentMergedIds.removeAll { ServerItemRef.isServerId(it) }
+    }
+    synchronized(backgroundMetaPrefetchedIds) {
+        backgroundMetaPrefetchedIds.removeAll { ServerItemRef.isServerId(it) }
+    }
+    modernCarouselRowBuildCache.clearServerRows()
+    val removedServerCwMeta = synchronized(cwMetaCache) {
+        cwMetaCache.keys.removeAll { key ->
+            ServerItemRef.isServerId(key) || ServerItemRef.isServerId(key.substringAfter(':', key))
+        }
+    }
+    val hasServerContinueWatching = _uiState.value.continueWatchingItems.any { item ->
+        val id = when (item) {
+            is ContinueWatchingItem.InProgress -> item.progress.contentId
+            is ContinueWatchingItem.NextUp -> item.info.contentId
+        }
+        ServerItemRef.isServerId(id)
+    }
+    if ((removedServerCwMeta || hasServerContinueWatching) && isReload) {
+        cwPipelineRefreshTrigger.value++
+    }
     lastHeroEnrichmentSignature = null
     lastHeroEnrichedItems = emptyList()
     heroItemOrder = emptyList()

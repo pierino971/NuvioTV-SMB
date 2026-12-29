@@ -30,6 +30,10 @@ import com.nuvio.tv.data.mediaserver.ServerSession
 import com.nuvio.tv.data.mediaserver.ServerSignIn
 import com.nuvio.tv.data.mediaserver.ServerTitle
 import com.nuvio.tv.data.mediaserver.ServerTitleQuery
+import com.nuvio.tv.domain.model.LocalMetadataConfigHolder
+import com.nuvio.tv.domain.model.LocalMetadataMode
+import com.nuvio.tv.domain.model.LocalMetadataSettings
+import com.nuvio.tv.domain.model.MetadataSource
 import com.nuvio.tv.domain.model.Subtitle
 import com.nuvio.tv.domain.model.Video
 import java.lang.ref.SoftReference
@@ -64,6 +68,7 @@ class SmbProvider internal constructor(
     private val nowMs: () -> Long = System::currentTimeMillis,
     private val workDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val metadataSettingsProvider: () -> LocalMetadataSettings = { LocalMetadataConfigHolder.current() },
 ) : ServerProvider {
     @Volatile
     private var repository: ServerRepository? = null
@@ -85,7 +90,14 @@ class SmbProvider internal constructor(
     private val transportLazy = lazy { transportProvider() }
     private val transport: SmbTransport
         get() = transportLazy.value
-    private val indexer by lazy { SmbIndexer(transport = transport, enricher = enricher, nowMs = nowMs) }
+    private val indexer by lazy {
+        SmbIndexer(
+            transport = transport,
+            enricher = enricher,
+            nowMs = nowMs,
+            metadataSettingsProvider = metadataSettingsProvider,
+        )
+    }
 
     private val lock = Any()
     private val connectionMutexes = mutableMapOf<String, Mutex>()
@@ -431,12 +443,12 @@ class SmbProvider internal constructor(
                 }
                 val artPaths = buildList {
                     pageSlice.forEach { m ->
-                        if (m.metadata.posterUrl == null) m.localPosterPath?.let(::add)
-                        if (m.metadata.backdropUrl == null) m.localBackdropPath?.let(::add)
-                        if (m.metadata.logoUrl == null) m.localLogoPath?.let(::add)
+                        m.localPosterPath?.let(::add)
+                        m.localBackdropPath?.let(::add)
+                        m.localLogoPath?.let(::add)
                     }
                 }
-                val mapper = mapperFor(session, artPaths)
+                val mapper = mapperFor(session, artPaths, indexed.fileFingerprints)
                 return ServerPage(items = pageSlice.map(mapper::movieTitle), totalCount = movies.size)
             }
             ServerMediaKind.SERIES -> {
@@ -448,12 +460,12 @@ class SmbProvider internal constructor(
                 }
                 val artPaths = buildList {
                     pageSlice.forEach { s ->
-                        if (s.metadata.posterUrl == null) s.localPosterPath?.let(::add)
-                        if (s.metadata.backdropUrl == null) s.localBackdropPath?.let(::add)
-                        if (s.metadata.logoUrl == null) s.localLogoPath?.let(::add)
+                        s.localPosterPath?.let(::add)
+                        s.localBackdropPath?.let(::add)
+                        s.localLogoPath?.let(::add)
                     }
                 }
-                val mapper = mapperFor(session, artPaths)
+                val mapper = mapperFor(session, artPaths, indexed.fileFingerprints)
                 return ServerPage(items = pageSlice.map(mapper::seriesTitle), totalCount = series.size)
             }
             else -> {
@@ -468,20 +480,20 @@ class SmbProvider internal constructor(
                         when (entry) {
                             is PageItem.Movie -> {
                                 val m = entry.movie
-                                if (m.metadata.posterUrl == null) m.localPosterPath?.let(::add)
-                                if (m.metadata.backdropUrl == null) m.localBackdropPath?.let(::add)
-                                if (m.metadata.logoUrl == null) m.localLogoPath?.let(::add)
+                                m.localPosterPath?.let(::add)
+                                m.localBackdropPath?.let(::add)
+                                m.localLogoPath?.let(::add)
                             }
                             is PageItem.Series -> {
                                 val s = entry.series
-                                if (s.metadata.posterUrl == null) s.localPosterPath?.let(::add)
-                                if (s.metadata.backdropUrl == null) s.localBackdropPath?.let(::add)
-                                if (s.metadata.logoUrl == null) s.localLogoPath?.let(::add)
+                                s.localPosterPath?.let(::add)
+                                s.localBackdropPath?.let(::add)
+                                s.localLogoPath?.let(::add)
                             }
                         }
                     }
                 }
-                val mapper = mapperFor(session, artPaths)
+                val mapper = mapperFor(session, artPaths, indexed.fileFingerprints)
                 val titles = pageSlice.map { entry ->
                     when (entry) {
                         is PageItem.Movie -> mapper.movieTitle(entry.movie)
@@ -652,11 +664,11 @@ class SmbProvider internal constructor(
         index.libraries.values.forEach { lib ->
             lib.movies.firstOrNull { it.id == itemId }?.let { movie ->
                 val artPaths = listOfNotNull(
-                    movie.localPosterPath.takeIf { movie.metadata.posterUrl == null },
-                    movie.localBackdropPath.takeIf { movie.metadata.backdropUrl == null },
-                    movie.localLogoPath.takeIf { movie.metadata.logoUrl == null },
+                    movie.localPosterPath,
+                    movie.localBackdropPath,
+                    movie.localLogoPath,
                 )
-                return mapperFor(session, artPaths).movieDetails(movie)
+                return mapperFor(session, artPaths, lib.fileFingerprints).movieDetails(movie)
             }
         }
 
@@ -793,17 +805,20 @@ class SmbProvider internal constructor(
         index: SmbConnectionIndex,
     ): ServerItemDetails {
         val enriched = enrichSeriesEpisodesIfNeeded(session, library, series)
-        val artPaths = listOfNotNull(
-            enriched.localPosterPath.takeIf { enriched.metadata.posterUrl == null },
-            enriched.localBackdropPath.takeIf { enriched.metadata.backdropUrl == null },
-            enriched.localLogoPath.takeIf { enriched.metadata.logoUrl == null },
-        )
-        val baseDetails = mapperFor(session, artPaths).seriesDetails(enriched)
+        val artPaths = buildList {
+            enriched.localPosterPath?.let(::add)
+            enriched.localBackdropPath?.let(::add)
+            enriched.localLogoPath?.let(::add)
+            addAll(enriched.localSeasonPosterPaths.values)
+            enriched.episodes.forEach { ep -> ep.localThumbnailPath?.let(::add) }
+        }
+        val baseDetails = mapperFor(session, artPaths, library.fileFingerprints).seriesDetails(enriched)
 
         val primaryIds = enriched.externalIds
         val primaryTitle = enriched.displayTitle
         val primaryYear = enriched.displayYear
         val combinedSeasons = enriched.episodes.mapTo(mutableSetOf()) { it.season }
+        val mergedSeasonPosters = baseDetails.meta.seasonPosters.toMutableMap()
 
         val episodeByKey = linkedMapOf<Pair<Int?, Int?>, Video>()
         fun absorbVideos(videos: List<Video>) {
@@ -840,8 +855,20 @@ class SmbProvider internal constructor(
                     continue
                 }
                 val otherEnriched = enrichSeriesEpisodesIfNeeded(session, otherLib, otherShow)
-                val otherMapper = mapperFor(session)
-                absorbVideos(otherEnriched.episodes.map(otherMapper::episodeVideo))
+                val otherArtPaths = buildList {
+                    addAll(otherEnriched.localSeasonPosterPaths.values)
+                    otherEnriched.episodes.forEach { ep -> ep.localThumbnailPath?.let(::add) }
+                }
+                val otherMapper = mapperFor(session, otherArtPaths, otherLib.fileFingerprints)
+                val otherSeasonPosters = otherMapper.resolveSeasonPosters(otherEnriched)
+                otherSeasonPosters.forEach { (seasonNum, url) ->
+                    mergedSeasonPosters.putIfAbsent(seasonNum, url)
+                }
+                absorbVideos(
+                    otherEnriched.episodes.map { ep ->
+                        otherMapper.episodeVideo(ep, otherSeasonPosters[ep.season] ?: mergedSeasonPosters[ep.season])
+                    }
+                )
                 combinedSeasons += otherSeasons
             }
         }
@@ -849,6 +876,7 @@ class SmbProvider internal constructor(
         val otherConnections = repository?.enabledConnections().orEmpty().filter {
             it.providerId == ID && it.id != session.connection.id
         }
+        val preferLocalArtwork = metadataSettingsProvider().preferLocalArtwork
         for (otherConn in otherConnections) {
             val otherIndex = synchronized(lock) { getMemoryIndexLocked(otherConn.id) }
                 ?: loadIndexFromCache(otherConn.id)
@@ -859,7 +887,7 @@ class SmbProvider internal constructor(
             } else {
                 otherIndex.libraries.values
             }
-            val otherMapper = SmbMapper(otherConn.id)
+            val otherSession = repository?.session(otherConn.id)
             for (otherLib in otherLibs) {
                 if (otherLib.kind == ServerMediaKind.MOVIE) continue
                 for (otherShow in otherLib.series) {
@@ -877,19 +905,48 @@ class SmbProvider internal constructor(
                     ) {
                         continue
                     }
-                    absorbVideos(otherShow.episodes.map(otherMapper::episodeVideo))
+                    val otherArtPaths = buildList {
+                        addAll(otherShow.localSeasonPosterPaths.values)
+                        otherShow.episodes.forEach { ep -> ep.localThumbnailPath?.let(::add) }
+                    }
+                    val otherMapper = if (otherSession != null) {
+                        runCatching { mapperFor(otherSession, otherArtPaths, otherLib.fileFingerprints) }
+                            .onFailure { if (it is CancellationException) throw it }
+                            .getOrElse { SmbMapper(otherConn.id, preferLocalArtwork = preferLocalArtwork) }
+                    } else {
+                        SmbMapper(otherConn.id, preferLocalArtwork = preferLocalArtwork)
+                    }
+                    val otherSeasonPosters = otherMapper.resolveSeasonPosters(otherShow)
+                    otherSeasonPosters.forEach { (seasonNum, url) ->
+                        mergedSeasonPosters.putIfAbsent(seasonNum, url)
+                    }
+                    absorbVideos(
+                        otherShow.episodes.map { ep ->
+                            otherMapper.episodeVideo(ep, otherSeasonPosters[ep.season] ?: mergedSeasonPosters[ep.season])
+                        }
+                    )
                     combinedSeasons += otherSeasons
                 }
             }
         }
 
-        val mergedVideos = episodeByKey.values.sortedWith(
-            compareBy<Video>({ it.season ?: Int.MAX_VALUE }, { it.episode ?: Int.MAX_VALUE }),
-        )
-        return if (mergedVideos == baseDetails.meta.videos) {
+        val mergedVideos = episodeByKey.values
+            .map { video ->
+                val seasonPoster = video.seasonPoster ?: video.season?.let { mergedSeasonPosters[it] }
+                if (seasonPoster == video.seasonPoster) video else video.copy(seasonPoster = seasonPoster)
+            }
+            .sortedWith(
+                compareBy<Video>({ it.season ?: Int.MAX_VALUE }, { it.episode ?: Int.MAX_VALUE }),
+            )
+        return if (mergedVideos == baseDetails.meta.videos && mergedSeasonPosters == baseDetails.meta.seasonPosters) {
             baseDetails
         } else {
-            baseDetails.copy(meta = baseDetails.meta.copy(videos = mergedVideos))
+            baseDetails.copy(
+                meta = baseDetails.meta.copy(
+                    videos = mergedVideos,
+                    seasonPosters = mergedSeasonPosters.toMap(),
+                )
+            )
         }
     }
 
@@ -929,6 +986,31 @@ class SmbProvider internal constructor(
             index.libraries.values
         }
 
+        val preferLocalArt = metadataSettingsProvider().preferLocalArtwork
+        fun artworkSourceSummary(
+            localSlots: List<String?>,
+            remoteSlots: List<String?>,
+        ): String? {
+            var usesLocal = false
+            var usesRemote = false
+            val count = maxOf(localSlots.size, remoteSlots.size)
+            for (i in 0 until count) {
+                val hasLocal = !localSlots.getOrNull(i).isNullOrBlank()
+                val hasRemote = !remoteSlots.getOrNull(i).isNullOrBlank()
+                if (preferLocalArt) {
+                    if (hasLocal) usesLocal = true else if (hasRemote) usesRemote = true
+                } else {
+                    if (hasRemote) usesRemote = true else if (hasLocal) usesLocal = true
+                }
+            }
+            return when {
+                usesLocal && usesRemote -> "Local + TMDB"
+                usesLocal -> "Local"
+                usesRemote -> "TMDB"
+                else -> null
+            }
+        }
+
         for (lib in librariesToScan) {
             lib.movies.firstOrNull { it.id == itemId }?.let { movie ->
                 val files = movie.files.map { file -> file.toDetailEntry() }
@@ -944,6 +1026,12 @@ class SmbProvider internal constructor(
                     parsedYear = movie.parsedYear,
                     externalIds = movie.externalIds.toTrackingExternalIds(),
                     tmdbMatched = movie.metadata.tmdbEnriched || movie.externalIds.tmdb != null,
+                    metadataSource = movie.metadata.effectiveMetadataSource.toDomain(),
+                    nfoPath = movie.nfoPath,
+                    artworkSource = artworkSourceSummary(
+                        localSlots = listOf(movie.localPosterPath, movie.localBackdropPath, movie.localLogoPath),
+                        remoteSlots = listOf(movie.metadata.posterUrl, movie.metadata.backdropUrl, movie.metadata.logoUrl),
+                    ),
                     localArtworkPaths = listOfNotNull(
                         movie.localPosterPath?.let { "Poster: $it" },
                         movie.localBackdropPath?.let { "Backdrop: $it" },
@@ -1003,11 +1091,25 @@ class SmbProvider internal constructor(
                     }
                 val files = episodeEntries.values.toList()
                 val libNames = matchedSeries.map { it.first.name }.distinct().joinToString(" · ")
-                val localArt = buildList {
-                    matchedSeries.firstNotNullOfOrNull { it.second.localPosterPath }?.let { add("Poster: $it") }
-                    matchedSeries.firstNotNullOfOrNull { it.second.localBackdropPath }?.let { add("Backdrop: $it") }
-                    matchedSeries.firstNotNullOfOrNull { it.second.localLogoPath }?.let { add("Logo: $it") }
+                val localPoster = matchedSeries.firstNotNullOfOrNull { it.second.localPosterPath }
+                val localBackdrop = matchedSeries.firstNotNullOfOrNull { it.second.localBackdropPath }
+                val localLogo = matchedSeries.firstNotNullOfOrNull { it.second.localLogoPath }
+                val seasonPosterEntries = linkedMapOf<Int, String>()
+                matchedSeries.forEach { (_, show) ->
+                    show.localSeasonPosterPaths.forEach { (sNum, path) ->
+                        seasonPosterEntries.putIfAbsent(sNum, path)
+                    }
                 }
+                val localArt = buildList {
+                    localPoster?.let { add("Poster: $it") }
+                    localBackdrop?.let { add("Backdrop: $it") }
+                    localLogo?.let { add("Logo: $it") }
+                    seasonPosterEntries.entries.sortedBy { it.key }.forEach { (sNum, path) ->
+                        val label = if (sNum == 0) "Specials Poster" else "Season $sNum Poster"
+                        add("$label: $path")
+                    }
+                }
+                val firstSeasonPoster = seasonPosterEntries.values.firstOrNull()
                 return@withContext ServerItemFileDetails(
                     serverName = session.connection.name,
                     providerName = displayName,
@@ -1020,6 +1122,17 @@ class SmbProvider internal constructor(
                     parsedYear = primarySeries.parsedYear,
                     externalIds = combinedIds.toTrackingExternalIds(),
                     tmdbMatched = matchedSeries.any { it.second.metadata.tmdbEnriched } || combinedIds.tmdb != null,
+                    metadataSource = primarySeries.metadata.effectiveMetadataSource.toDomain(),
+                    nfoPath = matchedSeries.firstNotNullOfOrNull { it.second.nfoPath },
+                    artworkSource = artworkSourceSummary(
+                        localSlots = listOf(localPoster, localBackdrop, localLogo, firstSeasonPoster),
+                        remoteSlots = listOf(
+                            primarySeries.metadata.posterUrl,
+                            primarySeries.metadata.backdropUrl,
+                            primarySeries.metadata.logoUrl,
+                            null,
+                        ),
+                    ),
                     localArtworkPaths = localArt,
                     files = files,
                 )
@@ -1036,6 +1149,11 @@ class SmbProvider internal constructor(
                         episodeTitle = matchedEpisode.title,
                     )
                 }
+                val effectiveEpisodeSource = when {
+                    matchedEpisode.hasLocalNfo && series.metadata.tmdbEnriched -> MetadataSource.LOCAL_TMDB
+                    matchedEpisode.hasLocalNfo -> MetadataSource.LOCAL
+                    else -> series.metadata.effectiveMetadataSource.toDomain()
+                }
                 return@withContext ServerItemFileDetails(
                     serverName = session.connection.name,
                     providerName = displayName,
@@ -1048,10 +1166,27 @@ class SmbProvider internal constructor(
                     parsedYear = series.parsedYear,
                     externalIds = series.externalIds.toTrackingExternalIds(),
                     tmdbMatched = series.metadata.tmdbEnriched || series.externalIds.tmdb != null,
+                    metadataSource = effectiveEpisodeSource,
+                    nfoPath = matchedEpisode.nfoPath ?: series.nfoPath,
+                    artworkSource = artworkSourceSummary(
+                        localSlots = listOf(
+                            series.localPosterPath,
+                            series.localBackdropPath,
+                            series.localLogoPath,
+                            matchedEpisode.localThumbnailPath,
+                        ),
+                        remoteSlots = listOf(
+                            series.metadata.posterUrl,
+                            series.metadata.backdropUrl,
+                            series.metadata.logoUrl,
+                            matchedEpisode.thumbnailUrl,
+                        ),
+                    ),
                     localArtworkPaths = listOfNotNull(
                         series.localPosterPath?.let { "Poster: $it" },
                         series.localBackdropPath?.let { "Backdrop: $it" },
                         series.localLogoPath?.let { "Logo: $it" },
+                        matchedEpisode.localThumbnailPath?.let { "Episode Thumbnail: $it" },
                     ),
                     files = files,
                 )
@@ -1247,9 +1382,11 @@ class SmbProvider internal constructor(
         val queryTokens = normQuery.split(' ').filter { it.isNotEmpty() }
 
         val scored = mutableListOf<Pair<Int, PageItem>>()
+        val indexedLibraries = mutableListOf<SmbIndexedLibrary>()
         for (library in libraries) {
             if (library.browseOnly) continue
             val indexed = ensureLibraryIndexed(session, library, forceRefresh = false)
+            indexedLibraries += indexed
             if (kind == ServerMediaKind.MOVIE || kind == ServerMediaKind.MIXED) {
                 for (movie in indexed.movies) {
                     val score = scoreSearchMatch(
@@ -1342,19 +1479,33 @@ class SmbProvider internal constructor(
             topItems.forEach { item ->
                 when (item) {
                     is PageItem.Movie -> {
-                        if (item.movie.metadata.posterUrl == null) item.movie.localPosterPath?.let(::add)
-                        if (item.movie.metadata.backdropUrl == null) item.movie.localBackdropPath?.let(::add)
-                        if (item.movie.metadata.logoUrl == null) item.movie.localLogoPath?.let(::add)
+                        item.movie.localPosterPath?.let(::add)
+                        item.movie.localBackdropPath?.let(::add)
+                        item.movie.localLogoPath?.let(::add)
                     }
                     is PageItem.Series -> {
-                        if (item.series.metadata.posterUrl == null) item.series.localPosterPath?.let(::add)
-                        if (item.series.metadata.backdropUrl == null) item.series.localBackdropPath?.let(::add)
-                        if (item.series.metadata.logoUrl == null) item.series.localLogoPath?.let(::add)
+                        item.series.localPosterPath?.let(::add)
+                        item.series.localBackdropPath?.let(::add)
+                        item.series.localLogoPath?.let(::add)
                     }
                 }
             }
         }
-        val mapper = mapperFor(session, artPaths)
+        val artFingerprints = if (artPaths.isEmpty()) {
+            emptyMap()
+        } else {
+            val needed = artPaths.toSet()
+            buildMap(needed.size) {
+                for (lib in indexedLibraries) {
+                    for (path in needed) {
+                        if (path !in this) {
+                            lib.fileFingerprints[path]?.let { put(path, it) }
+                        }
+                    }
+                }
+            }
+        }
+        val mapper = mapperFor(session, artPaths, artFingerprints)
         return topItems.map { item ->
             when (item) {
                 is PageItem.Movie -> mapper.movieTitle(item.movie)
@@ -1839,6 +1990,11 @@ class SmbProvider internal constructor(
         requireSupported()
         val session = repository?.session(connectionId)
             ?: throw ServerException(ServerFailure.AUTH_REQUIRED)
+        if (forceRebuildMetadata) {
+            synchronized(lock) {
+                localArtUrls.keys.removeAll { it.startsWith("$connectionId|") }
+            }
+        }
         val index = ensureAllSelectedLibrariesIndexed(
             session = session,
             forceRefresh = true,
@@ -1978,6 +2134,8 @@ class SmbProvider internal constructor(
                         if (generationOf(connectionId) == startedGeneration) {
                             val libraryChanged = existing == null ||
                                 updatedLibrary.kind != existing.kind ||
+                                updatedLibrary.metadataSchemaVersion != existing.metadataSchemaVersion ||
+                                updatedLibrary.metadataPolicyKey != existing.metadataPolicyKey ||
                                 updatedLibrary.fileFingerprints != existing.fileFingerprints ||
                                 updatedLibrary.movies != existing.movies ||
                                 updatedLibrary.series != existing.series
@@ -2195,6 +2353,8 @@ class SmbProvider internal constructor(
                             }
                             val libraryChanged = existing == null ||
                                 scanned.kind != existing.kind ||
+                                scanned.metadataSchemaVersion != existing.metadataSchemaVersion ||
+                                scanned.metadataPolicyKey != existing.metadataPolicyKey ||
                                 scanned.fileFingerprints != existing.fileFingerprints ||
                                 scanned.movies != existing.movies ||
                                 scanned.series != existing.series
@@ -2328,9 +2488,29 @@ class SmbProvider internal constructor(
         library: SmbIndexedLibrary,
         series: SmbIndexedSeries,
     ): SmbIndexedSeries {
+        val settings = metadataSettingsProvider()
+        if (settings.mode == LocalMetadataMode.LOCAL_ONLY) return series
         val tmdbId = series.externalIds.tmdb ?: return series
         if (!enricher.isConfigured()) return series
-        val seasonsNeeded = series.episodes.map { it.season }.distinct().filterNot { it in series.enrichedSeasons }
+        val preferLocal = settings.mode == LocalMetadataMode.LOCAL_FIRST
+        val seasonsNeeded = if (preferLocal) {
+            series.episodes
+                .groupBy { it.season }
+                .filter { (seasonNum, eps) ->
+                    seasonNum !in series.enrichedSeasons && eps.any { ep ->
+                        val hasThumb = (settings.preferLocalArtwork && !ep.localThumbnailPath.isNullOrBlank()) ||
+                            !ep.thumbnailUrl.isNullOrBlank()
+                        !ep.hasLocalNfo ||
+                            ep.title.isNullOrBlank() ||
+                            ep.overview.isNullOrBlank() ||
+                            !hasThumb
+                    }
+                }
+                .keys
+                .toList()
+        } else {
+            series.episodes.map { it.season }.distinct().filterNot { it in series.enrichedSeasons }
+        }
         if (seasonsNeeded.isEmpty()) return series
 
         val connectionId = session.connection.id
@@ -2349,14 +2529,25 @@ class SmbProvider internal constructor(
 
         val updatedEpisodes = series.episodes.map { ep ->
             val meta = seasonData[ep.season]?.get(ep.episode) ?: return@map ep
-            ep.copy(
-                title = meta.title ?: ep.title,
-                overview = meta.overview ?: ep.overview,
-                airDate = meta.airDate ?: ep.airDate,
-                thumbnailUrl = meta.thumbnailUrl ?: ep.thumbnailUrl,
-                runtimeMinutes = meta.runtimeMinutes ?: ep.runtimeMinutes,
-                rating = meta.rating ?: ep.rating,
-            )
+            if (preferLocal) {
+                ep.copy(
+                    title = ep.title?.takeIf { it.isNotBlank() } ?: meta.title,
+                    overview = ep.overview?.takeIf { it.isNotBlank() } ?: meta.overview,
+                    airDate = ep.airDate?.takeIf { it.isNotBlank() } ?: meta.airDate,
+                    thumbnailUrl = ep.thumbnailUrl?.takeIf { it.isNotBlank() } ?: meta.thumbnailUrl,
+                    runtimeMinutes = ep.runtimeMinutes ?: meta.runtimeMinutes,
+                    rating = ep.rating ?: meta.rating,
+                )
+            } else {
+                ep.copy(
+                    title = meta.title ?: ep.title,
+                    overview = meta.overview ?: ep.overview,
+                    airDate = meta.airDate ?: ep.airDate,
+                    thumbnailUrl = meta.thumbnailUrl ?: ep.thumbnailUrl,
+                    runtimeMinutes = meta.runtimeMinutes ?: ep.runtimeMinutes,
+                    rating = meta.rating ?: ep.rating,
+                )
+            }
         }
         val updatedSeries = series.copy(
             episodes = updatedEpisodes,
@@ -2447,8 +2638,10 @@ class SmbProvider internal constructor(
     private suspend fun mapperFor(
         session: ServerSession,
         localArtPaths: List<String> = emptyList(),
+        fileFingerprints: Map<String, SmbFileFingerprint> = emptyMap(),
     ): SmbMapper {
         val connectionId = session.connection.id
+        val preferLocalArtwork = metadataSettingsProvider().preferLocalArtwork
         val authFingerprint = "${session.connection.address}|${session.token}"
         val credentialsChanged = synchronized(lock) {
             val previous = connectionAuthFingerprints[connectionId]
@@ -2465,6 +2658,15 @@ class SmbProvider internal constructor(
             transport.releaseConnectionStreams(connectionId)
         }
 
+        fun versionFor(localPath: String): String? {
+            if (fileFingerprints.isEmpty()) return null
+            val fp = fileFingerprints[localPath]
+                ?: fileFingerprints[normalizeSmbRelativePath(localPath)]
+                ?: return null
+            if (fp.sizeBytes <= 0L && fp.lastModifiedEpochMs <= 0L) return null
+            return "${fp.sizeBytes}_${fp.lastModifiedEpochMs}"
+        }
+
         val location = runCatching { SmbLocation.parse(session.connection.address).location }.getOrNull()
         val credentials = runCatching { SmbCredentials.decode(session.token) }.getOrNull()
 
@@ -2474,10 +2676,14 @@ class SmbProvider internal constructor(
                 transport.buildArtworkUrl(connectionId, location, credentials, probePath) != null
             }.getOrDefault(false)
             if (supportsStateless) {
-                return SmbMapper(connectionId = connectionId) { localPath ->
+                return SmbMapper(
+                    connectionId = connectionId,
+                    preferLocalArtwork = preferLocalArtwork,
+                ) { localPath ->
                     if (localPath.isNullOrBlank()) return@SmbMapper null
                     runCatching {
-                        transport.buildArtworkUrl(connectionId, location, credentials, localPath)
+                        val url = transport.buildArtworkUrl(connectionId, location, credentials, localPath)
+                        if (url != null) SmbArtworkLink.withVersion(url, versionFor(localPath)) else null
                     }.getOrNull()
                 }
             }
@@ -2513,9 +2719,13 @@ class SmbProvider internal constructor(
         } else {
             emptyMap()
         }
-        return SmbMapper(connectionId = connectionId) { localPath ->
+        return SmbMapper(
+            connectionId = connectionId,
+            preferLocalArtwork = preferLocalArtwork,
+        ) { localPath ->
             if (localPath.isNullOrBlank()) return@SmbMapper null
-            batchResolvedUrls[localPath] ?: synchronized(lock) { localArtUrls["$connectionId|$localPath"]?.second }
+            val base = batchResolvedUrls[localPath] ?: synchronized(lock) { localArtUrls["$connectionId|$localPath"]?.second }
+            if (base != null) SmbArtworkLink.withVersion(base, versionFor(localPath)) else null
         }
     }
 
@@ -2825,6 +3035,9 @@ class SmbProvider internal constructor(
         seriesCount = summary.seriesCount,
         episodeCount = summary.episodeCount,
         fileCount = summary.fileCount,
+        localMetadataCount = summary.localMetadataCount,
+        hybridMetadataCount = summary.hybridMetadataCount,
+        tmdbMetadataCount = summary.tmdbMetadataCount,
         libraryIds = index.libraries.keys.toList(),
         libraryItemCounts = index.libraries.mapValues { (_, lib) -> lib.movies.size + lib.series.size },
     )
@@ -2837,15 +3050,30 @@ class SmbProvider internal constructor(
         var seriesCount = 0
         var episodeCount = 0
         var fileCount = 0
+        var localMetadataCount = 0
+        var hybridMetadataCount = 0
+        var tmdbMetadataCount = 0
         index.libraries.forEach { (libId, lib) ->
             if (selectedLibraryIds != null && libId !in selectedLibraryIds) return@forEach
             movieCount += lib.movies.size
             lib.movies.forEach { movie ->
                 fileCount += movie.files.size.coerceAtLeast(1)
+                when (movie.metadata.effectiveMetadataSource) {
+                    SmbMetadataSource.LOCAL -> localMetadataCount++
+                    SmbMetadataSource.LOCAL_TMDB -> hybridMetadataCount++
+                    SmbMetadataSource.TMDB -> tmdbMetadataCount++
+                    SmbMetadataSource.FILENAME -> Unit
+                }
             }
             seriesCount += lib.series.size
             lib.series.forEach { show ->
                 episodeCount += show.episodes.size
+                when (show.metadata.effectiveMetadataSource) {
+                    SmbMetadataSource.LOCAL -> localMetadataCount++
+                    SmbMetadataSource.LOCAL_TMDB -> hybridMetadataCount++
+                    SmbMetadataSource.TMDB -> tmdbMetadataCount++
+                    SmbMetadataSource.FILENAME -> Unit
+                }
                 show.episodes.forEach { ep ->
                     fileCount += ep.files.size.coerceAtLeast(1)
                 }
@@ -2857,6 +3085,9 @@ class SmbProvider internal constructor(
             episodeCount = episodeCount,
             fileCount = fileCount,
             indexedAtEpochMs = index.indexedAtEpochMs.takeIf { it > 0L },
+            localMetadataCount = localMetadataCount,
+            hybridMetadataCount = hybridMetadataCount,
+            tmdbMetadataCount = tmdbMetadataCount,
         )
     }
 

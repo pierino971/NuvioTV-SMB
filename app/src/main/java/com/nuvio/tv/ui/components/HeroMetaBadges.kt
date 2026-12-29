@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -23,6 +25,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.Text
 import com.nuvio.tv.R
+import com.nuvio.tv.domain.model.LocalMetadataConfigHolder
+import com.nuvio.tv.domain.model.MetadataSource
 import com.nuvio.tv.ui.theme.NuvioTheme
 
 /**
@@ -146,6 +150,57 @@ internal fun HeroMetaBadge(
             text = text,
             style = remember(textStyle) { textStyle.copy(fontWeight = FontWeight.SemiBold) },
             color = contentColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+internal fun rememberMetadataSourceBadgeText(source: MetadataSource?): String? {
+    val settings by LocalMetadataConfigHolder.settings.collectAsState()
+    if (!settings.showSourceBadge || source == null) return null
+    val resId = when (source) {
+        MetadataSource.LOCAL -> R.string.metadata_source_local
+        MetadataSource.LOCAL_TMDB -> R.string.metadata_source_local_tmdb
+        MetadataSource.TMDB -> R.string.metadata_source_tmdb
+        MetadataSource.FILENAME -> return null
+    }
+    val label = stringResource(resId)
+    return remember(label) { label.uppercase() }
+}
+
+@Composable
+internal fun HeroMetadataSourceBadge(
+    text: String,
+    source: MetadataSource,
+    textStyle: TextStyle
+) {
+    val accentColor = when (source) {
+        MetadataSource.LOCAL -> NuvioTheme.colors.Secondary
+        MetadataSource.LOCAL_TMDB -> NuvioTheme.colors.Secondary.copy(alpha = 0.85f)
+        MetadataSource.TMDB, MetadataSource.FILENAME -> NuvioTheme.colors.TextSecondary
+    }
+    val bgColor = when (source) {
+        MetadataSource.LOCAL -> NuvioTheme.colors.Secondary.copy(alpha = 0.16f)
+        MetadataSource.LOCAL_TMDB -> NuvioTheme.colors.Secondary.copy(alpha = 0.10f)
+        MetadataSource.TMDB, MetadataSource.FILENAME -> Color.Transparent
+    }
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(bgColor)
+            .border(
+                border = BorderStroke(NuvioTheme.spacing.hairline, accentColor.copy(alpha = 0.65f)),
+                shape = RoundedCornerShape(6.dp)
+            )
+            .padding(horizontal = NuvioTheme.spacing.sm, vertical = NuvioTheme.spacing.xs),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = text,
+            style = remember(textStyle) { textStyle.copy(fontWeight = FontWeight.SemiBold) },
+            color = accentColor,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )

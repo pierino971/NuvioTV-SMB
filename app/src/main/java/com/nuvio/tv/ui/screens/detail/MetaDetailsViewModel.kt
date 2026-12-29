@@ -1159,6 +1159,20 @@ class MetaDetailsViewModel @Inject constructor(
         if (!isServerItem) {
             loadEpisodeRatingsAsync(enriched)
             if (cachedMdbListRatings == null) viewModelScope.launch { loadMDBListRatings(enriched) }
+        } else {
+            val localEpisodeRatings = enriched.videos.mapNotNull { video ->
+                val season = video.season ?: return@mapNotNull null
+                val episode = video.episode ?: return@mapNotNull null
+                val rating = video.rating ?: return@mapNotNull null
+                (season to episode) to rating
+            }.toMap()
+            _uiState.update {
+                it.copy(
+                    episodeImdbRatings = localEpisodeRatings,
+                    isEpisodeRatingsLoading = false,
+                    episodeRatingsError = null
+                )
+            }
         }
 
         // The resolved profile's episodes: until it is resolved the active profile is the default 1.

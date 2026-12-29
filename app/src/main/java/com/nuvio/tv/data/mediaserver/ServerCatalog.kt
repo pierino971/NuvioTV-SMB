@@ -10,6 +10,7 @@ import com.nuvio.tv.domain.model.CatalogExtra
 import com.nuvio.tv.domain.model.CatalogRow
 import com.nuvio.tv.domain.model.ContentType
 import com.nuvio.tv.domain.model.FavoriteBrowseFolderRef
+import com.nuvio.tv.domain.model.LocalMetadataConfigHolder
 import com.nuvio.tv.domain.model.MetaPreview
 import com.nuvio.tv.domain.model.enabledAddons
 import com.nuvio.tv.domain.repository.AddonRepository
@@ -120,6 +121,8 @@ class ServerCatalog @Inject constructor(
 
     fun sourceLabel(connectionId: String): String =
         repository.connection(connectionId)?.let(repository::sourceLabel).orEmpty()
+
+    fun currentRevision(): Int = repository.uiState.value.revision
 
     suspend fun catalog(
         addonBaseUrl: String,
@@ -247,7 +250,9 @@ class ServerCatalog @Inject constructor(
         val label = repository.sourceLabel(connection)
         val baseVersion = if (connection.useCatalogMetadata) "metadata" else "native"
         val catalogVer = provider.catalogVersion(connection.id)
-        val encodedVersion = if (catalogVer > 0L) "$baseVersion-$catalogVer" else baseVersion
+        val localConfigRev = LocalMetadataConfigHolder.configRevision
+        val versionWithCatalog = if (catalogVer > 0L) "$baseVersion-$catalogVer" else baseVersion
+        val encodedVersion = if (localConfigRev > 0L) "$versionWithCatalog-lm$localConfigRev" else versionWithCatalog
         return Addon(
             id = addonId(connection.id),
             name = provider.displayName,

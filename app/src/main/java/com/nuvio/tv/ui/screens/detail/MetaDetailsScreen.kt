@@ -2310,7 +2310,10 @@ private fun MetaDetailsContent(
     var activePeopleTab by rememberSaveable(meta.id) { mutableStateOf(initialPeopleTab) }
     var seasonOptionsDialogSeason by remember { mutableStateOf<Int?>(null) }
     val seasonPosterStyle = remember(seasonPostersEnabled, meta, seasons) {
-        if (!seasonPostersEnabled) {
+        val hasLocalSeasonPosters = meta.seasonPosters.values.any(
+            com.nuvio.tv.data.mediaserver.smb.SmbArtworkLink::isLoopbackArtworkUrl
+        )
+        if (!seasonPostersEnabled && !hasLocalSeasonPosters) {
             null
         } else {
             resolveSeasonPosters(meta, seasons)?.let { posters ->

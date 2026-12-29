@@ -1,6 +1,7 @@
 package com.nuvio.tv.ui.screens.home
 
 import androidx.lifecycle.viewModelScope
+import com.nuvio.tv.data.mediaserver.ServerItemRef
 import com.nuvio.tv.domain.model.HomeLayout
 import com.nuvio.tv.domain.model.MDBListRatings
 import com.nuvio.tv.domain.model.Meta
@@ -35,7 +36,9 @@ internal fun HomeViewModel.onCatalogRowItemsChanged(rowKey: String) {
 
     viewModelScope.launch(Dispatchers.IO) {
         val row = readCatalogRow(rowKey) ?: return@launch
-        val newItems = row.items.filter { it.mdbListRatings == null && it.id !in mdbBatchNegativeIds }
+        val newItems = row.items.filter {
+            !ServerItemRef.isServerId(it.id) && it.mdbListRatings == null && it.id !in mdbBatchNegativeIds
+        }
         if (newItems.isEmpty()) return@launch
         batchFetchRatingsForItems(newItems)
     }
@@ -67,6 +70,7 @@ internal suspend fun HomeViewModel.batchFetchRatingsForRowAndNext(focusedRowKey:
             val carouselRow = modernRows.firstOrNull { it.key == rk } ?: continue
             for (carouselItem in carouselRow.items.list) {
                 val meta = carouselItem.metaPreview ?: continue
+                if (ServerItemRef.isServerId(meta.id)) continue
                 if (meta.id in mdbBatchNegativeIds) continue
                 val current = findCatalogItemById(meta.id)
                 if (current?.mdbListRatings != null) continue
@@ -90,6 +94,7 @@ internal suspend fun HomeViewModel.batchFetchRatingsForRowAndNext(focusedRowKey:
 
         for (row in targetRows) {
             for (meta in row.items) {
+                if (ServerItemRef.isServerId(meta.id)) continue
                 if (meta.id in mdbBatchNegativeIds) continue
                 val current = findCatalogItemById(meta.id)
                 if (current?.mdbListRatings != null) continue
@@ -106,7 +111,9 @@ internal suspend fun HomeViewModel.batchFetchRatingsForItems(items: List<MetaPre
     if (items.isEmpty()) return
     val batchToken = Any()
     val toFetch = items.distinctBy { it.id }.filter { item ->
-        item.id !in mdbBatchNegativeIds && mdbBatchInFlightOwners.putIfAbsent(item.id, batchToken) == null
+        !ServerItemRef.isServerId(item.id) &&
+            item.id !in mdbBatchNegativeIds &&
+            mdbBatchInFlightOwners.putIfAbsent(item.id, batchToken) == null
     }
     if (toFetch.isEmpty()) return
 

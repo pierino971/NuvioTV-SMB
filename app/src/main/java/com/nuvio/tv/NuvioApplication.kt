@@ -44,6 +44,7 @@ import com.nuvio.tv.data.backup.BackupFilePlatform
 import com.nuvio.tv.data.favorites.FavoritesStorage
 import com.nuvio.tv.data.local.ImagePerformancePreferences
 import com.nuvio.tv.data.local.LibraryPreferences
+import com.nuvio.tv.data.local.LocalMetadataSettingsDataStore
 import com.nuvio.tv.data.local.SentrySettingsDataStore
 import com.nuvio.tv.data.local.TmdbSettingsDataStore
 import com.nuvio.tv.data.mediaserver.ServerMatcher
@@ -83,6 +84,7 @@ class NuvioApplication : Application(), SingletonImageLoader.Factory {
     @Inject lateinit var androidTvChannelSyncService: Lazy<AndroidTvChannelSyncService>
     @Inject lateinit var sentrySettingsDataStore: SentrySettingsDataStore
     @Inject lateinit var tmdbSettingsDataStore: TmdbSettingsDataStore
+    @Inject lateinit var localMetadataSettingsDataStore: LocalMetadataSettingsDataStore
     @Inject lateinit var imagePerformancePreferences: ImagePerformancePreferences
     @Inject lateinit var simklAnimeIdPreferenceHolder: SimklAnimeIdPreferenceHolder
     @Inject lateinit var serverUserStateProjection: Lazy<ServerUserStateProjection>
@@ -217,8 +219,9 @@ class NuvioApplication : Application(), SingletonImageLoader.Factory {
         SentryInitializer.start(this, sentrySettingsDataStore)
         // Re-wrap after Sentry so AppDiagnostics writes last_crash.txt first before Sentry allocates under OOM.
         AppDiagnostics.ensureUncaughtHandlerFirst()
-        // Ensure eager DataStore collection has started so TmdbApiKeyHolder is warmed before SMB scans.
+        // Ensure eager DataStore collection has started so TmdbApiKeyHolder & LocalMetadataConfigHolder are warmed before SMB scans.
         tmdbSettingsDataStore.settings.value
+        localMetadataSettingsDataStore.settings.value
         PluginRuntimeHooks.onApplicationCreate(this)
         // Load locale synchronously so it's available before Activity.attachBaseContext.
         // SharedPreferences reads are fast (cached in memory after first access).

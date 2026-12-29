@@ -119,7 +119,8 @@ class MetaRepositoryImpl @Inject constructor(
     /** Wrapper for cached meta with an expiration timestamp. */
     private data class CachedMeta(
         val meta: Meta,
-        val expiresAtMs: Long
+        val expiresAtMs: Long,
+        val serverRevision: Int = 0
     ) {
         fun isExpired(): Boolean = System.currentTimeMillis() >= expiresAtMs
     }
@@ -859,9 +860,13 @@ class MetaRepositoryImpl @Inject constructor(
         inFlightPrimaryMeta.clear()
     }
 
+    private fun currentServerRevision(): Int =
+        runCatching { serverCatalog.currentRevision() }.getOrDefault(0)
+
     private fun serverMeta(ref: ServerItemRef): Flow<NetworkResult<Meta>> = flow {
         val key = ref.encode()
-        serverMetaCache[key]?.takeIf { !it.isExpired() }?.let { cached ->
+        val revision = currentServerRevision()
+        serverMetaCache[key]?.takeIf { !it.isExpired() && it.serverRevision == revision }?.let { cached ->
             emit(NetworkResult.Success(cached.meta))
             return@flow
         }
@@ -882,12 +887,19 @@ class MetaRepositoryImpl @Inject constructor(
             emit(NetworkResult.Error(context.getString(oom.serverFailure().messageRes())))
             return@flow
         }
-        serverMetaCache[key] = CachedMeta(meta, System.currentTimeMillis() + SERVER_META_TTL_MS)
+        serverMetaCache[key] = CachedMeta(
+            meta = meta,
+            expiresAtMs = System.currentTimeMillis() + SERVER_META_TTL_MS,
+            serverRevision = currentServerRevision()
+        )
         emit(NetworkResult.Success(meta))
     }
 
     override fun getCachedMeta(type: String, id: String): Meta? {
-        if (ServerItemRef.isServerId(id)) return serverMetaCache[id]?.takeIf { !it.isExpired() }?.meta
+        if (ServerItemRef.isServerId(id)) {
+            val revision = currentServerRevision()
+            return serverMetaCache[id]?.takeIf { !it.isExpired() && it.serverRevision == revision }?.meta
+        }
         val cacheKey = metaLookupCacheKey(type, id)
         return addonMetaCache[cacheKey]?.takeIf { !it.isExpired() }?.meta
     }

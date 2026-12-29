@@ -7,11 +7,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import coil3.memory.MemoryCache
 import com.nuvio.tv.core.image.CustomPosterFallbackInterceptor
+import com.nuvio.tv.data.mediaserver.ServerCatalog
+import com.nuvio.tv.data.mediaserver.ServerItemRef
 import com.nuvio.tv.domain.model.CatalogRow
 import com.nuvio.tv.domain.model.Collection
 import com.nuvio.tv.domain.model.CollectionFolder
 import com.nuvio.tv.domain.model.ContentType
 import com.nuvio.tv.domain.model.FavoriteBrowseFolderRef
+import com.nuvio.tv.domain.model.MetadataSource
 import com.nuvio.tv.domain.model.PosterShape
 import com.nuvio.tv.domain.model.stableKey
 import com.nuvio.tv.ui.util.localizeEpisodeTitle
@@ -70,7 +73,8 @@ data class HeroPreview(
      *  even after navigation away and back. */
     val frozenBackdropUrl: String? = null,
     /** Same idea for the logo URL. */
-    val frozenLogoUrl: String? = null
+    val frozenLogoUrl: String? = null,
+    val metadataSource: MetadataSource? = null
 )
 
 @Immutable
@@ -262,6 +266,13 @@ class ModernCarouselRowBuildCache {
     internal val collectionRows = java.util.concurrent.ConcurrentHashMap<String, ModernCollectionRowBuildCacheEntry>()
     // per-item cache: rowKey -> (itemId -> cached carousel item + source MetaPreview)
     internal val catalogItemCache = java.util.concurrent.ConcurrentHashMap<String, MutableMap<String, CachedCarouselItem>>()
+
+    fun clearServerRows() {
+        catalogRows.keys.removeIf { ServerCatalog.isServerKey(it) }
+        catalogItemCache.keys.removeIf { ServerCatalog.isServerKey(it) }
+        continueWatchingRow = null
+        upcomingRow = null
+    }
 }
 
 internal data class CachedCarouselItem(
@@ -449,7 +460,8 @@ internal fun buildContinueWatchingItem(
                 } else {
                     item.progress.poster ?: item.progress.backdrop
                 },
-                mdbListRatings = item.mdbListRatings
+                mdbListRatings = item.mdbListRatings,
+                metadataSource = item.metadataSource
             )
         }
         is ContinueWatchingItem.NextUp -> {
@@ -481,7 +493,8 @@ internal fun buildContinueWatchingItem(
                 } else {
                     firstNonBlank(item.info.poster, item.info.backdrop, item.info.thumbnail)
                 },
-                mdbListRatings = item.info.mdbListRatings
+                mdbListRatings = item.info.mdbListRatings,
+                metadataSource = item.info.metadataSource
             )
         }
     }
@@ -560,8 +573,11 @@ internal fun buildCatalogItem(
     // Carry forward the frozen URLs from the previous cache entry so that
     // TMDB enrichment never changes the image shown on landscape cards,
     // even after the composable remember-state is lost (e.g. navigation).
-    val carriedBackdrop = previousCachedItem?.heroPreview?.frozenBackdropUrl
-    val carriedLogo = previousCachedItem?.heroPreview?.frozenLogoUrl
+    // Server items (SMB/local) refresh artwork directly on rescan / local art toggle,
+    // so never pin stale frozen URLs for them.
+    val isServerItem = ServerItemRef.isServerId(item.id)
+    val carriedBackdrop = if (isServerItem) null else previousCachedItem?.heroPreview?.frozenBackdropUrl
+    val carriedLogo = if (isServerItem) null else previousCachedItem?.heroPreview?.frozenLogoUrl
 
     val currentBackdrop = item.backdropUrl
     val currentLogo = item.logo
@@ -601,7 +617,8 @@ internal fun buildCatalogItem(
         mdbListRatings = item.mdbListRatings,
         mdbListRatingOrder = item.mdbListRatingOrder,
         frozenBackdropUrl = frozenBackdrop,
-        frozenLogoUrl = frozenLogo
+        frozenLogoUrl = frozenLogo,
+        metadataSource = item.metadataSource
     )
 
     return ModernCarouselItem(

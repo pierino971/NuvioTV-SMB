@@ -1632,6 +1632,30 @@
 
     <string name="tmdb_language_dialog_title">TMDB Language</string>
 
+    <string name="metadata_source_local">Local</string>
+    <string name="metadata_source_local_tmdb">Local + TMDB</string>
+    <string name="metadata_source_tmdb">TMDB</string>
+    <string name="metadata_source_filename">Filename</string>
+
+    <string name="local_metadata_nav_title">Local</string>
+    <string name="local_metadata_nav_subtitle">Use local .nfo files and folder covers before TMDB</string>
+    <string name="local_metadata_title">Local Metadata</string>
+    <string name="local_metadata_subtitle">Control how local .nfo files and folder artwork are prioritized for SMB libraries</string>
+    <string name="local_metadata_mode_title">Metadata Source Priority</string>
+    <string name="local_metadata_mode_dialog_title">Metadata Source Priority</string>
+    <string name="local_metadata_mode_local_first">Local first (TMDB fallback)</string>
+    <string name="local_metadata_mode_local_first_desc">Use .nfo metadata first and query TMDB only to fill missing details or covers</string>
+    <string name="local_metadata_mode_local_only">Local only</string>
+    <string name="local_metadata_mode_local_only_desc">Use only local .nfo files and folder images; never query TMDB during SMB scans</string>
+    <string name="local_metadata_mode_tmdb_first">TMDB first</string>
+    <string name="local_metadata_mode_tmdb_first_desc">Prefer TMDB metadata over local .nfo files and use local files as fallback</string>
+    <string name="local_metadata_prefer_artwork_title">Prefer Local Artwork</string>
+    <string name="local_metadata_prefer_artwork_subtitle">Use posters, fanart, logos, season posters, and episode thumbnails from your folders before TMDB URLs</string>
+    <string name="local_metadata_show_badge_title">Show Metadata Source Badge</string>
+    <string name="local_metadata_show_badge_subtitle">Display a Local, Local + TMDB, or TMDB badge on Home and detail screens</string>
+    <string name="local_metadata_supported_files_title">Supported Local Files</string>
+    <string name="local_metadata_supported_files_summary">Reads Kodi/Jellyfin/TinyMediaManager .nfo files (movie.nfo, &lt;video&gt;.nfo, tvshow.nfo, episode .nfo) and folder/file covers (poster, cover, folder, fanart, backdrop, clearlogo, logo, seasonXX-poster, &lt;episode&gt;-thumb) in JPG, PNG, WebP, or TBN format. Rescan your SMB library after changing priority mode.</string>
+
     <string name="trakt_description">Sync your watchlist, watch progress, continue watching, scrobbles, and personal lists with Trakt.</string>
     <string name="trakt_connected_as">Connected as %1$s</string>
     <string name="trakt_account_login">Account Login</string>

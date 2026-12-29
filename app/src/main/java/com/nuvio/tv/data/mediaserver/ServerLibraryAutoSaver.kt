@@ -4,6 +4,7 @@ import com.nuvio.tv.core.diagnostics.AppDiagnostics
 import com.nuvio.tv.core.memory.AppMemoryPressure
 import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.data.local.LibraryPreferences
+import com.nuvio.tv.data.local.serverDisplayFieldsEqual
 import com.nuvio.tv.domain.model.CatalogRow
 import com.nuvio.tv.domain.model.MetaPreview
 import com.nuvio.tv.domain.model.SavedLibraryItem
@@ -60,7 +61,9 @@ internal suspend fun syncServerLibraryItemsToSaved(
     importItems: suspend (List<SavedLibraryItem>) -> Int,
     batchSize: Int = SERVER_AUTO_SAVE_BATCH_SIZE,
     existingIdentities: suspend () -> Set<String> = { emptySet() },
-    onLibraryError: (library: ServerLibrary, error: Throwable) -> Unit = { _, _ -> }
+    onLibraryError: (library: ServerLibrary, error: Throwable) -> Unit = { _, _ -> },
+    existingServerItems: suspend () -> Map<String, SavedLibraryItem> = { emptyMap() },
+    updateExistingItems: suspend (List<SavedLibraryItem>) -> Int = { 0 }
 ): Int {
     if (!connection.enabled || !isStillActive()) return 0
     val targetLibraries = connection.selectedLibraries.filter { it.kind != ServerMediaKind.COLLECTION }
@@ -69,7 +72,10 @@ internal suspend fun syncServerLibraryItemsToSaved(
     val addonBaseUrl = ServerCatalog.baseUrl(connection.id)
     val safeBatchSize = batchSize.coerceAtLeast(1)
     val knownIdentities = existingIdentities().toMutableSet()
+    val knownServerItems = existingServerItems().toMutableMap()
     val buffer = ArrayList<SavedLibraryItem>()
+    val updateBuffer = ArrayList<SavedLibraryItem>()
+    val queuedUpdates = HashSet<String>()
     var totalAdded = 0
 
     for (library in targetLibraries) {
@@ -83,12 +89,27 @@ internal suspend fun syncServerLibraryItemsToSaved(
                 for (item in row.items) {
                     val saved = item.toServerSavedLibraryItem(addonBaseUrl) ?: continue
                     val identity = librarySyncIdentity(saved.id, saved.type)
-                    if (!knownIdentities.add(identity)) continue
-                    buffer.add(saved)
-                    if (buffer.size >= safeBatchSize) {
-                        if (!isStillActive()) break
-                        totalAdded += importItems(buffer.toList())
-                        buffer.clear()
+                    if (knownIdentities.add(identity)) {
+                        buffer.add(saved)
+                        if (buffer.size >= safeBatchSize) {
+                            if (!isStillActive()) break
+                            totalAdded += importItems(buffer.toList())
+                            buffer.clear()
+                        }
+                    } else {
+                        val existing = knownServerItems[identity]
+                        if (existing != null &&
+                            (!existing.serverDisplayFieldsEqual(saved) || existing.background != null || existing.description != null) &&
+                            queuedUpdates.add(identity)
+                        ) {
+                            updateBuffer.add(saved)
+                            knownServerItems[identity] = saved
+                            if (updateBuffer.size >= safeBatchSize) {
+                                if (!isStillActive()) break
+                                updateExistingItems(updateBuffer.toList())
+                                updateBuffer.clear()
+                            }
+                        }
                     }
                 }
                 if (!row.hasMore || row.items.isEmpty()) break
@@ -100,6 +121,10 @@ internal suspend fun syncServerLibraryItemsToSaved(
             if (isStillActive() && buffer.isNotEmpty()) {
                 totalAdded += importItems(buffer.toList())
                 buffer.clear()
+            }
+            if (isStillActive() && updateBuffer.isNotEmpty()) {
+                updateExistingItems(updateBuffer.toList())
+                updateBuffer.clear()
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -164,6 +189,12 @@ class ServerLibraryAutoSaver @Inject constructor(
                 batchSize = defaultAutoSaveBatchSize(),
                 existingIdentities = {
                     libraryPreferences.getExistingItemIdentities(profileId)
+                },
+                existingServerItems = {
+                    libraryPreferences.getExistingServerItems(profileId)
+                },
+                updateExistingItems = { items ->
+                    libraryPreferences.upsertServerDisplayItems(items = items, profileId = profileId)
                 },
                 onLibraryError = { library, error ->
                     AppDiagnostics.recordError(

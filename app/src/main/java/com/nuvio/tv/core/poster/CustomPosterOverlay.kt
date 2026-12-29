@@ -1,6 +1,7 @@
 package com.nuvio.tv.core.poster
 
 import com.nuvio.tv.core.poster.CustomPosterUrlResolver.ContentIds
+import com.nuvio.tv.data.mediaserver.smb.SmbArtworkLink
 import com.nuvio.tv.domain.model.LibraryEntry
 import com.nuvio.tv.domain.model.Meta
 import com.nuvio.tv.domain.model.MetaPreview
@@ -21,6 +22,7 @@ fun MetaPreview.withCustomPosterUrl(
     pattern: String
 ): MetaPreview {
     if (pattern.isBlank()) return this
+    if (SmbArtworkLink.isLoopbackArtworkUrl(poster)) return this
 
     val ids = CustomPosterUrlResolver.extractIds(id, explicitImdbId = imdbId)
     val type = this.type.toApiString(rawType)
@@ -78,6 +80,7 @@ fun Meta.withCustomPosterUrl(
     pattern: String
 ): Meta {
     if (pattern.isBlank()) return this
+    if (SmbArtworkLink.isLoopbackArtworkUrl(poster)) return this
 
     val ids = CustomPosterUrlResolver.extractIds(id, explicitImdbId = imdbId)
     val type = this.type.toApiString(rawType)
@@ -115,6 +118,7 @@ fun LibraryEntry.withCustomPosterUrl(
     pattern: String
 ): LibraryEntry {
     if (pattern.isBlank()) return this
+    if (SmbArtworkLink.isLoopbackArtworkUrl(poster)) return this
 
     val ids = CustomPosterUrlResolver.extractIds(id, explicitImdbId = imdbId)
     val type = this.type.let { if (it.equals("tv", ignoreCase = true)) "series" else it }
@@ -180,6 +184,7 @@ fun com.nuvio.tv.ui.screens.home.ContinueWatchingItem.withCustomPosterUrl(
     val supportsShape = CustomPosterUrlResolver.supportsShape(pattern)
     return when (this) {
         is com.nuvio.tv.ui.screens.home.ContinueWatchingItem.InProgress -> {
+            if (SmbArtworkLink.isLoopbackArtworkUrl(progress.poster)) return this
             val ids = CustomPosterUrlResolver.extractIds(progress.contentId)
             val type = if (progress.contentType.equals("movie", ignoreCase = true)) "movie" else "series"
             val resolvedPoster = CustomPosterUrlResolver.resolve(pattern, ids, type)
@@ -194,6 +199,7 @@ fun com.nuvio.tv.ui.screens.home.ContinueWatchingItem.withCustomPosterUrl(
             )
         }
         is com.nuvio.tv.ui.screens.home.ContinueWatchingItem.NextUp -> {
+            if (SmbArtworkLink.isLoopbackArtworkUrl(info.poster)) return this
             val ids = CustomPosterUrlResolver.extractIds(info.contentId)
             val type = if (info.contentType.equals("movie", ignoreCase = true)) "movie" else "series"
             val resolvedPoster = CustomPosterUrlResolver.resolve(pattern, ids, type)
@@ -229,6 +235,7 @@ fun List<com.nuvio.tv.ui.screens.home.ContinueWatchingItem>.withCustomPosterUrls
  */
 fun WatchProgress.withCustomPosterArt(pattern: String): WatchProgress {
     if (pattern.isBlank()) return this
+    if (SmbArtworkLink.isLoopbackArtworkUrl(poster) || SmbArtworkLink.isLoopbackArtworkUrl(backdrop)) return this
 
     val ids = CustomPosterUrlResolver.extractIds(contentId)
     val type = if (contentType.equals("movie", ignoreCase = true)) "movie" else "series"

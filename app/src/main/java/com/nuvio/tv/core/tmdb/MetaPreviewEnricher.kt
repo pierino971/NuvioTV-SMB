@@ -1,6 +1,7 @@
 package com.nuvio.tv.core.tmdb
 
 import android.util.Log
+import com.nuvio.tv.data.mediaserver.ServerItemRef
 import com.nuvio.tv.data.repository.MDBListRepository
 import com.nuvio.tv.domain.model.MDBListSettings
 import com.nuvio.tv.domain.model.Meta
@@ -38,15 +39,19 @@ class MetaPreviewEnricher @Inject constructor(
         return coroutineScope {
             val semaphore = Semaphore(ENRICHMENT_CONCURRENCY)
             items.map { item ->
-                async(Dispatchers.IO) {
-                    semaphore.withPermit {
-                        try {
-                            enrichItem(item, settings, mdbSettings.takeIf { mdbEnabled })
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            Log.w(TAG, "Enrichment failed for ${item.id}: ${e.message}")
-                            item
+                if (ServerItemRef.isServerId(item.id)) {
+                    async { item }
+                } else {
+                    async(Dispatchers.IO) {
+                        semaphore.withPermit {
+                            try {
+                                enrichItem(item, settings, mdbSettings.takeIf { mdbEnabled })
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Log.w(TAG, "Enrichment failed for ${item.id}: ${e.message}")
+                                item
+                            }
                         }
                     }
                 }

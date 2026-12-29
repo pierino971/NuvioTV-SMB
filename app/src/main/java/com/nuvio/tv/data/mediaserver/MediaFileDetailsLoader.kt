@@ -3,6 +3,7 @@ package com.nuvio.tv.data.mediaserver
 import com.nuvio.tv.core.tracking.TrackingExternalIds
 import com.nuvio.tv.data.mediaserver.smb.SmbBrowseItem
 import com.nuvio.tv.data.mediaserver.smb.SmbProvider
+import com.nuvio.tv.domain.model.MetadataSource
 import java.time.Instant
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
@@ -168,6 +169,15 @@ fun formatMediaFileDetailsReport(detailsList: List<ServerItemFileDetails>): Stri
         if (idSummary != null) {
             appendLine("External IDs: $idSummary")
         }
+        details.metadataSource?.let { source ->
+            appendLine("Metadata Source: ${formatMetadataSourceLabel(source)}")
+        }
+        details.nfoPath?.takeIf { it.isNotBlank() }?.let { nfo ->
+            appendLine("NFO File: $nfo")
+        }
+        details.artworkSource?.takeIf { it.isNotBlank() }?.let { artSrc ->
+            appendLine("Artwork Source: $artSrc")
+        }
         details.tmdbMatched?.let { matched ->
             appendLine("TMDB Match: ${if (matched) "Matched" else "Not matched on TMDB"}")
         }
@@ -202,6 +212,13 @@ fun formatMediaFileDetailsReport(detailsList: List<ServerItemFileDetails>): Stri
         }
     }
 }.trimEnd()
+
+fun formatMetadataSourceLabel(source: MetadataSource): String = when (source) {
+    MetadataSource.LOCAL -> "Local"
+    MetadataSource.LOCAL_TMDB -> "Local + TMDB"
+    MetadataSource.TMDB -> "TMDB"
+    MetadataSource.FILENAME -> "Filename"
+}
 
 fun formatExternalIdsSummary(ids: TrackingExternalIds): String? =
     listOfNotNull(

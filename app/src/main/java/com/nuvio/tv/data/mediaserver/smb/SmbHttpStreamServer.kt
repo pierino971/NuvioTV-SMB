@@ -559,7 +559,7 @@ internal class SmbHttpStreamServer(
             "vtt" -> "text/vtt; charset=utf-8"
             "ass", "ssa" -> "text/x-ssa; charset=utf-8"
             "sub", "smi" -> "text/plain; charset=utf-8"
-            "jpg", "jpeg" -> "image/jpeg"
+            "jpg", "jpeg", "tbn" -> "image/jpeg"
             "png" -> "image/png"
             "webp" -> "image/webp"
             else -> "application/octet-stream"

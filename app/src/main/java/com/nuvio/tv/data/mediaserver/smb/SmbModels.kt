@@ -4,11 +4,13 @@ import com.nuvio.tv.data.mediaserver.ServerException
 import com.nuvio.tv.data.mediaserver.ServerFailure
 import com.nuvio.tv.data.mediaserver.ServerMediaKind
 import com.nuvio.tv.core.tracking.TrackingExternalIds
+import com.nuvio.tv.domain.model.MetadataSource
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
 internal const val SMB_DEFAULT_PORT = 445
-internal const val SMB_INDEX_VERSION = 3
+internal const val SMB_INDEX_VERSION = 4
+internal const val SMB_METADATA_SCHEMA_VERSION = 1
 internal const val SMB_NEGATIVE_CACHE_EPOCH = 1
 
 @Serializable
@@ -505,6 +507,21 @@ internal data class SmbPersonInfo(
 )
 
 @Serializable
+internal enum class SmbMetadataSource {
+    LOCAL,
+    LOCAL_TMDB,
+    TMDB,
+    FILENAME;
+
+    fun toDomain(): MetadataSource = when (this) {
+        LOCAL -> MetadataSource.LOCAL
+        LOCAL_TMDB -> MetadataSource.LOCAL_TMDB
+        TMDB -> MetadataSource.TMDB
+        FILENAME -> MetadataSource.FILENAME
+    }
+}
+
+@Serializable
 internal data class SmbRichMetadata(
     val title: String? = null,
     val originalTitle: String? = null,
@@ -520,12 +537,26 @@ internal data class SmbRichMetadata(
     val directors: List<String> = emptyList(),
     val writers: List<String> = emptyList(),
     val cast: List<SmbPersonInfo> = emptyList(),
+    val country: String? = null,
+    val language: String? = null,
+    val studios: List<String> = emptyList(),
     val posterUrl: String? = null,
     val backdropUrl: String? = null,
     val logoUrl: String? = null,
     val tmdbEnriched: Boolean = false,
     val tmdbLastAttemptEpochMs: Long? = null,
-)
+    val hasLocalNfo: Boolean = false,
+    val metadataSource: SmbMetadataSource = SmbMetadataSource.FILENAME,
+) {
+    val effectiveMetadataSource: SmbMetadataSource
+        get() = when {
+            metadataSource != SmbMetadataSource.FILENAME -> metadataSource
+            hasLocalNfo && tmdbEnriched -> SmbMetadataSource.LOCAL_TMDB
+            hasLocalNfo -> SmbMetadataSource.LOCAL
+            tmdbEnriched -> SmbMetadataSource.TMDB
+            else -> SmbMetadataSource.FILENAME
+        }
+}
 
 @Serializable
 internal data class SmbSubtitleFile(
@@ -569,6 +600,7 @@ internal data class SmbIndexedMovie(
     val localPosterPath: String? = null,
     val localBackdropPath: String? = null,
     val localLogoPath: String? = null,
+    val nfoPath: String? = null,
 ) {
     val displayTitle: String
         get() = metadata.title?.takeIf { it.isNotBlank() } ?: parsedTitle
@@ -588,8 +620,11 @@ internal data class SmbIndexedEpisode(
     val overview: String? = null,
     val airDate: String? = null,
     val thumbnailUrl: String? = null,
+    val localThumbnailPath: String? = null,
     val runtimeMinutes: Int? = null,
     val rating: Double? = null,
+    val nfoPath: String? = null,
+    val hasLocalNfo: Boolean = false,
     val files: List<SmbMediaFile> = emptyList(),
 ) {
     fun matchesEpisode(targetSeason: Int, targetEpisode: Int): Boolean {
@@ -612,6 +647,8 @@ internal data class SmbIndexedSeries(
     val localPosterPath: String? = null,
     val localBackdropPath: String? = null,
     val localLogoPath: String? = null,
+    val localSeasonPosterPaths: Map<Int, String> = emptyMap(),
+    val nfoPath: String? = null,
 ) {
     val displayTitle: String
         get() = metadata.title?.takeIf { it.isNotBlank() } ?: parsedTitle
@@ -630,6 +667,8 @@ internal data class SmbIndexedLibrary(
     val fileFingerprints: Map<String, SmbFileFingerprint> = emptyMap(),
     val nfoCache: Map<String, ParsedNfoMetadata> = emptyMap(),
     val indexedAtEpochMs: Long = 0L,
+    val metadataSchemaVersion: Int = 0,
+    val metadataPolicyKey: String = "",
 )
 
 @Serializable
@@ -649,9 +688,18 @@ internal data class SmbConnectionIndex(
         val seenSeries = mutableSetOf<String>()
         val seenEpisodes = mutableSetOf<String>()
         val seenFiles = mutableSetOf<String>()
+        val seenSources = mutableMapOf<String, SmbMetadataSource>()
+        fun recordSource(key: String, source: SmbMetadataSource) {
+            val prev = seenSources[key]
+            if (prev == null || sourcePriority(source) > sourcePriority(prev)) {
+                seenSources[key] = source
+            }
+        }
         activeLibraries.forEach { lib ->
             lib.movies.forEach { movie ->
-                seenMovies += smbContentDedupKey(movie.externalIds, movie.displayTitle, movie.displayYear)
+                val movieKey = smbContentDedupKey(movie.externalIds, movie.displayTitle, movie.displayYear)
+                seenMovies += movieKey
+                recordSource("m:$movieKey", movie.metadata.effectiveMetadataSource)
                 if (movie.files.isEmpty()) {
                     seenFiles += "movie:${movie.id}"
                 } else {
@@ -663,6 +711,7 @@ internal data class SmbConnectionIndex(
             lib.series.forEach { show ->
                 val showKey = smbSeriesDedupKey(show.externalIds, show.displayTitle)
                 seenSeries += showKey
+                recordSource("s:$showKey", show.metadata.effectiveMetadataSource)
                 show.episodes.forEach { ep ->
                     seenEpisodes += "$showKey|s${ep.season}e${ep.episode}"
                     if (ep.files.isEmpty()) {
@@ -675,13 +724,34 @@ internal data class SmbConnectionIndex(
                 }
             }
         }
+        var localCount = 0
+        var hybridCount = 0
+        var tmdbCount = 0
+        seenSources.values.forEach { source ->
+            when (source) {
+                SmbMetadataSource.LOCAL -> localCount++
+                SmbMetadataSource.LOCAL_TMDB -> hybridCount++
+                SmbMetadataSource.TMDB -> tmdbCount++
+                SmbMetadataSource.FILENAME -> Unit
+            }
+        }
         return SmbIndexSummary(
             movieCount = seenMovies.size,
             seriesCount = seenSeries.size,
             episodeCount = seenEpisodes.size,
             fileCount = seenFiles.size,
             indexedAtEpochMs = indexedAtEpochMs.takeIf { it > 0L },
+            localMetadataCount = localCount,
+            hybridMetadataCount = hybridCount,
+            tmdbMetadataCount = tmdbCount,
         )
+    }
+
+    private fun sourcePriority(source: SmbMetadataSource): Int = when (source) {
+        SmbMetadataSource.LOCAL -> 3
+        SmbMetadataSource.LOCAL_TMDB -> 2
+        SmbMetadataSource.TMDB -> 1
+        SmbMetadataSource.FILENAME -> 0
     }
 }
 
@@ -692,6 +762,9 @@ data class SmbIndexSummary(
     val episodeCount: Int = 0,
     val fileCount: Int = 0,
     val indexedAtEpochMs: Long? = null,
+    val localMetadataCount: Int = 0,
+    val hybridMetadataCount: Int = 0,
+    val tmdbMetadataCount: Int = 0,
 )
 
 @Serializable
@@ -702,6 +775,9 @@ internal data class SmbIndexSummarySidecar(
     val seriesCount: Int = 0,
     val episodeCount: Int = 0,
     val fileCount: Int = 0,
+    val localMetadataCount: Int = 0,
+    val hybridMetadataCount: Int = 0,
+    val tmdbMetadataCount: Int = 0,
     val libraryIds: List<String> = emptyList(),
     val libraryItemCounts: Map<String, Int> = emptyMap(),
 ) {
@@ -711,6 +787,9 @@ internal data class SmbIndexSummarySidecar(
         episodeCount = episodeCount,
         fileCount = fileCount,
         indexedAtEpochMs = indexedAtEpochMs.takeIf { it > 0L },
+        localMetadataCount = localMetadataCount,
+        hybridMetadataCount = hybridMetadataCount,
+        tmdbMetadataCount = tmdbMetadataCount,
     )
 }
 

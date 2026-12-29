@@ -3,6 +3,7 @@ package com.nuvio.tv.ui.screens.player
 import com.nuvio.tv.R
 import com.nuvio.tv.core.network.NetworkResult
 import com.nuvio.tv.data.local.AutoSkipSegmentType
+import com.nuvio.tv.data.mediaserver.ServerItemRef
 import com.nuvio.tv.data.repository.SkipInterval
 import com.nuvio.tv.data.repository.segmentCategory
 import com.nuvio.tv.domain.model.ContentType
@@ -34,8 +35,10 @@ internal fun PlayerRuntimeController.fetchMetaDetails(id: String?, type: String?
         }
     }
 
-    scope.launch {
-        enrichDescriptionFromTmdb(id, type)
+    if (!ServerItemRef.isServerId(id)) {
+        scope.launch {
+            enrichDescriptionFromTmdb(id, type)
+        }
     }
 }
 
@@ -101,8 +104,8 @@ internal fun PlayerRuntimeController.updateEpisodeDescription() {
     // Push episode metadata to the MediaSession so Google Home shows the new episode.
     updateMediaSessionMetadata()
 
-    // Cloud library IDs belong to the provider, not TMDB.
-    if (!contentType.equals("cloud", ignoreCase = true)) {
+    // Cloud and local media-server IDs belong to the provider, not TMDB.
+    if (!contentType.equals("cloud", ignoreCase = true) && !ServerItemRef.isServerId(contentId)) {
         scope.launch {
             enrichDescriptionFromTmdb(contentId, contentType)
         }
@@ -111,6 +114,7 @@ internal fun PlayerRuntimeController.updateEpisodeDescription() {
 
 private suspend fun PlayerRuntimeController.enrichDescriptionFromTmdb(id: String?, type: String?) {
     if (id.isNullOrBlank() || type.isNullOrBlank()) return
+    if (ServerItemRef.isServerId(id)) return
     val settings = tmdbSettingsDataStore.settings.first()
     if (!settings.enabled || !settings.useBasicInfo) return
 

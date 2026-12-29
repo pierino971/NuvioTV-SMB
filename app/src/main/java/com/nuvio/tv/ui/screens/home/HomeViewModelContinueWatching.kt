@@ -10,6 +10,7 @@ import com.nuvio.tv.core.util.isEpisodeReleaseAired
 import com.nuvio.tv.core.util.parseEpisodeReleaseInstant
 import com.nuvio.tv.core.util.parseEpisodeReleaseLocalDate
 import com.nuvio.tv.core.util.selectEpisodeReleaseValue
+import com.nuvio.tv.data.mediaserver.ServerItemRef
 import com.nuvio.tv.data.repository.AddonEpisodeAirDate
 import com.nuvio.tv.data.simkl.SimklLibraryEntry
 import com.nuvio.tv.data.simkl.SimklSyncSnapshot
@@ -19,6 +20,7 @@ import com.nuvio.tv.data.simkl.runningRewatchSessionsOf
 import com.nuvio.tv.domain.model.ContinueWatchingSortMode
 import com.nuvio.tv.domain.model.ContentType
 import com.nuvio.tv.domain.model.Meta
+import com.nuvio.tv.domain.model.MetadataSource
 import com.nuvio.tv.domain.model.Video
 import com.nuvio.tv.domain.model.WatchProgress
 import com.nuvio.tv.domain.model.normalizeLanguageCode
@@ -107,7 +109,8 @@ internal data class CwMetaSummary(
     val imdbRating: Float?,
     val language: String?,
     val country: String?,
-    val videos: List<CwVideoSummary>
+    val videos: List<CwVideoSummary>,
+    val metadataSource: MetadataSource? = null
 ) {
     fun watchableEpisodes(): List<CwVideoSummary> {
         val candidates = videos.filter { it.season != null && it.episode != null && (it.season ?: 0) > 0 }
@@ -208,7 +211,8 @@ private fun Meta.toCwSummary(): CwMetaSummary = CwMetaSummary(
             available = v.available,
             rating = v.rating
         )
-    }
+    },
+    metadataSource = metadataSource
 )
 
 private data class NextUpTmdbData(
@@ -1502,7 +1506,7 @@ private suspend fun HomeViewModel.resolveCurrentEpisodeDescription(
             val episode = video.episode
             val episodeOverview = video.overview?.takeIf { it.isNotBlank() }
             if (episodeOverview != null) return episodeOverview
-            if (season != null && episode != null && currentTmdbSettings.enabled) {
+            if (season != null && episode != null && currentTmdbSettings.enabled && !ServerItemRef.isServerId(progress.contentId)) {
                 val tmdbId = resolveTmdbIdForNextUp(progress, meta, debug)
                 if (tmdbId != null) {
                     val tmdbStartedAtMs = SystemClock.elapsedRealtime()
@@ -2130,13 +2134,26 @@ private suspend fun HomeViewModel.buildNextUpItem(
     val nextUpVideo = seedMeta?.videos?.firstOrNull {
         it.season == nextUp.season && it.episode == nextUp.episode
     }
+    val isServerItem = ServerItemRef.isServerId(progress.contentId)
     val info = NextUpInfo(
         contentId = progress.contentId,
         contentType = progress.contentType,
         name = name,
-        poster = progress.poster.normalizeImageUrl() ?: seedMeta?.poster.normalizeImageUrl(),
-        backdrop = progress.backdrop.normalizeImageUrl() ?: seedMeta?.backdropUrl.normalizeImageUrl(),
-        logo = progress.logo.normalizeImageUrl() ?: seedMeta?.logo.normalizeImageUrl(),
+        poster = if (isServerItem) {
+            seedMeta?.poster.normalizeImageUrl() ?: progress.poster.normalizeImageUrl()
+        } else {
+            progress.poster.normalizeImageUrl() ?: seedMeta?.poster.normalizeImageUrl()
+        },
+        backdrop = if (isServerItem) {
+            seedMeta?.backdropUrl.normalizeImageUrl() ?: progress.backdrop.normalizeImageUrl()
+        } else {
+            progress.backdrop.normalizeImageUrl() ?: seedMeta?.backdropUrl.normalizeImageUrl()
+        },
+        logo = if (isServerItem) {
+            seedMeta?.logo.normalizeImageUrl() ?: progress.logo.normalizeImageUrl()
+        } else {
+            progress.logo.normalizeImageUrl() ?: seedMeta?.logo.normalizeImageUrl()
+        },
         videoId = nextUp.videoId,
         season = nextUp.season,
         episode = nextUp.episode,
@@ -2156,7 +2173,8 @@ private suspend fun HomeViewModel.buildNextUpItem(
         isNewSeasonRelease = releaseState.isNewSeasonRelease,
         seedSeason = progress.season,
         seedEpisode = progress.episode,
-        contentLanguage = normalizeLanguageCode(seedMeta?.language) ?: countryToLanguageCode(seedMeta?.country)
+        contentLanguage = normalizeLanguageCode(seedMeta?.language) ?: countryToLanguageCode(seedMeta?.country),
+        metadataSource = seedMeta?.metadataSource
     )
     logNextUpDecision(
         "built contentId=${progress.contentId} name=${progress.name} next=${nextUp.season}x${nextUp.episode} " +
@@ -2170,7 +2188,8 @@ private suspend fun HomeViewModel.enrichInProgressItem(
     metaCache: MutableMap<String, CwMetaSummary?>,
     debug: CwDebugSession? = null
 ): ContinueWatchingItem.InProgress = coroutineScope {
-    val shouldEnrichTmdb = currentTmdbSettings.enabled && currentTmdbSettings.enrichContinueWatching
+    val isServerItem = ServerItemRef.isServerId(item.progress.contentId)
+    val shouldEnrichTmdb = !isServerItem && currentTmdbSettings.enabled && currentTmdbSettings.enrichContinueWatching
 
     // Start TMDB ID resolve early (cache hit = instant, cache miss = network)
     val tmdbIdDeferred = if (shouldEnrichTmdb) {
@@ -2211,7 +2230,7 @@ private suspend fun HomeViewModel.enrichInProgressItem(
         item.progress.season != null && item.progress.episode != null
     ) {
         val addonRating = resolveVideoForProgress(item.progress, meta)?.rating?.toFloat()
-        val externalRating = run {
+        val externalRating = if (isServerItem) null else run {
             val imdbId = extractImdbIdFromContentId(item.progress.contentId)
             val tmdbIdStr = runCatching { tmdbService.ensureTmdbId(item.progress.contentId, item.progress.contentType) }.getOrNull()
             val tmdbIdInt = tmdbIdStr?.toIntOrNull()
@@ -2233,7 +2252,11 @@ private suspend fun HomeViewModel.enrichInProgressItem(
                 item.progress.videoId
             },
             name = if (settings.useBasicInfo) tmdbData?.name ?: meta.name else meta.name,
-            poster = item.progress.poster ?: meta.poster.normalizeImageUrl() ?: if (settings.useArtwork) tmdbData?.poster.normalizeImageUrl() else null,
+            poster = if (isServerItem) {
+                meta.poster.normalizeImageUrl() ?: item.progress.poster
+            } else {
+                item.progress.poster ?: meta.poster.normalizeImageUrl() ?: if (settings.useArtwork) tmdbData?.poster.normalizeImageUrl() else null
+            },
             backdrop = if (settings.useArtwork) tmdbData?.backdrop.normalizeImageUrl() ?: meta.backdropUrl.normalizeImageUrl() ?: item.progress.backdrop else meta.backdropUrl.normalizeImageUrl() ?: item.progress.backdrop,
             logo = if (settings.useArtwork) tmdbData?.logo.normalizeImageUrl() ?: meta.logo.normalizeImageUrl() ?: item.progress.logo else meta.logo.normalizeImageUrl() ?: item.progress.logo,
             episodeTitle = if (settings.useEpisodes) tmdbData?.episodeTitle
@@ -2255,7 +2278,8 @@ private suspend fun HomeViewModel.enrichInProgressItem(
         contentLanguage = tmdbData?.contentLanguage
             ?: normalizeLanguageCode(meta.language)
             ?: countryToLanguageCode(meta.country)
-            ?: item.contentLanguage
+            ?: item.contentLanguage,
+        metadataSource = meta.metadataSource ?: item.metadataSource
     )
 }
 
@@ -2271,7 +2295,8 @@ private suspend fun HomeViewModel.enrichNextUpItem(
     selectVideo: ((CwMetaSummary) -> CwVideoSummary?)? = null
 ): ContinueWatchingItem.NextUp = coroutineScope {
     val progressSeed = item.info.toProgressSeed()
-    val shouldEnrichTmdb = currentTmdbSettings.enabled && currentTmdbSettings.enrichContinueWatching
+    val isServerItem = ServerItemRef.isServerId(progressSeed.contentId)
+    val shouldEnrichTmdb = !isServerItem && currentTmdbSettings.enabled && currentTmdbSettings.enrichContinueWatching
 
     // Start TMDB ID resolve early (cache hit = instant, cache miss = network)
     val tmdbIdDeferred = if (shouldEnrichTmdb) {
@@ -2324,7 +2349,7 @@ private suspend fun HomeViewModel.enrichNextUpItem(
         val s = video?.season ?: item.info.season
         val e = video?.episode ?: item.info.episode
         val addonRating = video?.rating?.toFloat()
-        val externalRating = run {
+        val externalRating = if (isServerItem) null else run {
             val imdbId = extractImdbIdFromContentId(item.info.contentId)
             val tmdbIdStr = runCatching { tmdbService.ensureTmdbId(item.info.contentId, item.info.contentType) }.getOrNull()
             val tmdbIdInt = tmdbIdStr?.toIntOrNull()
@@ -2340,7 +2365,11 @@ private suspend fun HomeViewModel.enrichNextUpItem(
     val settings = currentTmdbSettings
     val enrichedInfo = item.info.copy(
         name = if (settings.useBasicInfo) tmdbData?.name ?: meta.name else meta.name,
-        poster = item.info.poster ?: meta.poster.normalizeImageUrl() ?: if (settings.useArtwork) tmdbData?.poster else null,
+        poster = if (isServerItem) {
+            meta.poster.normalizeImageUrl() ?: item.info.poster
+        } else {
+            item.info.poster ?: meta.poster.normalizeImageUrl() ?: if (settings.useArtwork) tmdbData?.poster else null
+        },
         backdrop = if (settings.useArtwork) tmdbData?.backdrop ?: meta.backdropUrl.normalizeImageUrl() ?: item.info.backdrop else meta.backdropUrl.normalizeImageUrl() ?: item.info.backdrop,
         logo = if (settings.useArtwork) tmdbData?.logo ?: meta.logo.normalizeImageUrl() ?: item.info.logo else meta.logo.normalizeImageUrl() ?: item.info.logo,
         season = video?.season ?: item.info.season,
@@ -2368,7 +2397,8 @@ private suspend fun HomeViewModel.enrichNextUpItem(
             ?: normalizeLanguageCode(meta.language)
             ?: countryToLanguageCode(meta.country)
             ?: item.info.contentLanguage,
-        imdbRating = episodeRating
+        imdbRating = episodeRating,
+        metadataSource = meta.metadataSource ?: item.info.metadataSource
     )
     if (shouldTraceNextUpSeries(progressSeed)) {
         logNextUpDecision(
@@ -3329,6 +3359,7 @@ private suspend fun HomeViewModel.resolveTmdbIdForNextUp(
     meta: CwMetaSummary,
     debug: CwDebugSession? = null
 ): String? {
+    if (ServerItemRef.isServerId(progress.contentId) || ServerItemRef.isServerId(meta.id)) return null
     val startedAtMs = SystemClock.elapsedRealtime()
     val cacheKey = "${progress.contentType}:${progress.contentId}"
     synchronized(cwTmdbIdCache) {

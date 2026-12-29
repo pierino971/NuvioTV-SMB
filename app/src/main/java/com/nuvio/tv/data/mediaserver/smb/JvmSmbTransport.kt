@@ -141,7 +141,7 @@ internal class JvmSmbTransport(
         credentials: SmbCredentials,
         relativePath: String,
         maxBytes: Int,
-    ): String? = readBinaryFile(location, credentials, relativePath, maxBytes)?.decodeToString()
+    ): String? = readBinaryFile(location, credentials, relativePath, maxBytes)?.let(::decodeSmbTextBytes)
 
     override suspend fun readBinaryFile(
         location: SmbLocation,
@@ -1076,4 +1076,23 @@ internal class JvmSmbTransport(
             return ServerException(ServerFailure.FAILED, error.message, cause = error)
         }
     }
+}
+
+internal fun decodeSmbTextBytes(bytes: ByteArray): String {
+    if (bytes.size >= 3 &&
+        bytes[0] == 0xEF.toByte() &&
+        bytes[1] == 0xBB.toByte() &&
+        bytes[2] == 0xBF.toByte()
+    ) {
+        return String(bytes, 3, bytes.size - 3, Charsets.UTF_8)
+    }
+    if (bytes.size >= 2) {
+        if (bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) {
+            return String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE)
+        }
+        if (bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()) {
+            return String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
+        }
+    }
+    return bytes.decodeToString()
 }

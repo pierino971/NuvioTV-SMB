@@ -619,6 +619,7 @@ private suspend fun HomeViewModel.fetchExternalMetaOutcome(item: MetaPreview): E
     }
 
 private fun HomeViewModel.prefetchDetailMeta(item: MetaPreview) {
+    if (ServerItemRef.isServerId(item.id)) return
     if (!backgroundMetaPrefetchedIds.add(item.id)) return
     viewModelScope.launch(Dispatchers.IO) {
         metaRepository.getMetaFromAllAddons(
@@ -629,6 +630,14 @@ private fun HomeViewModel.prefetchDetailMeta(item: MetaPreview) {
 }
 
 internal fun HomeViewModel.onItemFocusPipeline(item: MetaPreview) {
+    if (ServerItemRef.isServerId(item.id)) {
+        if (_enrichingItemId.value != null) setEnrichingItemId(null)
+        if (pendingTmdbEnrichItemId != null) {
+            pendingTmdbEnrichItemId = null
+            tmdbEnrichFocusJob?.cancel()
+        }
+        return
+    }
     if (startupGracePeriodActive) {
         deferredEnrichItem = item
         return
@@ -799,6 +808,7 @@ internal fun HomeViewModel.onItemFocusPipeline(item: MetaPreview) {
  */
 internal fun HomeViewModel.preloadAdjacentItemPipeline(item: MetaPreview) {
     if (startupGracePeriodActive) return
+    if (ServerItemRef.isServerId(item.id)) return
     if (item.id in prefetchedTmdbIds || item.id in prefetchedExternalMetaIds) return
     if (pendingTmdbEnrichItemId == item.id || pendingAdjacentPrefetchItemId == item.id) return
 

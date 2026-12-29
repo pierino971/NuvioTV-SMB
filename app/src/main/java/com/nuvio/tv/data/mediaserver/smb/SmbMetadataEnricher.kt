@@ -91,15 +91,17 @@ internal class SmbMetadataEnricher(
         title: String,
         year: Int?,
         existingIds: SmbExternalIds,
-        existingMetadata: SmbRichMetadata
+        existingMetadata: SmbRichMetadata,
+        preferExisting: Boolean = false,
     ): SmbEnrichedResult? =
-        (enrichMovieAttempt(title, year, existingIds, existingMetadata) as? SmbEnrichAttempt.Enriched)?.result
+        (enrichMovieAttempt(title, year, existingIds, existingMetadata, preferExisting) as? SmbEnrichAttempt.Enriched)?.result
 
     suspend fun enrichMovieAttempt(
         title: String,
         year: Int?,
         existingIds: SmbExternalIds,
-        existingMetadata: SmbRichMetadata
+        existingMetadata: SmbRichMetadata,
+        preferExisting: Boolean = false,
     ): SmbEnrichAttempt {
         val apiKey = apiKeyProvider().trim().ifEmpty { return SmbEnrichAttempt.TransientFailure }
         val language = languageProvider().trim().ifEmpty { "en" }
@@ -151,28 +153,45 @@ internal class SmbMetadataEnricher(
                         )
                     }
                 val logoPath = selectLogoPath(details.images?.logos.orEmpty(), language)
+                val tmdbCountry = details.productionCountries
+                    .mapNotNull { it.iso31661?.takeIf(String::isNotBlank) ?: it.name?.takeIf(String::isNotBlank) }
+                    .distinct()
+                    .take(3)
+                    .joinToString(", ")
+                    .ifBlank { null }
+                val tmdbLanguage = details.originalLanguage?.trim()?.takeIf(String::isNotBlank)
+                val tmdbStudios = details.productionCompanies
+                    .mapNotNull { it.name?.trim()?.takeIf(String::isNotBlank) }
+                    .distinct()
+                    .take(5)
+                val tmdbMeta = SmbRichMetadata(
+                    title = details.title?.takeIf(String::isNotBlank),
+                    originalTitle = details.originalTitle?.takeIf(String::isNotBlank),
+                    year = releaseYear,
+                    releaseDate = details.releaseDate?.take(10)?.takeIf(String::isNotBlank),
+                    status = details.status?.takeIf(String::isNotBlank),
+                    overview = details.overview?.takeIf(String::isNotBlank),
+                    rating = details.voteAverage?.takeIf { it > 0.0 },
+                    runtimeMinutes = details.runtime?.takeIf { it > 0 },
+                    genres = details.genres.mapNotNull { it.name?.takeIf(String::isNotBlank) },
+                    directors = directors,
+                    writers = writers,
+                    cast = cast,
+                    country = tmdbCountry,
+                    language = tmdbLanguage,
+                    studios = tmdbStudios,
+                    posterUrl = tmdbImage(details.posterPath, "w500"),
+                    backdropUrl = tmdbImage(details.backdropPath, "w1280"),
+                    logoUrl = tmdbImage(logoPath, "w500"),
+                )
 
                 SmbEnrichAttempt.Enriched(
                     SmbEnrichedResult(
                         externalIds = ids,
-                        metadata = existingMetadata.copy(
-                            title = details.title?.takeIf(String::isNotBlank) ?: existingMetadata.title,
-                            originalTitle = details.originalTitle?.takeIf(String::isNotBlank) ?: existingMetadata.originalTitle,
-                            year = releaseYear ?: existingMetadata.year,
-                            releaseDate = details.releaseDate?.take(10)?.takeIf(String::isNotBlank) ?: existingMetadata.releaseDate,
-                            status = details.status?.takeIf(String::isNotBlank) ?: existingMetadata.status,
-                            overview = details.overview?.takeIf(String::isNotBlank) ?: existingMetadata.overview,
-                            rating = details.voteAverage?.takeIf { it > 0.0 } ?: existingMetadata.rating,
-                            runtimeMinutes = details.runtime?.takeIf { it > 0 } ?: existingMetadata.runtimeMinutes,
-                            genres = details.genres.mapNotNull { it.name?.takeIf(String::isNotBlank) }.ifEmpty { existingMetadata.genres },
-                            directors = directors.ifEmpty { existingMetadata.directors },
-                            writers = writers.ifEmpty { existingMetadata.writers },
-                            cast = cast.ifEmpty { existingMetadata.cast },
-                            posterUrl = tmdbImage(details.posterPath, "w500") ?: existingMetadata.posterUrl,
-                            backdropUrl = tmdbImage(details.backdropPath, "w1280") ?: existingMetadata.backdropUrl,
-                            logoUrl = tmdbImage(logoPath, "w500") ?: existingMetadata.logoUrl,
-                            tmdbEnriched = true,
-                            tmdbLastAttemptEpochMs = null
+                        metadata = mergeTmdbMetadata(
+                            existing = existingMetadata,
+                            tmdb = tmdbMeta,
+                            preferExisting = preferExisting,
                         )
                     )
                 )
@@ -195,15 +214,17 @@ internal class SmbMetadataEnricher(
         title: String,
         year: Int?,
         existingIds: SmbExternalIds,
-        existingMetadata: SmbRichMetadata
+        existingMetadata: SmbRichMetadata,
+        preferExisting: Boolean = false,
     ): SmbEnrichedResult? =
-        (enrichSeriesAttempt(title, year, existingIds, existingMetadata) as? SmbEnrichAttempt.Enriched)?.result
+        (enrichSeriesAttempt(title, year, existingIds, existingMetadata, preferExisting) as? SmbEnrichAttempt.Enriched)?.result
 
     suspend fun enrichSeriesAttempt(
         title: String,
         year: Int?,
         existingIds: SmbExternalIds,
-        existingMetadata: SmbRichMetadata
+        existingMetadata: SmbRichMetadata,
+        preferExisting: Boolean = false,
     ): SmbEnrichAttempt {
         val apiKey = apiKeyProvider().trim().ifEmpty { return SmbEnrichAttempt.TransientFailure }
         val language = languageProvider().trim().ifEmpty { "en" }
@@ -248,28 +269,46 @@ internal class SmbMetadataEnricher(
                         )
                     }
                 val logoPath = selectLogoPath(details.images?.logos.orEmpty(), language)
+                val tmdbCountry = details.originCountry
+                    .mapNotNull { it.trim().takeIf(String::isNotBlank) }
+                    .distinct()
+                    .take(3)
+                    .joinToString(", ")
+                    .ifBlank { null }
+                val tmdbLanguage = details.originalLanguage?.trim()?.takeIf(String::isNotBlank)
+                val tmdbStudios = details.networks
+                    .mapNotNull { it.name?.trim()?.takeIf(String::isNotBlank) }
+                    .ifEmpty { details.productionCompanies.mapNotNull { it.name?.trim()?.takeIf(String::isNotBlank) } }
+                    .distinct()
+                    .take(5)
+                val tmdbMeta = SmbRichMetadata(
+                    title = details.name?.takeIf(String::isNotBlank),
+                    originalTitle = details.originalName?.takeIf(String::isNotBlank),
+                    year = firstYear,
+                    releaseDate = details.firstAirDate?.take(10)?.takeIf(String::isNotBlank),
+                    endYear = lastYear,
+                    status = details.status?.takeIf(String::isNotBlank),
+                    overview = details.overview?.takeIf(String::isNotBlank),
+                    rating = details.voteAverage?.takeIf { it > 0.0 },
+                    runtimeMinutes = details.episodeRunTime.firstOrNull { it > 0 },
+                    genres = details.genres.mapNotNull { it.name?.takeIf(String::isNotBlank) },
+                    directors = creators,
+                    cast = cast,
+                    country = tmdbCountry,
+                    language = tmdbLanguage,
+                    studios = tmdbStudios,
+                    posterUrl = tmdbImage(details.posterPath, "w500"),
+                    backdropUrl = tmdbImage(details.backdropPath, "w1280"),
+                    logoUrl = tmdbImage(logoPath, "w500"),
+                )
 
                 SmbEnrichAttempt.Enriched(
                     SmbEnrichedResult(
                         externalIds = ids,
-                        metadata = existingMetadata.copy(
-                            title = details.name?.takeIf(String::isNotBlank) ?: existingMetadata.title,
-                            originalTitle = details.originalName?.takeIf(String::isNotBlank) ?: existingMetadata.originalTitle,
-                            year = firstYear ?: existingMetadata.year,
-                            releaseDate = details.firstAirDate?.take(10)?.takeIf(String::isNotBlank) ?: existingMetadata.releaseDate,
-                            endYear = lastYear ?: existingMetadata.endYear,
-                            status = details.status?.takeIf(String::isNotBlank) ?: existingMetadata.status,
-                            overview = details.overview?.takeIf(String::isNotBlank) ?: existingMetadata.overview,
-                            rating = details.voteAverage?.takeIf { it > 0.0 } ?: existingMetadata.rating,
-                            runtimeMinutes = details.episodeRunTime.firstOrNull { it > 0 } ?: existingMetadata.runtimeMinutes,
-                            genres = details.genres.mapNotNull { it.name?.takeIf(String::isNotBlank) }.ifEmpty { existingMetadata.genres },
-                            directors = creators.ifEmpty { existingMetadata.directors },
-                            cast = cast.ifEmpty { existingMetadata.cast },
-                            posterUrl = tmdbImage(details.posterPath, "w500") ?: existingMetadata.posterUrl,
-                            backdropUrl = tmdbImage(details.backdropPath, "w1280") ?: existingMetadata.backdropUrl,
-                            logoUrl = tmdbImage(logoPath, "w500") ?: existingMetadata.logoUrl,
-                            tmdbEnriched = true,
-                            tmdbLastAttemptEpochMs = null
+                        metadata = mergeTmdbMetadata(
+                            existing = existingMetadata,
+                            tmdb = tmdbMeta,
+                            preferExisting = preferExisting,
                         )
                     )
                 )
@@ -286,6 +325,42 @@ internal class SmbMetadataEnricher(
                 SmbEnrichAttempt.TransientFailure
             }
         }
+    }
+
+    private fun mergeTmdbMetadata(
+        existing: SmbRichMetadata,
+        tmdb: SmbRichMetadata,
+        preferExisting: Boolean,
+    ): SmbRichMetadata {
+        val primary = if (preferExisting) existing else tmdb
+        val fallback = if (preferExisting) tmdb else existing
+        val source = if (preferExisting && existing.hasLocalNfo) SmbMetadataSource.LOCAL_TMDB else SmbMetadataSource.TMDB
+        return existing.copy(
+            title = primary.title?.takeIf(String::isNotBlank) ?: fallback.title?.takeIf(String::isNotBlank),
+            originalTitle = primary.originalTitle?.takeIf(String::isNotBlank) ?: fallback.originalTitle?.takeIf(String::isNotBlank),
+            year = primary.year ?: fallback.year,
+            releaseDate = primary.releaseDate?.takeIf(String::isNotBlank) ?: fallback.releaseDate?.takeIf(String::isNotBlank),
+            endYear = primary.endYear ?: fallback.endYear,
+            status = primary.status?.takeIf(String::isNotBlank) ?: fallback.status?.takeIf(String::isNotBlank),
+            overview = primary.overview?.takeIf(String::isNotBlank) ?: fallback.overview?.takeIf(String::isNotBlank),
+            rating = primary.rating ?: fallback.rating,
+            ageRating = primary.ageRating?.takeIf(String::isNotBlank) ?: fallback.ageRating?.takeIf(String::isNotBlank),
+            runtimeMinutes = primary.runtimeMinutes ?: fallback.runtimeMinutes,
+            genres = primary.genres.ifEmpty { fallback.genres },
+            directors = primary.directors.ifEmpty { fallback.directors },
+            writers = primary.writers.ifEmpty { fallback.writers },
+            cast = primary.cast.ifEmpty { fallback.cast },
+            country = primary.country?.takeIf(String::isNotBlank) ?: fallback.country?.takeIf(String::isNotBlank),
+            language = primary.language?.takeIf(String::isNotBlank) ?: fallback.language?.takeIf(String::isNotBlank),
+            studios = primary.studios.ifEmpty { fallback.studios },
+            posterUrl = primary.posterUrl?.takeIf(String::isNotBlank) ?: fallback.posterUrl?.takeIf(String::isNotBlank),
+            backdropUrl = primary.backdropUrl?.takeIf(String::isNotBlank) ?: fallback.backdropUrl?.takeIf(String::isNotBlank),
+            logoUrl = primary.logoUrl?.takeIf(String::isNotBlank) ?: fallback.logoUrl?.takeIf(String::isNotBlank),
+            tmdbEnriched = true,
+            tmdbLastAttemptEpochMs = null,
+            hasLocalNfo = existing.hasLocalNfo,
+            metadataSource = source,
+        )
     }
 
     suspend fun fetchSeasonEpisodes(tmdbId: Long, seasonNumber: Int): Map<Int, SmbEpisodeMetadata> {
@@ -829,7 +904,10 @@ private data class TmdbMovieDetailWire(
     @SerialName("poster_path") val posterPath: String? = null,
     @SerialName("backdrop_path") val backdropPath: String? = null,
     @SerialName("imdb_id") val imdbId: String? = null,
+    @SerialName("original_language") val originalLanguage: String? = null,
     val genres: List<TmdbGenreWire> = emptyList(),
+    @SerialName("production_countries") val productionCountries: List<TmdbCountryWire> = emptyList(),
+    @SerialName("production_companies") val productionCompanies: List<TmdbNameWire> = emptyList(),
     @SerialName("external_ids") val externalIds: TmdbExternalIdsWire? = null,
     val credits: TmdbCreditsWire? = null,
     val images: TmdbImagesWire? = null
@@ -848,12 +926,25 @@ private data class TmdbTvDetailWire(
     @SerialName("poster_path") val posterPath: String? = null,
     @SerialName("backdrop_path") val backdropPath: String? = null,
     @SerialName("episode_run_time") val episodeRunTime: List<Int> = emptyList(),
+    @SerialName("original_language") val originalLanguage: String? = null,
+    @SerialName("origin_country") val originCountry: List<String> = emptyList(),
     val genres: List<TmdbGenreWire> = emptyList(),
     @SerialName("created_by") val createdBy: List<TmdbCreatorWire> = emptyList(),
+    val networks: List<TmdbNameWire> = emptyList(),
+    @SerialName("production_companies") val productionCompanies: List<TmdbNameWire> = emptyList(),
     @SerialName("external_ids") val externalIds: TmdbExternalIdsWire? = null,
     val credits: TmdbCreditsWire? = null,
     val images: TmdbImagesWire? = null
 )
+
+@Serializable
+private data class TmdbCountryWire(
+    @SerialName("iso_3166_1") val iso31661: String? = null,
+    val name: String? = null
+)
+
+@Serializable
+private data class TmdbNameWire(val name: String? = null)
 
 @Serializable
 private data class TmdbGenreWire(val name: String? = null)
