@@ -22,7 +22,11 @@ import com.nuvio.tv.data.mediaserver.tailscale.TailscaleAwareSocketFactory
 import com.nuvio.tv.data.mediaserver.tailscale.TailscaleRepository
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.nio.ByteBuffer
 import java.nio.channels.UnresolvedAddressException
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
 import java.util.EnumSet
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -141,7 +145,9 @@ internal class JvmSmbTransport(
         credentials: SmbCredentials,
         relativePath: String,
         maxBytes: Int,
-    ): String? = readBinaryFile(location, credentials, relativePath, maxBytes)?.let(::decodeSmbTextBytes)
+    ): String? = readBinaryFile(location, credentials, relativePath, maxBytes)?.let { bytes ->
+        decodeSmbTextBytes(bytes, truncated = bytes.size >= maxBytes)
+    }
 
     override suspend fun readBinaryFile(
         location: SmbLocation,
@@ -1078,21 +1084,86 @@ internal class JvmSmbTransport(
     }
 }
 
-internal fun decodeSmbTextBytes(bytes: ByteArray): String {
+private val XML_ENCODING_DECL_REGEX = Regex(
+    """<\?xml\b[^>]*\bencoding\s*=\s*["']([^"']+)["']""",
+    RegexOption.IGNORE_CASE,
+)
+
+private val WINDOWS_1252_CHARSET: Charset by lazy {
+    runCatching { Charset.forName("windows-1252") }.getOrDefault(Charsets.ISO_8859_1)
+}
+
+internal fun decodeSmbTextBytes(bytes: ByteArray, truncated: Boolean = false): String {
+    if (bytes.isEmpty()) return ""
     if (bytes.size >= 3 &&
         bytes[0] == 0xEF.toByte() &&
         bytes[1] == 0xBB.toByte() &&
         bytes[2] == 0xBF.toByte()
     ) {
-        return String(bytes, 3, bytes.size - 3, Charsets.UTF_8)
+        val end = if (truncated) trimmedTruncatedUtf8End(bytes, start = 3) else bytes.size
+        return String(bytes, 3, (end - 3).coerceAtLeast(0), Charsets.UTF_8)
     }
     if (bytes.size >= 2) {
         if (bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) {
-            return String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE)
+            val payloadLen = ((bytes.size - 2) and 1.inv()).coerceAtLeast(0)
+            return String(bytes, 2, payloadLen, Charsets.UTF_16LE)
         }
         if (bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()) {
-            return String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
+            val payloadLen = ((bytes.size - 2) and 1.inv()).coerceAtLeast(0)
+            return String(bytes, 2, payloadLen, Charsets.UTF_16BE)
         }
     }
-    return bytes.decodeToString()
+
+    val headerLen = minOf(bytes.size, 256)
+    val asciiHeader = String(bytes, 0, headerLen, Charsets.ISO_8859_1)
+    val declaredEncoding = XML_ENCODING_DECL_REGEX.find(asciiHeader)
+        ?.groupValues
+        ?.get(1)
+        ?.trim()
+        ?.lowercase()
+
+    if (!declaredEncoding.isNullOrEmpty() && declaredEncoding != "utf-8" && declaredEncoding != "utf8") {
+        val charset = when (declaredEncoding) {
+            "iso-8859-1", "iso_8859_1", "latin1", "latin-1", "l1",
+            "windows-1252", "cp1252", "win-1252", "ansi" -> WINDOWS_1252_CHARSET
+            else -> runCatching { Charset.forName(declaredEncoding) }.getOrNull()
+        }
+        if (charset != null) {
+            return String(bytes, charset)
+        }
+    }
+
+    // Try strict UTF-8 first; if the file was capped at maxBytes mid-character, trim only the
+    // incomplete trailing UTF-8 sequence so a valid UTF-8 NFO is never corrupted as Windows-1252.
+    val utf8End = if (truncated) trimmedTruncatedUtf8End(bytes, start = 0) else bytes.size
+    return try {
+        Charsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+            .decode(ByteBuffer.wrap(bytes, 0, utf8End))
+            .toString()
+    } catch (_: CharacterCodingException) {
+        String(bytes, WINDOWS_1252_CHARSET)
+    }
+}
+
+private fun trimmedTruncatedUtf8End(bytes: ByteArray, start: Int): Int {
+    val len = bytes.size
+    if (len <= start) return len
+    var idx = len - 1
+    var contCount = 0
+    while (idx >= start && contCount < 3 && (bytes[idx].toInt() and 0xC0) == 0x80) {
+        idx--
+        contCount++
+    }
+    if (idx < start) return len
+    val lead = bytes[idx].toInt() and 0xFF
+    val expectedLen = when (lead) {
+        in 0xC2..0xDF -> 2
+        in 0xE0..0xEF -> 3
+        in 0xF0..0xF4 -> 4
+        else -> 1
+    }
+    val actualLen = len - idx
+    return if (expectedLen > 1 && actualLen < expectedLen) idx else len
 }

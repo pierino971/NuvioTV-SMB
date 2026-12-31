@@ -5,6 +5,8 @@ import android.util.Log
 import com.nuvio.tv.core.memory.AppMemoryPressure
 import com.nuvio.tv.domain.model.TmdbApiKeyHolder
 import java.io.IOException
+import java.text.Normalizer
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -74,7 +76,8 @@ internal class SmbMetadataEnricher(
     private val requestTimeoutMs: Long = DEFAULT_REQUEST_TIMEOUT_MS,
     private val delayFn: suspend (Long) -> Unit = { delay(it) },
     private val nowMs: () -> Long = System::currentTimeMillis,
-    private val maxConcurrency: Int = defaultMaxConcurrency()
+    private val maxConcurrency: Int = defaultMaxConcurrency(),
+    private val fallbackLanguageProvider: () -> String? = { Locale.getDefault().toLanguageTag().takeIf { it.isNotBlank() } },
 ) {
     private val tag = "SmbMetadataEnricher"
     private val json = Json { ignoreUnknownKeys = true }
@@ -93,8 +96,9 @@ internal class SmbMetadataEnricher(
         existingIds: SmbExternalIds,
         existingMetadata: SmbRichMetadata,
         preferExisting: Boolean = false,
+        originalTitle: String? = existingMetadata.originalTitle,
     ): SmbEnrichedResult? =
-        (enrichMovieAttempt(title, year, existingIds, existingMetadata, preferExisting) as? SmbEnrichAttempt.Enriched)?.result
+        (enrichMovieAttempt(title, year, existingIds, existingMetadata, preferExisting, originalTitle) as? SmbEnrichAttempt.Enriched)?.result
 
     suspend fun enrichMovieAttempt(
         title: String,
@@ -102,27 +106,49 @@ internal class SmbMetadataEnricher(
         existingIds: SmbExternalIds,
         existingMetadata: SmbRichMetadata,
         preferExisting: Boolean = false,
+        originalTitle: String? = existingMetadata.originalTitle,
+        alternateTitles: List<String> = emptyList(),
     ): SmbEnrichAttempt {
         val apiKey = apiKeyProvider().trim().ifEmpty { return SmbEnrichAttempt.TransientFailure }
         val language = languageProvider().trim().ifEmpty { "en" }
         return semaphore.withPermit {
             try {
-                val tmdbId = existingIds.tmdb
-                    ?: existingIds.imdb?.let { findTmdbIdByImdb(it, isMovie = true, apiKey = apiKey) }
-                    ?: searchMovieTmdbId(title, year, apiKey, language)
-                    ?: return@withPermit SmbEnrichAttempt.NotFound
-
-                val details = fetch<TmdbMovieDetailWire>(
-                    endpoint = "movie/$tmdbId",
+                suspend fun fetchMovieDetails(id: Long): TmdbMovieDetailWire? = fetch(
+                    endpoint = "movie/$id",
                     apiKey = apiKey,
                     query = mapOf(
                         "language" to language,
                         "append_to_response" to "external_ids,credits,images",
                         "include_image_language" to "${language.substringBefore('-')},en,null"
                     )
-                ) ?: return@withPermit SmbEnrichAttempt.NotFound
+                )
 
-                val ids = existingIds.mergeMissing(
+                var tmdbId = existingIds.tmdb
+                var details: TmdbMovieDetailWire? = tmdbId?.let { fetchMovieDetails(it) }
+                if (details == null) {
+                    val staleTmdbId = tmdbId
+                    val fallbackId = existingIds.imdb?.let { findTmdbIdByImdb(it, isMovie = true, apiKey = apiKey) }
+                        ?: searchMovieTmdbId(
+                            title = title,
+                            year = year,
+                            apiKey = apiKey,
+                            language = language,
+                            originalTitle = originalTitle,
+                            alternateTitles = alternateTitles,
+                        )
+                    if (fallbackId == null || fallbackId == staleTmdbId) {
+                        return@withPermit SmbEnrichAttempt.NotFound
+                    }
+                    tmdbId = fallbackId
+                    details = fetchMovieDetails(fallbackId) ?: return@withPermit SmbEnrichAttempt.NotFound
+                }
+
+                val baseIds = if (existingIds.tmdb != null && existingIds.tmdb != tmdbId) {
+                    existingIds.copy(tmdb = tmdbId)
+                } else {
+                    existingIds
+                }
+                val ids = baseIds.mergeMissing(
                     SmbExternalIds(
                         imdb = details.externalIds?.imdbId?.takeIf { it.startsWith("tt") }
                             ?: details.imdbId?.takeIf { it.startsWith("tt") },
@@ -216,8 +242,9 @@ internal class SmbMetadataEnricher(
         existingIds: SmbExternalIds,
         existingMetadata: SmbRichMetadata,
         preferExisting: Boolean = false,
+        originalTitle: String? = existingMetadata.originalTitle,
     ): SmbEnrichedResult? =
-        (enrichSeriesAttempt(title, year, existingIds, existingMetadata, preferExisting) as? SmbEnrichAttempt.Enriched)?.result
+        (enrichSeriesAttempt(title, year, existingIds, existingMetadata, preferExisting, originalTitle) as? SmbEnrichAttempt.Enriched)?.result
 
     suspend fun enrichSeriesAttempt(
         title: String,
@@ -225,28 +252,50 @@ internal class SmbMetadataEnricher(
         existingIds: SmbExternalIds,
         existingMetadata: SmbRichMetadata,
         preferExisting: Boolean = false,
+        originalTitle: String? = existingMetadata.originalTitle,
+        alternateTitles: List<String> = emptyList(),
     ): SmbEnrichAttempt {
         val apiKey = apiKeyProvider().trim().ifEmpty { return SmbEnrichAttempt.TransientFailure }
         val language = languageProvider().trim().ifEmpty { "en" }
         return semaphore.withPermit {
             try {
-                val tmdbId = existingIds.tmdb
-                    ?: existingIds.imdb?.let { findTmdbIdByImdb(it, isMovie = false, apiKey = apiKey) }
-                    ?: existingIds.tvdb?.let { findTmdbIdByTvdb(it, apiKey = apiKey) }
-                    ?: searchTvTmdbId(title, year, apiKey, language)
-                    ?: return@withPermit SmbEnrichAttempt.NotFound
-
-                val details = fetch<TmdbTvDetailWire>(
-                    endpoint = "tv/$tmdbId",
+                suspend fun fetchTvDetails(id: Long): TmdbTvDetailWire? = fetch(
+                    endpoint = "tv/$id",
                     apiKey = apiKey,
                     query = mapOf(
                         "language" to language,
                         "append_to_response" to "external_ids,credits,images",
                         "include_image_language" to "${language.substringBefore('-')},en,null"
                     )
-                ) ?: return@withPermit SmbEnrichAttempt.NotFound
+                )
 
-                val ids = existingIds.mergeMissing(
+                var tmdbId = existingIds.tmdb
+                var details: TmdbTvDetailWire? = tmdbId?.let { fetchTvDetails(it) }
+                if (details == null) {
+                    val staleTmdbId = tmdbId
+                    val fallbackId = existingIds.imdb?.let { findTmdbIdByImdb(it, isMovie = false, apiKey = apiKey) }
+                        ?: existingIds.tvdb?.let { findTmdbIdByTvdb(it, apiKey = apiKey) }
+                        ?: searchTvTmdbId(
+                            title = title,
+                            year = year,
+                            apiKey = apiKey,
+                            language = language,
+                            originalTitle = originalTitle,
+                            alternateTitles = alternateTitles,
+                        )
+                    if (fallbackId == null || fallbackId == staleTmdbId) {
+                        return@withPermit SmbEnrichAttempt.NotFound
+                    }
+                    tmdbId = fallbackId
+                    details = fetchTvDetails(fallbackId) ?: return@withPermit SmbEnrichAttempt.NotFound
+                }
+
+                val baseIds = if (existingIds.tmdb != null && existingIds.tmdb != tmdbId) {
+                    existingIds.copy(tmdb = tmdbId)
+                } else {
+                    existingIds
+                }
+                val ids = baseIds.mergeMissing(
                     SmbExternalIds(
                         imdb = details.externalIds?.imdbId?.takeIf { it.startsWith("tt") },
                         tmdb = tmdbId,
@@ -412,13 +461,21 @@ internal class SmbMetadataEnricher(
         return response.tvResults.firstOrNull()?.id?.takeIf { it > 0L }
     }
 
-    private suspend fun searchMovieTmdbId(
-        title: String,
+    private fun distinctSecondaryLanguage(primaryLanguage: String): String? {
+        val candidate = fallbackLanguageProvider()?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val primaryBase = primaryLanguage.substringBefore('-').lowercase(Locale.ROOT)
+        val candidateBase = candidate.substringBefore('-').lowercase(Locale.ROOT)
+        if (candidateBase.isEmpty() || candidateBase == primaryBase || candidateBase == "und") return null
+        return candidate
+    }
+
+    private suspend fun searchMovieCandidates(
+        queryTitle: String,
         year: Int?,
         apiKey: String,
-        language: String
-    ): Long? {
-        val encodedQuery = urlEncodeQueryValue(title)
+        language: String,
+    ): List<SearchCandidate> {
+        val encodedQuery = urlEncodeQueryValue(queryTitle)
         val firstPass = fetch<TmdbSearchMovieResponseWire>(
             endpoint = "search/movie",
             apiKey = apiKey,
@@ -429,7 +486,7 @@ internal class SmbMetadataEnricher(
             }
         )?.results.orEmpty()
 
-        val candidates = if (firstPass.isEmpty() && year != null) {
+        val raw = if (firstPass.isEmpty() && year != null) {
             fetch<TmdbSearchMovieResponseWire>(
                 endpoint = "search/movie",
                 apiKey = apiKey,
@@ -439,28 +496,108 @@ internal class SmbMetadataEnricher(
             firstPass
         }
 
-        return pickBestSearchMatch(
-            targetTitle = title,
-            targetYear = year,
-            candidates = candidates.map {
-                SearchCandidate(
-                    id = it.id,
-                    title = it.title.orEmpty(),
-                    originalTitle = it.originalTitle.orEmpty(),
-                    year = it.releaseDate?.take(4)?.toIntOrNull(),
-                    popularity = it.popularity ?: 0.0
-                )
-            }
-        )
+        return raw.map {
+            SearchCandidate(
+                id = it.id,
+                title = it.title.orEmpty(),
+                originalTitle = it.originalTitle.orEmpty(),
+                year = it.releaseDate?.take(4)?.toIntOrNull(),
+                popularity = it.popularity ?: 0.0
+            )
+        }
     }
 
-    private suspend fun searchTvTmdbId(
+    private suspend fun searchMovieTmdbId(
         title: String,
         year: Int?,
         apiKey: String,
-        language: String
+        language: String,
+        originalTitle: String? = null,
+        alternateTitles: List<String> = emptyList(),
     ): Long? {
-        val encodedQuery = urlEncodeQueryValue(title)
+        val cleanTitle = title.trim()
+        val allAlternates = buildList {
+            originalTitle?.trim()?.takeIf { it.isNotEmpty() }?.let(::add)
+            alternateTitles.forEach { alt -> alt.trim().takeIf { it.isNotEmpty() }?.let(::add) }
+        }.distinctBy(SmbFilenameParser::normalizeTitleKey)
+
+        val primaryCandidates = if (cleanTitle.isNotEmpty()) {
+            searchMovieCandidates(cleanTitle, year, apiKey, language)
+        } else {
+            emptyList()
+        }
+        pickBestSearchMatch(
+            targetTitle = cleanTitle,
+            targetYear = year,
+            candidates = primaryCandidates,
+            alternateTitles = allAlternates,
+            allowLocalizedRank1Fallback = false,
+        )?.let { return it }
+
+        // Retry search with originalTitle / distinct alternates when primary localized title didn't match.
+        val titleNorm = SmbFilenameParser.normalizeTitleKey(cleanTitle)
+        for (alt in allAlternates) {
+            if (SmbFilenameParser.normalizeTitleKey(alt) == titleNorm) continue
+            val altCandidates = searchMovieCandidates(alt, year, apiKey, language)
+            pickBestSearchMatch(
+                targetTitle = alt,
+                targetYear = year,
+                candidates = altCandidates,
+                alternateTitles = listOf(cleanTitle) + allAlternates,
+                allowLocalizedRank1Fallback = false,
+            )?.let { return it }
+        }
+
+        // If TMDB returned results for a localized title (e.g. Italian title under language=en),
+        // retry with the device's secondary locale so localized titles match directly.
+        val secondaryLang = distinctSecondaryLanguage(language)
+        if (secondaryLang != null && primaryCandidates.isNotEmpty() && cleanTitle.isNotEmpty()) {
+            val localizedCandidates = runCatching {
+                searchMovieCandidates(cleanTitle, year, apiKey, secondaryLang)
+            }.onFailure { if (it is CancellationException) throw it }.getOrDefault(emptyList())
+            pickBestSearchMatch(
+                targetTitle = cleanTitle,
+                targetYear = year,
+                candidates = localizedCandidates,
+                alternateTitles = allAlternates,
+                allowLocalizedRank1Fallback = false,
+            )?.let { return it }
+        }
+
+        pickBestSearchMatch(
+            targetTitle = cleanTitle,
+            targetYear = year,
+            candidates = primaryCandidates,
+            alternateTitles = allAlternates,
+            allowLocalizedRank1Fallback = true,
+        )?.let { return it }
+
+        // If year-filtered search returned only weak/off-year candidates (e.g. Italian release date = US year + 1),
+        // retry yearless so near-year original titles in top results can match.
+        if (year != null && cleanTitle.isNotEmpty() && primaryCandidates.none { it.year == year && it.popularity >= 5.0 }) {
+            val yearlessCandidates = runCatching {
+                searchMovieCandidates(cleanTitle, year = null, apiKey = apiKey, language = language)
+            }.onFailure { if (it is CancellationException) throw it }.getOrDefault(emptyList())
+            if (yearlessCandidates.isNotEmpty()) {
+                pickBestSearchMatch(
+                    targetTitle = cleanTitle,
+                    targetYear = year,
+                    candidates = yearlessCandidates,
+                    alternateTitles = allAlternates,
+                    allowLocalizedRank1Fallback = true,
+                )?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private suspend fun searchTvCandidates(
+        queryTitle: String,
+        year: Int?,
+        apiKey: String,
+        language: String,
+    ): List<SearchCandidate> {
+        val encodedQuery = urlEncodeQueryValue(queryTitle)
         val firstPass = fetch<TmdbSearchTvResponseWire>(
             endpoint = "search/tv",
             apiKey = apiKey,
@@ -471,7 +608,7 @@ internal class SmbMetadataEnricher(
             }
         )?.results.orEmpty()
 
-        val candidates = if (firstPass.isEmpty() && year != null) {
+        val raw = if (firstPass.isEmpty() && year != null) {
             fetch<TmdbSearchTvResponseWire>(
                 endpoint = "search/tv",
                 apiKey = apiKey,
@@ -481,19 +618,96 @@ internal class SmbMetadataEnricher(
             firstPass
         }
 
-        return pickBestSearchMatch(
-            targetTitle = title,
+        return raw.map {
+            SearchCandidate(
+                id = it.id,
+                title = it.name.orEmpty(),
+                originalTitle = it.originalName.orEmpty(),
+                year = it.firstAirDate?.take(4)?.toIntOrNull(),
+                popularity = it.popularity ?: 0.0
+            )
+        }
+    }
+
+    private suspend fun searchTvTmdbId(
+        title: String,
+        year: Int?,
+        apiKey: String,
+        language: String,
+        originalTitle: String? = null,
+        alternateTitles: List<String> = emptyList(),
+    ): Long? {
+        val cleanTitle = title.trim()
+        val allAlternates = buildList {
+            originalTitle?.trim()?.takeIf { it.isNotEmpty() }?.let(::add)
+            alternateTitles.forEach { alt -> alt.trim().takeIf { it.isNotEmpty() }?.let(::add) }
+        }.distinctBy(SmbFilenameParser::normalizeTitleKey)
+
+        val primaryCandidates = if (cleanTitle.isNotEmpty()) {
+            searchTvCandidates(cleanTitle, year, apiKey, language)
+        } else {
+            emptyList()
+        }
+        pickBestSearchMatch(
+            targetTitle = cleanTitle,
             targetYear = year,
-            candidates = candidates.map {
-                SearchCandidate(
-                    id = it.id,
-                    title = it.name.orEmpty(),
-                    originalTitle = it.originalName.orEmpty(),
-                    year = it.firstAirDate?.take(4)?.toIntOrNull(),
-                    popularity = it.popularity ?: 0.0
-                )
+            candidates = primaryCandidates,
+            alternateTitles = allAlternates,
+            allowLocalizedRank1Fallback = false,
+        )?.let { return it }
+
+        val titleNorm = SmbFilenameParser.normalizeTitleKey(cleanTitle)
+        for (alt in allAlternates) {
+            if (SmbFilenameParser.normalizeTitleKey(alt) == titleNorm) continue
+            val altCandidates = searchTvCandidates(alt, year, apiKey, language)
+            pickBestSearchMatch(
+                targetTitle = alt,
+                targetYear = year,
+                candidates = altCandidates,
+                alternateTitles = listOf(cleanTitle) + allAlternates,
+                allowLocalizedRank1Fallback = false,
+            )?.let { return it }
+        }
+
+        val secondaryLang = distinctSecondaryLanguage(language)
+        if (secondaryLang != null && primaryCandidates.isNotEmpty() && cleanTitle.isNotEmpty()) {
+            val localizedCandidates = runCatching {
+                searchTvCandidates(cleanTitle, year, apiKey, secondaryLang)
+            }.onFailure { if (it is CancellationException) throw it }.getOrDefault(emptyList())
+            pickBestSearchMatch(
+                targetTitle = cleanTitle,
+                targetYear = year,
+                candidates = localizedCandidates,
+                alternateTitles = allAlternates,
+                allowLocalizedRank1Fallback = false,
+            )?.let { return it }
+        }
+
+        pickBestSearchMatch(
+            targetTitle = cleanTitle,
+            targetYear = year,
+            candidates = primaryCandidates,
+            alternateTitles = allAlternates,
+            allowLocalizedRank1Fallback = true,
+        )?.let { return it }
+
+        // If year-filtered search returned only weak/off-year candidates (e.g. Italian release date = US year + 1),
+        // retry yearless so near-year original titles in top results can match.
+        if (year != null && cleanTitle.isNotEmpty() && primaryCandidates.none { it.year == year && it.popularity >= 5.0 }) {
+            val yearlessCandidates = runCatching {
+                searchTvCandidates(cleanTitle, year = null, apiKey = apiKey, language = language)
+            }.onFailure { if (it is CancellationException) throw it }.getOrDefault(emptyList())
+            if (yearlessCandidates.isNotEmpty()) {
+                pickBestSearchMatch(
+                    targetTitle = cleanTitle,
+                    targetYear = year,
+                    candidates = yearlessCandidates,
+                    alternateTitles = allAlternates,
+                    allowLocalizedRank1Fallback = true,
+                )?.let { return it }
             }
-        )
+        }
+        return null
     }
 
     @OptIn(ExperimentalSerializationApi::class)
@@ -800,28 +1014,55 @@ internal data class SearchCandidate(
     val popularity: Double
 )
 
+private fun foldDiacriticsForMatch(text: String): String {
+    val norm = SmbFilenameParser.normalizeTitleKey(text)
+    if (norm.isEmpty()) return ""
+    val decomposed = Normalizer.normalize(norm, Normalizer.Form.NFD)
+    val sb = StringBuilder(decomposed.length)
+    for (ch in decomposed) {
+        if (ch !in '\u0300'..'\u036F') sb.append(ch)
+    }
+    return sb.toString()
+}
+
 internal fun pickBestSearchMatch(
     targetTitle: String,
     targetYear: Int?,
-    candidates: List<SearchCandidate>
+    candidates: List<SearchCandidate>,
+    alternateTitles: List<String> = emptyList(),
+    allowLocalizedRank1Fallback: Boolean = true,
 ): Long? {
-    if (candidates.isEmpty()) return null
-    val normalizedTarget = SmbFilenameParser.normalizeTitleKey(targetTitle)
-    if (normalizedTarget.isEmpty()) return null
+    val validCandidates = candidates.filter { it.id > 0L }
+    if (validCandidates.isEmpty()) return null
+    val normalizedTargets = (listOf(targetTitle) + alternateTitles)
+        .flatMap { raw ->
+            val base = SmbFilenameParser.normalizeTitleKey(raw)
+            val folded = foldDiacriticsForMatch(raw)
+            listOf(base, folded)
+        }
+        .filter { it.isNotEmpty() }
+        .distinct()
+    if (normalizedTargets.isEmpty()) return null
 
-    val scored = candidates
-        .filter { it.id > 0L }
+    val scored = validCandidates
         .map { candidate ->
             val candidateTitles = listOf(candidate.title, candidate.originalTitle)
-                .map(SmbFilenameParser::normalizeTitleKey)
-                .filter { it.isNotEmpty() }
-            val titleScore = candidateTitles.maxOfOrNull { norm ->
-                when {
-                    norm == normalizedTarget -> 100.0
-                    norm.startsWith(normalizedTarget) || normalizedTarget.startsWith(norm) -> 60.0
-                    norm.contains(normalizedTarget) || normalizedTarget.contains(norm) -> 35.0
-                    else -> 0.0
+                .flatMap { raw ->
+                    val base = SmbFilenameParser.normalizeTitleKey(raw)
+                    val folded = foldDiacriticsForMatch(raw)
+                    listOf(base, folded)
                 }
+                .filter { it.isNotEmpty() }
+                .distinct()
+            val titleScore = candidateTitles.maxOfOrNull { norm ->
+                normalizedTargets.maxOfOrNull { target ->
+                    when {
+                        norm == target -> 100.0
+                        norm.startsWith(target) || target.startsWith(norm) -> 60.0
+                        norm.contains(target) || target.contains(norm) -> 35.0
+                        else -> 0.0
+                    }
+                } ?: 0.0
             } ?: 0.0
 
             var score = titleScore
@@ -839,7 +1080,40 @@ internal fun pickBestSearchMatch(
         }
         .filter { (_, titleScore, totalScore) -> titleScore > 0.0 && totalScore >= 30.0 }
 
-    return scored.maxByOrNull { it.third }?.first
+    scored.maxByOrNull { it.third }?.first?.let { return it }
+
+    if (!allowLocalizedRank1Fallback) return null
+
+    // Localized-title fallback: TMDB matches foreign/Italian queries internally (e.g. "Il Padrino"
+    // queried with language=en returns "The Godfather" at rank 1 with titleScore == 0.0).
+    // Accept high-confidence TMDB top-result match when year matches (checking top 5 so newer sequels/remakes
+    // at rank 1 don't hide an exact/near-year original) or single strong / clearly dominant yearless result.
+    val primaryTargetLen = SmbFilenameParser.normalizeTitleKey(targetTitle).length
+    if (targetYear != null && primaryTargetLen >= 3) {
+        val topPool = validCandidates.take(5)
+        val exactYearMatch = topPool
+            .filter { it.year == targetYear && (validCandidates.size == 1 || it.popularity >= 1.5) }
+            .maxByOrNull { it.popularity }
+        if (exactYearMatch != null) return exactYearMatch.id
+
+        val nearYearMatch = topPool
+            .filter { it.year != null && abs(targetYear - it.year) == 1 && (validCandidates.size == 1 || it.popularity >= 5.0) }
+            .maxByOrNull { it.popularity }
+        if (nearYearMatch != null) return nearYearMatch.id
+    }
+    val top = validCandidates.first()
+    if (targetYear == null && primaryTargetLen >= 4) {
+        if (validCandidates.size == 1 && top.popularity >= 8.0) {
+            return top.id
+        }
+        if (validCandidates.size >= 2 &&
+            top.popularity >= 25.0 &&
+            top.popularity >= validCandidates[1].popularity * 2.5
+        ) {
+            return top.id
+        }
+    }
+    return null
 }
 
 internal fun urlEncodeQueryValue(value: String): String = buildString(value.length * 2) {

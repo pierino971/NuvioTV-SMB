@@ -10,8 +10,8 @@ import kotlinx.serialization.json.Json
 
 internal const val SMB_DEFAULT_PORT = 445
 internal const val SMB_INDEX_VERSION = 4
-internal const val SMB_METADATA_SCHEMA_VERSION = 1
-internal const val SMB_NEGATIVE_CACHE_EPOCH = 1
+internal const val SMB_METADATA_SCHEMA_VERSION = 2
+internal const val SMB_NEGATIVE_CACHE_EPOCH = 2
 
 @Serializable
 internal data class SmbLocation(
@@ -410,11 +410,11 @@ internal fun splitDomainAndUser(rawUser: String): Pair<String, String> {
 }
 
 internal fun normalizeSmbRelativePath(raw: String): String {
+    if (raw.isBlank()) return ""
     val parts = raw.replace('\\', '/')
         .split('/')
-        .map(String::trim)
-        .filter { it.isNotEmpty() && it != "." }
-    if (parts.any { it == ".." }) {
+        .filter { it.isNotEmpty() && it != "." && it.trim() != "." }
+    if (parts.any { it == ".." || it.trim() == ".." }) {
         throw ServerException(ServerFailure.FORBIDDEN, "Invalid SMB path traversal")
     }
     return parts.joinToString("/")

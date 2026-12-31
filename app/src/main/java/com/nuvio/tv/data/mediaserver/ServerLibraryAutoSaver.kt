@@ -5,6 +5,7 @@ import com.nuvio.tv.core.memory.AppMemoryPressure
 import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.data.local.LibraryPreferences
 import com.nuvio.tv.data.local.serverDisplayFieldsEqual
+import com.nuvio.tv.data.mediaserver.smb.SmbProvider
 import com.nuvio.tv.domain.model.CatalogRow
 import com.nuvio.tv.domain.model.MetaPreview
 import com.nuvio.tv.domain.model.SavedLibraryItem
@@ -63,7 +64,8 @@ internal suspend fun syncServerLibraryItemsToSaved(
     existingIdentities: suspend () -> Set<String> = { emptySet() },
     onLibraryError: (library: ServerLibrary, error: Throwable) -> Unit = { _, _ -> },
     existingServerItems: suspend () -> Map<String, SavedLibraryItem> = { emptyMap() },
-    updateExistingItems: suspend (List<SavedLibraryItem>) -> Int = { 0 }
+    updateExistingItems: suspend (List<SavedLibraryItem>) -> Int = { 0 },
+    pruneStaleServerItems: (suspend (connectionId: String, activeIdentities: Set<String>) -> Int)? = null
 ): Int {
     if (!connection.enabled || !isStillActive()) return 0
     val targetLibraries = connection.selectedLibraries.filter { it.kind != ServerMediaKind.COLLECTION }
@@ -73,14 +75,19 @@ internal suspend fun syncServerLibraryItemsToSaved(
     val safeBatchSize = batchSize.coerceAtLeast(1)
     val knownIdentities = existingIdentities().toMutableSet()
     val knownServerItems = existingServerItems().toMutableMap()
+    val seenIdentities = HashSet<String>()
     val buffer = ArrayList<SavedLibraryItem>()
     val updateBuffer = ArrayList<SavedLibraryItem>()
     val queuedUpdates = HashSet<String>()
     var totalAdded = 0
+    var allLibrariesCompleted = true
 
     for (library in targetLibraries) {
         currentCoroutineContext().ensureActive()
-        if (!isStillActive()) break
+        if (!isStillActive()) {
+            allLibrariesCompleted = false
+            break
+        }
         try {
             var row = loadFirstPage(library.id)
             var previousSkip = 0
@@ -89,6 +96,7 @@ internal suspend fun syncServerLibraryItemsToSaved(
                 for (item in row.items) {
                     val saved = item.toServerSavedLibraryItem(addonBaseUrl) ?: continue
                     val identity = librarySyncIdentity(saved.id, saved.type)
+                    seenIdentities.add(identity)
                     if (knownIdentities.add(identity)) {
                         buffer.add(saved)
                         if (buffer.size >= safeBatchSize) {
@@ -112,26 +120,46 @@ internal suspend fun syncServerLibraryItemsToSaved(
                         }
                     }
                 }
-                if (!row.hasMore || row.items.isEmpty()) break
+                if (!row.hasMore) break
+                if (row.items.isEmpty()) {
+                    allLibrariesCompleted = false
+                    break
+                }
                 val nextSkip = row.nextSkip
-                if (nextSkip <= previousSkip) break
+                if (nextSkip <= previousSkip) {
+                    allLibrariesCompleted = false
+                    break
+                }
                 previousSkip = nextSkip
                 row = loadNextPage(row, nextSkip)
             }
-            if (isStillActive() && buffer.isNotEmpty()) {
+            if (!isStillActive()) {
+                allLibrariesCompleted = false
+                break
+            }
+            if (buffer.isNotEmpty()) {
                 totalAdded += importItems(buffer.toList())
                 buffer.clear()
             }
-            if (isStillActive() && updateBuffer.isNotEmpty()) {
+            if (updateBuffer.isNotEmpty()) {
                 updateExistingItems(updateBuffer.toList())
                 updateBuffer.clear()
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
+            allLibrariesCompleted = false
             onLibraryError(library, error)
         }
         AppMemoryPressure.trimIfPressured(excludeConnectionId = connection.id)
+    }
+
+    if (pruneStaleServerItems != null &&
+        allLibrariesCompleted &&
+        isStillActive() &&
+        seenIdentities.isNotEmpty()
+    ) {
+        pruneStaleServerItems(connection.id, seenIdentities)
     }
 
     return totalAdded
@@ -195,6 +223,27 @@ class ServerLibraryAutoSaver @Inject constructor(
                 },
                 updateExistingItems = { items ->
                     libraryPreferences.upsertServerDisplayItems(items = items, profileId = profileId)
+                },
+                pruneStaleServerItems = { connId, activeIdentities ->
+                    val latestConn = repository.connection(connId, profileId)
+                    val canPrune = if (latestConn != null && latestConn.providerId == SmbProvider.ID) {
+                        val smb = repository.provider(latestConn) as? SmbProvider
+                        val selectedIds = latestConn.selectedLibraries
+                            .filter { it.kind != ServerMediaKind.COLLECTION }
+                            .mapTo(mutableSetOf()) { it.id }
+                        smb != null && !smb.hasIncompleteLibrary(connId, selectedIds)
+                    } else {
+                        latestConn != null
+                    }
+                    if (canPrune) {
+                        libraryPreferences.pruneOrphanedServerItemsForConnection(
+                            connectionId = connId,
+                            activeIdentities = activeIdentities,
+                            profileId = profileId
+                        )
+                    } else {
+                        0
+                    }
                 },
                 onLibraryError = { library, error ->
                     AppDiagnostics.recordError(

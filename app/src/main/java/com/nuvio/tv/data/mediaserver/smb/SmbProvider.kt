@@ -36,6 +36,7 @@ import com.nuvio.tv.domain.model.LocalMetadataSettings
 import com.nuvio.tv.domain.model.MetadataSource
 import com.nuvio.tv.domain.model.Subtitle
 import com.nuvio.tv.domain.model.Video
+import com.nuvio.tv.domain.model.librarySyncIdentity
 import java.lang.ref.SoftReference
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
@@ -990,6 +991,7 @@ class SmbProvider internal constructor(
         fun artworkSourceSummary(
             localSlots: List<String?>,
             remoteSlots: List<String?>,
+            remoteLabel: String = "TMDB",
         ): String? {
             var usesLocal = false
             var usesRemote = false
@@ -1004,9 +1006,9 @@ class SmbProvider internal constructor(
                 }
             }
             return when {
-                usesLocal && usesRemote -> "Local + TMDB"
+                usesLocal && usesRemote -> "Local + $remoteLabel"
                 usesLocal -> "Local"
-                usesRemote -> "TMDB"
+                usesRemote -> remoteLabel
                 else -> null
             }
         }
@@ -1014,6 +1016,7 @@ class SmbProvider internal constructor(
         for (lib in librariesToScan) {
             lib.movies.firstOrNull { it.id == itemId }?.let { movie ->
                 val files = movie.files.map { file -> file.toDetailEntry() }
+                val remoteArtLabel = if (!movie.metadata.tmdbEnriched && (movie.metadata.hasLocalNfo || movie.nfoPath != null)) "NFO URL" else "TMDB"
                 return@withContext ServerItemFileDetails(
                     serverName = session.connection.name,
                     providerName = displayName,
@@ -1031,6 +1034,7 @@ class SmbProvider internal constructor(
                     artworkSource = artworkSourceSummary(
                         localSlots = listOf(movie.localPosterPath, movie.localBackdropPath, movie.localLogoPath),
                         remoteSlots = listOf(movie.metadata.posterUrl, movie.metadata.backdropUrl, movie.metadata.logoUrl),
+                        remoteLabel = remoteArtLabel,
                     ),
                     localArtworkPaths = listOfNotNull(
                         movie.localPosterPath?.let { "Poster: $it" },
@@ -1132,6 +1136,7 @@ class SmbProvider internal constructor(
                             primarySeries.metadata.logoUrl,
                             null,
                         ),
+                        remoteLabel = if (!primarySeries.metadata.tmdbEnriched && (primarySeries.metadata.hasLocalNfo || primarySeries.nfoPath != null)) "NFO URL" else "TMDB",
                     ),
                     localArtworkPaths = localArt,
                     files = files,
@@ -1181,6 +1186,7 @@ class SmbProvider internal constructor(
                             series.metadata.logoUrl,
                             matchedEpisode.thumbnailUrl,
                         ),
+                        remoteLabel = if (!series.metadata.tmdbEnriched && (matchedEpisode.hasLocalNfo || series.metadata.hasLocalNfo || matchedEpisode.nfoPath != null || series.nfoPath != null)) "NFO URL" else "TMDB",
                     ),
                     localArtworkPaths = listOfNotNull(
                         series.localPosterPath?.let { "Poster: $it" },
@@ -2807,6 +2813,59 @@ class SmbProvider internal constructor(
     internal fun cachedIndexOrLoad(connectionId: String): SmbConnectionIndex? {
         synchronized(lock) { getMemoryIndexLocked(connectionId) }?.let { return it }
         return loadIndexFromCache(connectionId)
+    }
+
+    internal fun hasIncompleteLibrary(
+        connectionId: String,
+        selectedLibraryIds: Set<String>? = null,
+    ): Boolean {
+        if (_indexFailures.value[connectionId] != null) return true
+        val hasActiveScan = synchronized(lock) { !activeScanJobs[connectionId].isNullOrEmpty() }
+        if (hasActiveScan) return true
+        val index = cachedIndexOrLoad(connectionId) ?: return true
+        val targetIds = selectedLibraryIds?.takeIf { it.isNotEmpty() }
+        if (targetIds != null) {
+            for (libId in targetIds) {
+                val lib = index.libraries[libId] ?: return true
+                if (lib.metadataSchemaVersion == 0 && lib.fileFingerprints.isEmpty()) return true
+            }
+            return false
+        }
+        return index.libraries.values.any { it.metadataSchemaVersion == 0 && it.fileFingerprints.isEmpty() }
+    }
+
+    internal fun activeSavedIdentities(connection: ServerConnection): Set<String>? {
+        val selectedLibs = connection.selectedLibraries.filter { it.kind != ServerMediaKind.COLLECTION }
+        if (selectedLibs.isEmpty()) return null
+        val selectedIds = selectedLibs.mapTo(mutableSetOf()) { it.id }
+        if (hasIncompleteLibrary(connection.id, selectedIds)) return null
+        val index = cachedIndexOrLoad(connection.id) ?: return null
+        val identities = HashSet<String>()
+        for (selectedLib in selectedLibs) {
+            val lib = index.libraries[selectedLib.id] ?: return null
+            if (lib.kind != selectedLib.kind) return null
+            if (lib.kind != ServerMediaKind.SERIES) {
+                for (movie in lib.movies) {
+                    identities.add(
+                        librarySyncIdentity(
+                            ServerItemRef(connection.id, movie.id).encode(),
+                            ServerMediaKind.MOVIE.contentType,
+                        )
+                    )
+                }
+            }
+            if (lib.kind != ServerMediaKind.MOVIE) {
+                for (series in lib.series) {
+                    identities.add(
+                        librarySyncIdentity(
+                            ServerItemRef(connection.id, series.id).encode(),
+                            ServerMediaKind.SERIES.contentType,
+                        )
+                    )
+                }
+            }
+        }
+        return identities.takeIf { it.isNotEmpty() }
     }
 
     private fun loadOrCreateIndex(connectionId: String): SmbConnectionIndex {

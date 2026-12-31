@@ -48,6 +48,7 @@ import com.nuvio.tv.data.local.LocalMetadataSettingsDataStore
 import com.nuvio.tv.data.local.SentrySettingsDataStore
 import com.nuvio.tv.data.local.TmdbSettingsDataStore
 import com.nuvio.tv.data.mediaserver.ServerMatcher
+import com.nuvio.tv.data.mediaserver.ServerRepository
 import com.nuvio.tv.data.mediaserver.ServerUserStateProjection
 import com.nuvio.tv.data.repository.CatalogRepositoryImpl
 import com.nuvio.tv.data.mediaserver.plex.PlexArtworkInterceptor
@@ -87,6 +88,7 @@ class NuvioApplication : Application(), SingletonImageLoader.Factory {
     @Inject lateinit var localMetadataSettingsDataStore: LocalMetadataSettingsDataStore
     @Inject lateinit var imagePerformancePreferences: ImagePerformancePreferences
     @Inject lateinit var simklAnimeIdPreferenceHolder: SimklAnimeIdPreferenceHolder
+    @Inject lateinit var serverRepository: Lazy<ServerRepository>
     @Inject lateinit var serverUserStateProjection: Lazy<ServerUserStateProjection>
     @Inject lateinit var libraryStatusAutomation: Lazy<LibraryStatusAutomation>
     @Inject lateinit var plexArtworkSigner: Lazy<PlexArtworkSigner>
@@ -333,7 +335,19 @@ class NuvioApplication : Application(), SingletonImageLoader.Factory {
             .components {
                 add(HardwareBitmapSettingInterceptor { imagePerformancePreferences.hardwareBitmapsEnabled })
                 add(CustomPosterFallbackInterceptor())
-                add(SmbArtworkInterceptor())
+                add(
+                    SmbArtworkInterceptor(
+                        resolveLiveUrl = { connId, relPath ->
+                            val provider = SmbProvider.sharedOrNull
+                                ?: if (::serverRepository.isInitialized) {
+                                    serverRepository.get().providers.firstOrNull { it.id == SmbProvider.ID } as? SmbProvider
+                                } else {
+                                    null
+                                }
+                            provider?.resolveArtworkUrl(connId, relPath)
+                        }
+                    )
+                )
                 add(SmbLoopbackArtworkFetcherFactory { smbArtworkOkHttpClient.asNetworkClient() })
                 if (Build.VERSION.SDK_INT >= 28) {
                     add(AnimatedImageDecoder.Factory())

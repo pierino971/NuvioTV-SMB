@@ -278,7 +278,7 @@ class MediaServersViewModel @Inject constructor(
                 val summary = smb.reindex(
                     connectionId = connectionId,
                     forceRebuildMetadata = forceRebuildMetadata,
-                    retryMissingMetadata = forceRebuildMetadata
+                    retryMissingMetadata = true
                 )
                 try {
                     serverLibraryAutoSaver.syncConnectionToSaved(connectionId)

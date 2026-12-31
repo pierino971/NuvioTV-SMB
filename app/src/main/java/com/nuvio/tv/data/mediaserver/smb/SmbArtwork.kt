@@ -39,6 +39,17 @@ internal object SmbArtworkLink {
         }
     }
 
+    /**
+     * Stable comparison key for artwork URLs: ignores ephemeral loopback port and session token
+     * differences for local SMB artwork while still distinguishing path or version fingerprint changes.
+     */
+    fun semanticKey(url: String?): String? {
+        val trimmed = url?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val parsed = parse(trimmed) ?: return trimmed
+        val version = extractQueryParam(trimmed, "v")?.takeIf { it.isNotBlank() }
+        return cacheKey(parsed.first, parsed.second, version)
+    }
+
     fun buildUrl(
         port: Int,
         connectionId: String,

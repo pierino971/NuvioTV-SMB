@@ -41,57 +41,88 @@ internal data class ParsedNfoMetadata(
     val posterUrl: String? = null,
     val backdropUrl: String? = null,
     val logoUrl: String? = null,
+    val localPosterFile: String? = null,
+    val localBackdropFile: String? = null,
+    val localLogoFile: String? = null,
     val hasRichMetadata: Boolean = false,
     val fullCached: Boolean = false,
 )
 
 internal object SmbNfoParser {
     private val IMDB_ID = Regex("""\b(tt\d{5,10})\b""", RegexOption.IGNORE_CASE)
-    private val TMDB_URL = Regex("""themoviedb\.org/(?:movie|tv)/(\d+)""", RegexOption.IGNORE_CASE)
-    private val TVDB_URL = Regex("""thetvdb\.com/(?:[^\s"<>]*?id=|series/|movies/)(\d+)""", RegexOption.IGNORE_CASE)
+    private val TMDB_URL = Regex("""themoviedb\.org/(?:3/)?(?:movie|tv)/(\d+)""", RegexOption.IGNORE_CASE)
+    private val TVDB_URL = Regex(
+        """thetvdb\.com/(?:[^\s"<>]*?(?:id=|/(?:series|movies)/)|(?:series|movies)/)(\d+)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val EPISODEGUIDE_TMDB_JSON = Regex("""["']tmdb["']\s*:\s*["']?(\d+)["']?""", RegexOption.IGNORE_CASE)
+    private val EPISODEGUIDE_TVDB_JSON = Regex("""["']tvdb["']\s*:\s*["']?(\d+)["']?""", RegexOption.IGNORE_CASE)
+    private val EPISODEGUIDE_TVDB_LOGIN_ID = Regex(
+        """thetvdb\.com[^\s<>]*["']id["']\s*:\s*["']?(\d+)["']?""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val EPISODEGUIDE_IMDB_JSON = Regex("""["']imdb["']\s*:\s*["']?(tt\d{5,10})["']?""", RegexOption.IGNORE_CASE)
     private val UNIQUE_ID_TAG = Regex(
-        """<uniqueid\b([^>]*)>(.*?)</uniqueid>""",
+        """<uniqueid(?:\s([^>]*))?(?<!/)>(.*?)</uniqueid>""",
         setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
     )
     private val TYPE_ATTR = Regex("""\btype\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
     private val NAME_ATTR = Regex("""\bname\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
     private val DEFAULT_ATTR = Regex("""\bdefault\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
     private val ASPECT_ATTR = Regex("""\baspect\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-    private val SEASON_ATTR = Regex("""\bseason\s*=\s*["'][^"']*["']""", RegexOption.IGNORE_CASE)
+    private val SEASON_ATTR = Regex("""\bseason\s*=\s*["']([^"']*)["']""", RegexOption.IGNORE_CASE)
+    private val PREVIEW_ATTR = Regex("""\bpreview\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val URL_ATTR = Regex("""\burl\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
     private val ACTOR_BLOCK = Regex(
-        """<actor\b[^>]*>(.*?)</actor>""",
+        """<actor(?:\s[^>]*)?(?<!/)>(.*?)</actor>""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+    )
+    private val UNCLOSED_ACTOR_TAIL = Regex(
+        """<actor(?:\s[^>]*)?(?<!/)>(.*)$""",
         setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
     )
     private val SET_BLOCK = Regex(
-        """<set\b[^>]*>.*?</set>""",
+        """<set(?:\s[^>]*)?(?<!/)>.*?</set>""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+    )
+    private val ART_BLOCK = Regex(
+        """<art(?:\s[^>]*)?(?<!/)>(.*?)</art>""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+    )
+    private val ART_SEASON_SUBBLOCK = Regex(
+        """<season(\d*)(?:\s[^>]*)?(?<!/)>.*?</season\1>""",
         setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
     )
     private val FANART_BLOCK = Regex(
-        """<fanart\b[^>]*>(.*?)</fanart>""",
+        """<fanart(?:\s([^>]*))?(?<!/)>(.*?)</fanart>""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+    )
+    private val UNCLOSED_FANART_TAIL = Regex(
+        """<fanart(?:\s([^>]*))?(?<!/)>(.*)$""",
         setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
     )
     private val FILEINFO_BLOCK = Regex(
-        """<fileinfo\b[^>]*>.*?</fileinfo>""",
+        """<fileinfo(?:\s[^>]*)?(?<!/)>.*?</fileinfo>""",
         setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
     )
     private val AUDIO_BLOCK = Regex(
-        """<audio\b[^>]*>(.*?)</audio>""",
+        """<audio(?:\s[^>]*)?(?<!/)>(.*?)</audio>""",
         setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
     )
     private val RATINGS_BLOCK = Regex(
-        """<ratings\b[^>]*>.*?</ratings>""",
+        """<ratings(?:\s[^>]*)?(?<!/)>.*?</ratings>""",
         setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
     )
     private val RATING_BLOCK = Regex(
-        """<rating\b([^>]*)>(.*?)</rating>""",
+        """<rating(?:\s([^>]*))?(?<!/)>(.*?)</rating>""",
         setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
     )
     private val THUMB_TAG = Regex(
-        """<thumb\b([^>]*)>(.*?)</thumb>""",
+        """<thumb(?:\s([^>]*))?(?<!/)>(.*?)</thumb>""",
         setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
     )
     private val EPISODE_DETAILS_BLOCK = Regex(
-        """<episodedetails\b[^>]*>(.*?)</episodedetails>""",
+        """<episodedetails(?:\s[^>]*)?(?<!/)>(.*?)</episodedetails>""",
         setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
     )
     private val XML_COMMENT = Regex("""<!--.*?-->""", RegexOption.DOT_MATCHES_ALL)
@@ -101,6 +132,30 @@ internal object SmbNfoParser {
     )
     private val OPENING_ROOT_TAG = Regex("""<\s*(movie|tvshow|episodedetails)\b""", RegexOption.IGNORE_CASE)
     private val ANY_XML_TAG = Regex("""<\s*[a-zA-Z_][\w:.-]*(?:\s[^>]*)?/?>""")
+    private val DEAD_LEGACY_ART_URL = Regex(
+        """^https?://(?:(?:[^/]*\.)?imgobject\.com|(?:www\.)?thetvdb\.com/banners|d3gtl9l2a4fn1j\.cloudfront\.net|hwcdn\.themoviedb\.org)(?:/|$)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val TMDB_ORIGINAL_URL = Regex(
+        """^https?://image\.tmdb\.org/t/p/original/""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val TMDB_HTTP_URL = Regex("""^http://image\.tmdb\.org/""", RegexOption.IGNORE_CASE)
+    private val TMDB_POSTER_PREVIEW = Regex(
+        """^https?://image\.tmdb\.org/t/p/w(?:500|780|1280)/""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val TMDB_BACKDROP_PREVIEW = Regex(
+        """^https?://image\.tmdb\.org/t/p/w(?:780|1280)/""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val TINY_PREVIEW_URL = Regex(
+        """(?i)(?:/w(?:45|92|154|185|300)/|_cache/|_t\.(?:jpg|jpeg|png|webp)$)"""
+    )
+    private val LOCAL_URI_SCHEME_PREFIX = Regex(
+        """^(?:smb|nfs|file|ftp|sftp|dav|davs|afp)://""",
+        RegexOption.IGNORE_CASE,
+    )
     private val GENRE_SPLIT = Regex("""[/,|]""")
     private val STUDIO_SPLIT = Regex("""[/,|]""")
     private val HOURS_MINS_REGEX = Regex("""(?i)(\d+)\s*h(?:ours?|rs?)?(?:\s*(\d+)\s*(?:m(?:in(?:ute)?s?)?)?)?""")
@@ -114,17 +169,34 @@ internal object SmbNfoParser {
     private val IGNORED_CERTIFICATIONS = setOf("n/a", "na", "none", "unknown", "-", "null")
     private val IGNORED_AUDIO_LANGUAGES = setOf("und", "unk", "unknown", "none", "zxx", "n/a", "na", "-")
     private val DIGITS = Regex("""\d+""")
+    private val FOUR_DIGIT_YEAR = Regex("""\b((?:18|19|20)\d{2})\b""")
     private val CDATA_BLOCK = Regex("""<!\[CDATA\[(.*?)]]>""", RegexOption.DOT_MATCHES_ALL)
     private val XML_ENTITY = Regex("""&(?:(amp|lt|gt|quot|apos)|#x([0-9a-fA-F]+)|#(\d+));""")
     private val TAG_REGEXES: Map<String, Regex> = listOf(
-        "imdbid", "imdb", "id", "tmdbid", "tmdb", "tvdbid", "tvdb",
+        "imdbid", "imdb", "id", "tmdbid", "tmdb", "tvdbid", "tvdb", "episodeguide",
         "title", "originaltitle", "showtitle", "premiered", "aired", "releasedate",
         "year", "enddate", "status", "plot", "outline", "tagline", "mpaa", "certification",
         "runtime", "durationinseconds", "country", "language", "original_language",
         "genre", "studio", "director", "creator", "credits", "writer",
-        "name", "role", "thumb",
+        "name", "role", "thumb", "poster", "fanart", "clearlogo", "logo", "landscape", "backdrop", "keyart",
         "season", "episode", "value", "rating",
     ).associateWith(::buildTagRegex)
+
+    private data class ArtRef(
+        val httpUrl: String? = null,
+        val localFile: String? = null,
+    ) {
+        fun mergeMissing(other: ArtRef): ArtRef = ArtRef(
+            httpUrl = httpUrl ?: other.httpUrl,
+            localFile = localFile ?: other.localFile,
+        )
+    }
+
+    private data class ExtractedArtSet(
+        val poster: ArtRef = ArtRef(),
+        val backdrop: ArtRef = ArtRef(),
+        val logo: ArtRef = ArtRef(),
+    )
 
     internal fun defaultMaxCast(): Int =
         if (AppMemoryPressure.isConstrainedHeap()) 6 else 15
@@ -137,7 +209,7 @@ internal object SmbNfoParser {
         if (!ANY_XML_TAG.containsMatchIn(trimmed)) {
             return ParsedNfoMetadata(
                 kind = NfoKind.URL_ONLY,
-                externalIds = extractExternalIds(trimmed),
+                externalIds = extractExternalIds(trimmed, NfoKind.URL_ONLY),
                 hasRichMetadata = false,
             )
         }
@@ -145,16 +217,23 @@ internal object SmbNfoParser {
         val text = stripXmlCommentsPreservingCdata(trimmed).trim()
         if (text.isEmpty()) return ParsedNfoMetadata()
 
-        val topExternalIds = extractExternalIds(text)
-
         val episodeBlocks = EPISODE_DETAILS_BLOCK.findAll(text).toList()
         if (episodeBlocks.size >= 2) {
+            val topExternalIds = extractExternalIds(stripActorsAndSet(text), NfoKind.EPISODE)
             return parseMultiEpisodeBlocks(episodeBlocks.map { it.groupValues[1] }, topExternalIds, maxCast)
         }
 
         val kind = detectNfoKind(text)
-        return parseSingleXml(text, kind, topExternalIds, maxCast)
+        val withoutActorsAndSet = stripActorsAndSet(text)
+        val topExternalIds = extractExternalIds(withoutActorsAndSet, kind)
+        return parseSingleXml(text, withoutActorsAndSet, kind, topExternalIds, maxCast)
     }
+
+    private fun stripActorsAndSet(text: String): String =
+        UNCLOSED_ACTOR_TAIL.replace(
+            SET_BLOCK.replace(ACTOR_BLOCK.replace(text, ""), ""),
+            "",
+        )
 
     private fun parseMultiEpisodeBlocks(
         blocks: List<String>,
@@ -162,7 +241,8 @@ internal object SmbNfoParser {
         maxCast: Int,
     ): ParsedNfoMetadata {
         val parsedBlocks = blocks.map { block ->
-            parseSingleXml(block, NfoKind.EPISODE, extractExternalIds(block), maxCast)
+            val withoutActorsAndSet = stripActorsAndSet(block)
+            parseSingleXml(block, withoutActorsAndSet, NfoKind.EPISODE, extractExternalIds(withoutActorsAndSet, NfoKind.EPISODE), maxCast)
         }
         val season = parsedBlocks.mapNotNull { it.season }.minOrNull()
         val episodesInSeason = if (season != null) {
@@ -212,23 +292,31 @@ internal object SmbNfoParser {
             posterUrl = parsedBlocks.firstNotNullOfOrNull { it.posterUrl },
             backdropUrl = parsedBlocks.firstNotNullOfOrNull { it.backdropUrl },
             logoUrl = parsedBlocks.firstNotNullOfOrNull { it.logoUrl },
+            localPosterFile = parsedBlocks.firstNotNullOfOrNull { it.localPosterFile },
+            localBackdropFile = parsedBlocks.firstNotNullOfOrNull { it.localBackdropFile },
+            localLogoFile = parsedBlocks.firstNotNullOfOrNull { it.localLogoFile },
             hasRichMetadata = parsedBlocks.any { it.hasRichMetadata },
         )
     }
 
     private fun parseSingleXml(
         text: String,
+        withoutActorsAndSet: String,
         kind: NfoKind,
         externalIds: SmbExternalIds,
         maxCast: Int,
     ): ParsedNfoMetadata {
-        val withoutActors = ACTOR_BLOCK.replace(text, "")
-        val fanartUrl = extractFanartUrl(withoutActors)
-        val topLevelArtXml = FANART_BLOCK.replace(withoutActors, "")
-        val (posterUrl, thumbBackdropUrl, logoUrl) = extractTopLevelThumbs(topLevelArtXml)
-        val backdropUrl = fanartUrl ?: thumbBackdropUrl
+        val artFromBlock = extractArtBlock(withoutActorsAndSet)
+        val withoutArtBlock = ART_BLOCK.replace(withoutActorsAndSet, "")
+        val fanartRef = extractFanart(withoutArtBlock)
+        val withoutFanart = UNCLOSED_FANART_TAIL.replace(FANART_BLOCK.replace(withoutArtBlock, ""), "")
+        val thumbsArt = extractTopLevelThumbs(withoutFanart)
 
-        val withoutFileInfo = FILEINFO_BLOCK.replace(withoutActors, "")
+        val mergedPoster = artFromBlock.poster.mergeMissing(thumbsArt.poster)
+        val mergedBackdrop = artFromBlock.backdrop.mergeMissing(fanartRef).mergeMissing(thumbsArt.backdrop)
+        val mergedLogo = artFromBlock.logo.mergeMissing(thumbsArt.logo)
+
+        val withoutFileInfo = FILEINFO_BLOCK.replace(withoutArtBlock, "")
 
         val title = firstTag(withoutFileInfo, "title")
         val originalTitle = firstTag(withoutFileInfo, "originaltitle")
@@ -236,10 +324,9 @@ internal object SmbNfoParser {
         val releaseDate = firstTag(withoutFileInfo, "premiered")
             ?: firstTag(withoutFileInfo, "aired")
             ?: firstTag(withoutFileInfo, "releasedate")
-        val year = firstTag(withoutFileInfo, "year")?.toIntOrNull()?.takeIf { it in 1880..2100 }
-            ?: releaseDate?.take(4)?.toIntOrNull()?.takeIf { it in 1880..2100 }
-        val endYear = firstTag(withoutFileInfo, "enddate")
-            ?.take(4)?.toIntOrNull()?.takeIf { it in 1880..2100 }
+        val year = extractYear(firstTag(withoutFileInfo, "year"))
+            ?: extractYear(releaseDate)
+        val endYear = extractYear(firstTag(withoutFileInfo, "enddate"))
         val status = firstTag(withoutFileInfo, "status")
         val overview = firstTag(withoutFileInfo, "plot")
             ?: firstTag(withoutFileInfo, "outline")
@@ -286,7 +373,7 @@ internal object SmbNfoParser {
             val block = match.groupValues[1]
             val name = firstTag(block, "name") ?: return@mapNotNull null
             val role = firstTag(block, "role")
-            val thumb = firstTag(block, "thumb")?.takeIf(::isHttpUrl)
+            val thumb = firstTag(block, "thumb")?.let { parseArtworkReference(it, isBackdrop = false).httpUrl }
             SmbPersonInfo(name = name, role = role, photo = thumb)
         }.take(maxCast.coerceAtLeast(0)).toList()
 
@@ -336,9 +423,12 @@ internal object SmbNfoParser {
             externalIds = externalIds,
             season = season,
             episode = episode,
-            posterUrl = posterUrl,
-            backdropUrl = backdropUrl,
-            logoUrl = logoUrl,
+            posterUrl = mergedPoster.httpUrl,
+            backdropUrl = mergedBackdrop.httpUrl,
+            logoUrl = mergedLogo.httpUrl,
+            localPosterFile = mergedPoster.localFile,
+            localBackdropFile = mergedBackdrop.localFile,
+            localLogoFile = mergedLogo.localFile,
             hasRichMetadata = hasRich,
         )
     }
@@ -372,12 +462,17 @@ internal object SmbNfoParser {
         return sb.toString()
     }
 
-    private fun extractExternalIds(rawText: String): SmbExternalIds {
-        // Strip <actor> and <set> blocks so person/collection <tmdbid> or <uniqueid> never poisons movie/show IDs.
-        val text = SET_BLOCK.replace(ACTOR_BLOCK.replace(rawText, ""), "")
+    private fun extractYear(raw: String?): Int? {
+        val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        trimmed.toIntOrNull()?.takeIf { it in 1880..2100 }?.let { return it }
+        return FOUR_DIGIT_YEAR.find(trimmed)?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it in 1880..2100 }
+    }
+
+    private fun extractExternalIds(text: String, kind: NfoKind): SmbExternalIds {
         var imdbId: String? = null
         var tmdbId: Long? = null
         var tvdbId: Long? = null
+        var unknownNumericId: Long? = null
 
         UNIQUE_ID_TAG.findAll(text).forEach { match ->
             val attrs = match.groupValues[1]
@@ -386,7 +481,7 @@ internal object SmbNfoParser {
             val type = TYPE_ATTR.find(attrs)?.groupValues?.get(1)?.trim()?.lowercase()
             when (type) {
                 "imdb" -> if (imdbId == null && value.startsWith("tt", ignoreCase = true)) {
-                    imdbId = value.lowercase()
+                    imdbId = IMDB_ID.find(value)?.groupValues?.get(1)?.lowercase()
                 }
                 "tmdb", "themoviedb" -> if (tmdbId == null) {
                     tmdbId = value.toLongOrNull()?.takeIf { it > 0L }
@@ -394,6 +489,29 @@ internal object SmbNfoParser {
                 "tvdb", "thetvdb" -> if (tvdbId == null) {
                     tvdbId = value.toLongOrNull()?.takeIf { it > 0L }
                 }
+                "unknown", null, "" -> {
+                    if (imdbId == null && value.startsWith("tt", ignoreCase = true)) {
+                        imdbId = IMDB_ID.find(value)?.groupValues?.get(1)?.lowercase()
+                    } else if (unknownNumericId == null) {
+                        unknownNumericId = value.toLongOrNull()?.takeIf { it > 0L }
+                    }
+                }
+            }
+        }
+
+        // Kodi v18-v21 <episodeguide> JSON ({"tmdb":"1396","tvdb":"81189"}) or API URLs.
+        allTags(text, "episodeguide").forEach { guide ->
+            if (tmdbId == null) {
+                tmdbId = EPISODEGUIDE_TMDB_JSON.find(guide)?.groupValues?.get(1)?.toLongOrNull()?.takeIf { it > 0L }
+                    ?: TMDB_URL.find(guide)?.groupValues?.get(1)?.toLongOrNull()?.takeIf { it > 0L }
+            }
+            if (tvdbId == null) {
+                tvdbId = EPISODEGUIDE_TVDB_JSON.find(guide)?.groupValues?.get(1)?.toLongOrNull()?.takeIf { it > 0L }
+                    ?: TVDB_URL.find(guide)?.groupValues?.get(1)?.toLongOrNull()?.takeIf { it > 0L }
+                    ?: EPISODEGUIDE_TVDB_LOGIN_ID.find(guide)?.groupValues?.get(1)?.toLongOrNull()?.takeIf { it > 0L }
+            }
+            if (imdbId == null) {
+                imdbId = EPISODEGUIDE_IMDB_JSON.find(guide)?.groupValues?.get(1)?.lowercase()
             }
         }
 
@@ -414,6 +532,20 @@ internal object SmbNfoParser {
                 ?.takeIf { it > 0L }
                 ?: TVDB_URL.find(text)?.groupValues?.get(1)?.toLongOrNull()?.takeIf { it > 0L }
         }
+
+        // Legacy Kodi numeric <id> / <uniqueid type="unknown">: TVDB for tvshow, TMDB for movie.
+        // Never overwrite/compete when an authoritative TMDB/IMDb/TVDB ID is already present (some
+        // third-party scrapers like MYmovies.it/OFDb write their own numeric ID into <id> alongside <imdbid>).
+        val legacyNumericId = unknownNumericId
+            ?: firstTag(text, "id")?.trim()?.toLongOrNull()?.takeIf { it > 0L }
+        if (legacyNumericId != null) {
+            when (kind) {
+                NfoKind.MOVIE -> if (tmdbId == null && imdbId == null) tmdbId = legacyNumericId
+                NfoKind.TVSHOW -> if (tvdbId == null && tmdbId == null && imdbId == null) tvdbId = legacyNumericId
+                else -> Unit
+            }
+        }
+
         return SmbExternalIds(imdb = imdbId, tmdb = tmdbId, tvdb = tvdbId)
     }
 
@@ -500,54 +632,270 @@ internal object SmbNfoParser {
         return null
     }
 
-    private fun extractFanartUrl(xmlWithoutActors: String): String? {
-        FANART_BLOCK.findAll(xmlWithoutActors).forEach { match ->
-            val block = match.groupValues[1]
-            THUMB_TAG.findAll(block).forEach { thumb ->
-                val url = cleanTagValue(thumb.groupValues[2])
-                if (isHttpUrl(url)) return url
+    private fun extractArtBlock(xmlWithoutActorsAndSet: String): ExtractedArtSet {
+        var poster = ArtRef()
+        var keyart = ArtRef()
+        var thumb = ArtRef()
+        var backdrop = ArtRef()
+        var logo = ArtRef()
+
+        ART_BLOCK.findAll(xmlWithoutActorsAndSet).forEach { match ->
+            val block = ART_SEASON_SUBBLOCK.replace(match.groupValues[1], "")
+            allTags(block, "poster").forEach { raw ->
+                poster = poster.mergeMissing(parseArtworkReference(raw, isBackdrop = false))
             }
-            val direct = cleanTagValue(block)
-            if (isHttpUrl(direct)) return direct
+            allTags(block, "keyart").forEach { raw ->
+                keyart = keyart.mergeMissing(parseArtworkReference(raw, isBackdrop = false))
+            }
+            allTags(block, "thumb").forEach { raw ->
+                thumb = thumb.mergeMissing(parseArtworkReference(raw, isBackdrop = false))
+            }
+            (allTags(block, "fanart") + allTags(block, "backdrop") + allTags(block, "landscape")).forEach { raw ->
+                backdrop = backdrop.mergeMissing(parseArtworkReference(raw, isBackdrop = true))
+            }
+            (allTags(block, "clearlogo") + allTags(block, "logo")).forEach { raw ->
+                logo = logo.mergeMissing(parseArtworkReference(raw, isBackdrop = false))
+            }
         }
-        return null
+        return ExtractedArtSet(
+            poster = poster.mergeMissing(keyart).mergeMissing(thumb),
+            backdrop = backdrop,
+            logo = logo,
+        )
     }
 
-    private fun extractTopLevelThumbs(topLevelXml: String): Triple<String?, String?, String?> {
-        var aspectPoster: String? = null
-        var plainPoster: String? = null
-        var backdrop: String? = null
-        var logo: String? = null
+    private fun extractFanart(xmlWithoutArt: String): ArtRef {
+        var result = ArtRef()
+        fun consumeFanartBlock(attrs: String, block: String) {
+            val baseUrl = URL_ATTR.find(attrs)?.groupValues?.get(1)?.let(::unescapeXml)?.trim()?.takeIf(::isHttpUrl)
+            var foundThumbTag = false
+            THUMB_TAG.findAll(block).forEach { thumb ->
+                foundThumbTag = true
+                val previewRaw = PREVIEW_ATTR.find(thumb.groupValues[1])?.groupValues?.get(1)?.let(::unescapeXml)?.trim()
+                val rawValue = cleanTagValue(thumb.groupValues[2])
+                result = result.mergeMissing(
+                    parseArtworkReference(
+                        rawValue = rawValue,
+                        baseUrl = baseUrl,
+                        isBackdrop = true,
+                        previewRaw = previewRaw,
+                    )
+                )
+            }
+            if (!foundThumbTag) {
+                val direct = cleanTagValue(block)
+                if (direct.isNotEmpty() && '<' !in direct) {
+                    result = result.mergeMissing(
+                        parseArtworkReference(rawValue = direct, baseUrl = baseUrl, isBackdrop = true)
+                    )
+                }
+            }
+        }
+
+        FANART_BLOCK.findAll(xmlWithoutArt).forEach { match ->
+            consumeFanartBlock(match.groupValues[1], match.groupValues[2])
+        }
+        val remainingAfterClosed = FANART_BLOCK.replace(xmlWithoutArt, "")
+        UNCLOSED_FANART_TAIL.find(remainingAfterClosed)?.let { match ->
+            consumeFanartBlock(match.groupValues[1], match.groupValues[2])
+        }
+        return result
+    }
+
+    private fun extractTopLevelThumbs(topLevelXml: String): ExtractedArtSet {
+        var aspectPoster = ArtRef()
+        var seasonAllPoster = ArtRef()
+        var keyartPoster = ArtRef()
+        var thumbPoster = ArtRef()
+        var plainPoster = ArtRef()
+        var backdrop = ArtRef()
+        var logo = ArtRef()
 
         THUMB_TAG.findAll(topLevelXml).forEach { match ->
             val attrs = match.groupValues[1]
             val typeAttr = TYPE_ATTR.find(attrs)?.groupValues?.get(1)?.trim()?.lowercase()
-            if (typeAttr == "season" || SEASON_ATTR.containsMatchIn(attrs)) return@forEach
-            val url = cleanTagValue(match.groupValues[2])
-            if (!isHttpUrl(url)) return@forEach
+            val seasonAttrRaw = SEASON_ATTR.find(attrs)?.groupValues?.get(1)?.trim()
+            val seasonNum = seasonAttrRaw?.toIntOrNull()
+            val isSeasonAll = seasonNum == -1
+            if (seasonAttrRaw != null) {
+                if (!isSeasonAll) return@forEach
+            } else if (typeAttr == "season") {
+                return@forEach
+            }
+            val rawValue = cleanTagValue(match.groupValues[2])
+            if (rawValue.isEmpty()) return@forEach
             val aspect = ASPECT_ATTR.find(attrs)?.groupValues?.get(1)?.trim()?.lowercase()
+            val previewRaw = PREVIEW_ATTR.find(attrs)?.groupValues?.get(1)?.let(::unescapeXml)?.trim()
+            val isBackdrop = aspect in setOf("fanart", "backdrop", "landscape")
+            val ref = parseArtworkReference(
+                rawValue = rawValue,
+                isBackdrop = isBackdrop,
+                previewRaw = previewRaw,
+            )
             when (aspect) {
-                "poster" -> if (aspectPoster == null) aspectPoster = url
-                "clearlogo", "logo" -> if (logo == null) logo = url
-                "fanart", "backdrop", "landscape" -> if (backdrop == null) backdrop = url
-                null, "" -> if (plainPoster == null) plainPoster = url
+                "poster" -> if (isSeasonAll) {
+                    seasonAllPoster = seasonAllPoster.mergeMissing(ref)
+                } else {
+                    aspectPoster = aspectPoster.mergeMissing(ref)
+                }
+                "keyart" -> keyartPoster = keyartPoster.mergeMissing(ref)
+                "thumb" -> thumbPoster = thumbPoster.mergeMissing(ref)
+                "clearlogo", "logo" -> logo = logo.mergeMissing(ref)
+                "fanart", "backdrop", "landscape" -> backdrop = backdrop.mergeMissing(ref)
+                null, "" -> if (isSeasonAll) {
+                    seasonAllPoster = seasonAllPoster.mergeMissing(ref)
+                } else {
+                    plainPoster = plainPoster.mergeMissing(ref)
+                }
             }
         }
-        return Triple(aspectPoster ?: plainPoster, backdrop, logo)
+        val poster = aspectPoster
+            .mergeMissing(seasonAllPoster)
+            .mergeMissing(keyartPoster)
+            .mergeMissing(thumbPoster)
+            .mergeMissing(plainPoster)
+        return ExtractedArtSet(poster = poster, backdrop = backdrop, logo = logo)
+    }
+
+    private fun parseArtworkReference(
+        rawValue: String,
+        baseUrl: String? = null,
+        isBackdrop: Boolean,
+        previewRaw: String? = null,
+    ): ArtRef {
+        val unwrapped = unwrapKodiImageUri(rawValue) ?: return ArtRef()
+        val resolved = if (baseUrl != null && !isHttpUrl(unwrapped) && !looksLikeExplicitNonHttpPath(unwrapped)) {
+            "${baseUrl.trimEnd('/')}/${unwrapped.trimStart('/')}"
+        } else {
+            unwrapped
+        }
+
+        if (isHttpUrl(resolved)) {
+            val previewResolved = previewRaw
+                ?.let(::unwrapKodiImageUri)
+                ?.let { p ->
+                    if (baseUrl != null && !isHttpUrl(p) && !looksLikeExplicitNonHttpPath(p)) {
+                        "${baseUrl.trimEnd('/')}/${p.trimStart('/')}"
+                    } else {
+                        p
+                    }
+                }
+                ?.takeIf(::isHttpUrl)
+                ?.takeUnless(::isDeadLegacyArtUrl)
+                ?.let { normalizeRemoteArtUrl(it, isBackdrop) }
+
+            val mainIsDead = isDeadLegacyArtUrl(resolved)
+            val normalizedMain = if (mainIsDead) null else normalizeRemoteArtUrl(resolved, isBackdrop)
+            val chosenUrl = when {
+                normalizedMain == null -> previewResolved
+                previewResolved != null && shouldPreferPreview(
+                    rawMainUrl = resolved,
+                    previewUrl = previewResolved,
+                    isBackdrop = isBackdrop,
+                ) -> previewResolved
+                else -> normalizedMain
+            }
+            return ArtRef(httpUrl = chosenUrl)
+        }
+
+        val cleanedPath = resolved.substringBefore('?').substringBefore('#').trim()
+        val decodedLocalPath = if (LOCAL_URI_SCHEME_PREFIX.containsMatchIn(cleanedPath)) {
+            percentDecodeUtf8(cleanedPath)
+        } else {
+            cleanedPath
+        }
+        val fileName = decodedLocalPath.substringAfterLast('/').substringAfterLast('\\').trim()
+        if (fileName.isNotEmpty() && fileName != "." && fileName != ".." && SmbArtworkLink.isArtworkExtension(fileName)) {
+            return ArtRef(localFile = fileName)
+        }
+        return ArtRef()
+    }
+
+    private fun unwrapKodiImageUri(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        if (!trimmed.startsWith("image://", ignoreCase = true)) return trimmed
+        val body = trimmed.substring("image://".length).trimEnd('/')
+        if (body.isEmpty()) return null
+        val lower = body.lowercase()
+        if (lower.startsWith("video@") || lower.startsWith("music@") || lower.startsWith("picture@")) {
+            return null
+        }
+        val decoded = percentDecodeUtf8(body).trim()
+        if (decoded.isEmpty() || decoded.startsWith("special://", ignoreCase = true)) return null
+        return decoded
+    }
+
+    private fun looksLikeExplicitNonHttpPath(value: String): Boolean =
+        value.contains("://") ||
+            value.startsWith("\\") ||
+            (value.length >= 2 && value[1] == ':')
+
+    internal fun isDeadLegacyArtUrl(url: String): Boolean = DEAD_LEGACY_ART_URL.containsMatchIn(url)
+
+    private fun normalizeRemoteArtUrl(url: String, isBackdrop: Boolean): String {
+        val httpsUrl = TMDB_HTTP_URL.replaceFirst(url, "https://image.tmdb.org/")
+        if (TMDB_ORIGINAL_URL.containsMatchIn(httpsUrl)) {
+            val targetSize = if (isBackdrop) "w1280" else "w500"
+            return TMDB_ORIGINAL_URL.replaceFirst(httpsUrl, "https://image.tmdb.org/t/p/$targetSize/")
+        }
+        return httpsUrl
+    }
+
+    private fun shouldPreferPreview(
+        rawMainUrl: String,
+        previewUrl: String,
+        isBackdrop: Boolean,
+    ): Boolean {
+        if (TINY_PREVIEW_URL.containsMatchIn(previewUrl)) return false
+        if (TMDB_ORIGINAL_URL.containsMatchIn(rawMainUrl)) {
+            // normalizeRemoteArtUrl already downscales TMDB /original/ to w500 (poster) or w1280 (backdrop),
+            // so only prefer a preview when it is also a sharp TMDB target size (never w300/w342 backdrops).
+            val targetPreview = if (isBackdrop) TMDB_BACKDROP_PREVIEW else TMDB_POSTER_PREVIEW
+            return targetPreview.containsMatchIn(previewUrl)
+        }
+        return rawMainUrl.contains("/original/", ignoreCase = true)
+    }
+
+    internal fun percentDecodeUtf8(input: String): String {
+        if ('%' !in input) return input
+        val bytes = ByteArray(input.length * 3)
+        var byteCount = 0
+        var i = 0
+        while (i < input.length) {
+            if (input[i] == '%' && i + 2 < input.length) {
+                val hi = input[i + 1].digitToIntOrNull(16)
+                val lo = input[i + 2].digitToIntOrNull(16)
+                if (hi != null && lo != null) {
+                    bytes[byteCount++] = ((hi shl 4) or lo).toByte()
+                    i += 3
+                    continue
+                }
+            }
+            val runStart = i
+            i++
+            while (i < input.length && input[i] != '%') i++
+            val encoded = input.substring(runStart, i).encodeToByteArray()
+            encoded.copyInto(bytes, byteCount)
+            byteCount += encoded.size
+        }
+        return bytes.copyOf(byteCount).decodeToString()
     }
 
     private fun isHttpUrl(url: String): Boolean =
         url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)
 
     private fun buildTagRegex(tagName: String): Regex = Regex(
-        """<$tagName(?:\s[^>]*)?>(.*?)</$tagName>""",
+        """<$tagName(?:\s[^>]*)?(?<!/)>(.*?)</$tagName>""",
         setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
     )
 
     private fun tagRegex(tagName: String): Regex = TAG_REGEXES[tagName] ?: buildTagRegex(tagName)
 
     private fun firstTag(xml: String, tagName: String): String? =
-        tagRegex(tagName).find(xml)?.groupValues?.get(1)?.let(::cleanTagValue)?.takeIf { it.isNotEmpty() }
+        tagRegex(tagName).findAll(xml)
+            .map { cleanTagValue(it.groupValues[1]) }
+            .firstOrNull { it.isNotEmpty() }
 
     private fun allTags(xml: String, tagName: String): List<String> =
         tagRegex(tagName).findAll(xml)

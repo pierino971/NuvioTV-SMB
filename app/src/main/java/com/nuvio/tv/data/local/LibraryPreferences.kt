@@ -13,6 +13,7 @@ import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.core.tracking.TrackingListStatus
 import com.nuvio.tv.core.sync.library.LibrarySyncLocalStore
 import com.nuvio.tv.data.mediaserver.ServerItemRef
+import com.nuvio.tv.data.mediaserver.smb.SmbArtworkLink
 import com.nuvio.tv.domain.model.LibraryDeltaApplyResult
 import com.nuvio.tv.domain.model.LibraryDeltaEvent
 import com.nuvio.tv.domain.model.LibrarySnapshotApplyResult
@@ -333,6 +334,62 @@ class LibraryPreferences internal constructor(
             }
         }
         return updated
+    }
+
+    /**
+     * Removes superseded / orphaned media-server (`srv1:`) saved items belonging exclusively to
+     * [connectionId] whose identities are no longer present in [activeIdentities] after a full
+     * rescan. Never touches other connections or non-server items, never queues cloud deletes,
+     * and performs zero writes when nothing is orphaned.
+     */
+    suspend fun pruneOrphanedServerItemsForConnection(
+        connectionId: String,
+        activeIdentities: Set<String>,
+        profileId: Int = profileManager.activeProfileId.value
+    ): Int {
+        if (connectionId.isBlank() || activeIdentities.isEmpty()) return 0
+        val preflight = store(profileId).data.first()
+        val preflightItems = decodeSanitizedItems(
+            profileId = profileId,
+            rawItems = preflight[libraryItemsKey].orEmpty(),
+            rawUpserts = preflight[pendingUpsertKeysKey].orEmpty(),
+            rawDeletes = preflight[pendingDeleteKeysKey].orEmpty(),
+        )
+        val hasOrphans = preflightItems.any { item ->
+            val ref = ServerItemRef.parse(item.id)
+            ref != null &&
+                ref.connectionId == connectionId &&
+                librarySyncIdentity(item.id, item.type) !in activeIdentities
+        }
+        if (!hasOrphans) return 0
+
+        var removed = 0
+        store(profileId).edit { preferences ->
+            removed = 0
+            val rawItems = preferences[libraryItemsKey].orEmpty()
+            if (rawItems.isEmpty()) return@edit
+            val nextRawItems = HashSet<String>(rawItems.size)
+            for (raw in rawItems) {
+                val parsed = decodeJsonOrNull(raw, SavedLibraryItem::class.java)
+                val ref = parsed?.let { ServerItemRef.parse(it.id) }
+                if (parsed != null &&
+                    ref != null &&
+                    ref.connectionId == connectionId &&
+                    parsed.id.isNotBlank() &&
+                    parsed.type.isNotBlank() &&
+                    librarySyncIdentity(parsed.id, parsed.type) !in activeIdentities
+                ) {
+                    removed++
+                } else {
+                    nextRawItems.add(raw)
+                }
+            }
+            if (removed > 0) {
+                preferences[libraryItemsKey] = nextRawItems
+                decodedItemsCache.remove(profileId)
+            }
+        }
+        return removed
     }
 
     suspend fun compactBloatedServerItems(
@@ -743,9 +800,9 @@ class LibraryPreferences internal constructor(
 
 internal fun SavedLibraryItem.serverDisplayFieldsEqual(other: SavedLibraryItem): Boolean =
     name == other.name &&
-        poster == other.poster &&
+        SmbArtworkLink.semanticKey(poster) == SmbArtworkLink.semanticKey(other.poster) &&
         posterShape == other.posterShape &&
-        logo == other.logo &&
+        SmbArtworkLink.semanticKey(logo) == SmbArtworkLink.semanticKey(other.logo) &&
         releaseInfo == other.releaseInfo &&
         imdbRating == other.imdbRating &&
         genres == other.genres &&

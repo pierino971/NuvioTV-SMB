@@ -103,12 +103,14 @@ internal suspend fun cleanLibrary(
     cleanSmbProvider: suspend (List<ServerConnection>) -> Int,
     clearServerMatcher: () -> Unit,
     notifyServersUpdated: () -> Unit,
+    pruneStaleActiveServerItems: suspend (List<ServerConnection>) -> Int = { 0 },
 ): LibraryCleanResult {
     val activeConnections = enabledServers()
     val enabledConnectionIds = activeConnections.mapTo(mutableSetOf()) { it.id }
 
-    val removedSavedItems = pruneOrphanedSavedServerItems { ref -> ref.connectionId !in enabledConnectionIds }
+    var removedSavedItems = pruneOrphanedSavedServerItems { ref -> ref.connectionId !in enabledConnectionIds }
     val cleanedSmbEntries = cleanSmbProvider(activeConnections)
+    removedSavedItems += pruneStaleActiveServerItems(activeConnections)
     clearServerMatcher()
     if (removedSavedItems > 0 || cleanedSmbEntries > 0) {
         notifyServersUpdated()

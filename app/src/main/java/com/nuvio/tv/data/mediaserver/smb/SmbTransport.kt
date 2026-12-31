@@ -15,7 +15,7 @@ internal interface SmbTransport {
         location: SmbLocation,
         credentials: SmbCredentials,
         relativePath: String,
-        maxBytes: Int = 256 * 1024
+        maxBytes: Int = 2 * 1024 * 1024
     ): String?
 
     suspend fun readBinaryFile(

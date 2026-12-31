@@ -180,19 +180,35 @@ class LibraryServersViewModel @Inject constructor(
     ) {
         if (_isUpdatingLibrary.value || _isCleaningLibrary.value) return
         _isCleaningLibrary.value = true
+        val profileId = profileManager.activeProfileId.value
         viewModelScope.launch {
             try {
                 val result = withContext(Dispatchers.IO) {
                     com.nuvio.tv.ui.screens.library.cleanLibrary(
                         enabledServers = repository::enabledConnections,
                         pruneOrphanedSavedServerItems = { predicate ->
-                            libraryPreferences.pruneServerItems(predicate, profileManager.activeProfileId.value)
+                            libraryPreferences.pruneServerItems(predicate, profileId)
                         },
                         cleanSmbProvider = { connections ->
                             smbProvider?.cleanStaleData(connections) ?: 0
                         },
                         clearServerMatcher = serverMatcher::clear,
                         notifyServersUpdated = repository::notifyIndexUpdated,
+                        pruneStaleActiveServerItems = { connections ->
+                            val smb = smbProvider ?: return@cleanLibrary 0
+                            var pruned = 0
+                            for (conn in connections) {
+                                if (conn.providerId != SmbProvider.ID) continue
+                                if (profileManager.activeProfileId.value != profileId) break
+                                val activeIdentities = smb.activeSavedIdentities(conn) ?: continue
+                                pruned += libraryPreferences.pruneOrphanedServerItemsForConnection(
+                                    connectionId = conn.id,
+                                    activeIdentities = activeIdentities,
+                                    profileId = profileId,
+                                )
+                            }
+                            pruned
+                        },
                     )
                 }
                 val msg = when {

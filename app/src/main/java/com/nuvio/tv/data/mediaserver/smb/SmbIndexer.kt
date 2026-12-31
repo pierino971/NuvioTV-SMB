@@ -8,6 +8,7 @@ import com.nuvio.tv.data.mediaserver.ServerMediaKind
 import com.nuvio.tv.domain.model.LocalMetadataConfigHolder
 import com.nuvio.tv.domain.model.LocalMetadataMode
 import com.nuvio.tv.domain.model.LocalMetadataSettings
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
@@ -51,7 +52,9 @@ internal class SmbIndexer(
         val currentPolicyKey = metadataSettings.policyKey()
         val previousPolicyMode = previous?.metadataPolicyKey?.substringBefore(':')?.takeIf { it.isNotEmpty() }
         val modeChanged = previousPolicyMode != null && previousPolicyMode != metadataMode.name
+        val schemaUpgraded = previous != null && previous.metadataSchemaVersion < SMB_METADATA_SCHEMA_VERSION
         val maxNfoEntries = maxNfoCacheEntries()
+        val maxNfoBytes = maxNfoFileBytes()
 
         val libraryRoot = normalizeSmbRelativePath(library.id)
         val normalizedExcluded = excludedPaths
@@ -71,8 +74,10 @@ internal class SmbIndexer(
         val scannedVideos = mutableListOf<ScannedVideo>()
         val directoryNfoCache = mutableMapOf<String, NfoWithPath>()
         val directoryArtCache = mutableMapOf<String, LocalArt>()
+        val directoryMovieNfoArtCache = mutableMapOf<String, LocalArt>()
         val directorySeasonPostersCache = mutableMapOf<String, Map<Int, String>>()
         val auxiliaryFingerprints = linkedMapOf<String, SmbFileFingerprint>()
+        val failedNfoPaths = mutableSetOf<String>()
         val currentNfoCache = linkedMapOf<String, ParsedNfoMetadata>()
         val visitedDirs = mutableSetOf<String>()
         val seenVideoPaths = mutableSetOf<String>()
@@ -80,6 +85,7 @@ internal class SmbIndexer(
         val scannedDirsCounter = AtomicInteger(0)
         val foundVideosCounter = AtomicInteger(0)
         val nfoReadsCounter = AtomicInteger(0)
+        val recoveredUnfingerprintedNfo = AtomicBoolean(false)
 
         val previousFingerprints = previous?.fileFingerprints.orEmpty()
         val previousNfoCache = previousNfoCacheOverride ?: previous?.nfoCache.orEmpty()
@@ -87,7 +93,7 @@ internal class SmbIndexer(
         suspend fun readOrReuseNfo(entry: SmbFileEntry): ParsedNfoMetadata? {
             val fp = SmbFileFingerprint(entry.sizeBytes, entry.lastModifiedEpochMs)
             val prevFp = previousFingerprints[entry.relativePath]
-            if (!forceRebuildMetadata && prevFp != null && prevFp == fp && entry.relativePath in previousNfoCache) {
+            if (!forceRebuildMetadata && !schemaUpgraded && prevFp != null && prevFp == fp && entry.relativePath in previousNfoCache) {
                 val cached = previousNfoCache[entry.relativePath]
                 if (cached != null && cached.fullCached) {
                     val compact = cached.compactForCache()
@@ -100,21 +106,34 @@ internal class SmbIndexer(
                 }
             }
             nfoReadsCounter.incrementAndGet()
-            val parsed = walkSemaphore.withPermit {
-                runCatching { transport.readTextFile(location, credentials, entry.relativePath)?.let(SmbNfoParser::parse) }
-                    .onFailure { if (it is CancellationException) throw it }
-                    .getOrNull()
-            }
-            if (parsed != null) {
-                val compact = parsed.compactForCache()
-                synchronized(walkStateLock) {
-                    if (currentNfoCache.size < maxNfoEntries) {
-                        currentNfoCache[entry.relativePath] = compact
-                    }
+            val rawText = walkSemaphore.withPermit {
+                try {
+                    transport.readTextFile(location, credentials, entry.relativePath, maxBytes = maxNfoBytes)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Throwable) {
+                    if (error is Error) throw error
+                    runCatching { Log.w(tag, "Failed reading SMB NFO '${entry.relativePath}': ${error.message}") }
+                    synchronized(walkStateLock) { failedNfoPaths += entry.relativePath }
+                    return null
                 }
-                return compact
             }
-            return null
+            if (rawText == null) {
+                runCatching { Log.w(tag, "SMB NFO '${entry.relativePath}' could not be read (null response); will retry on next scan") }
+                synchronized(walkStateLock) { failedNfoPaths += entry.relativePath }
+                return null
+            }
+            if (prevFp == null || prevFp != fp) {
+                recoveredUnfingerprintedNfo.set(true)
+            }
+            val parsed = SmbNfoParser.parse(rawText)
+            val compact = parsed.compactForCache()
+            synchronized(walkStateLock) {
+                if (currentNfoCache.size < maxNfoEntries) {
+                    currentNfoCache[entry.relativePath] = compact
+                }
+            }
+            return compact
         }
 
         suspend fun processDirectory(relativeDir: String, depth: Int): List<Pair<String, Int>> {
@@ -147,20 +166,32 @@ internal class SmbIndexer(
 
             val nfoByStem = HashMap<String, SmbFileEntry>(nfoFiles.size).apply {
                 for (nfo in nfoFiles.sortedBy { it.name.lowercase() }) {
-                    val key = nfo.name.substringBeforeLast('.').lowercase()
+                    val key = SmbFilenameParser.normalizeLookupKey(nfo.name.substringBeforeLast('.'))
                     if (key !in this) this[key] = nfo
                 }
             }
-            val imageByStem = HashMap<String, SmbFileEntry>(imageFiles.size).apply {
-                for (img in imageFiles.sortedWith(IMAGE_FILE_PRIORITY_ORDER)) {
-                    val key = img.name.substringBeforeLast('.').lowercase()
+            val sortedImages = imageFiles.sortedWith(IMAGE_FILE_PRIORITY_ORDER)
+            val imageByStem = HashMap<String, SmbFileEntry>(sortedImages.size).apply {
+                for (img in sortedImages) {
+                    val key = SmbFilenameParser.normalizeLookupKey(img.name.substringBeforeLast('.'))
+                    if (key !in this) this[key] = img
+                }
+            }
+            val imageByFileName = HashMap<String, SmbFileEntry>(sortedImages.size).apply {
+                for (img in sortedImages) {
+                    val key = SmbFilenameParser.normalizeLookupKey(img.name)
                     if (key !in this) this[key] = img
                 }
             }
 
             val dirName = relativeDir.substringAfterLast('/')
-            val localDirArt = detectDirectoryLocalArt(dirName = dirName, imageFiles = imageFiles)
+            val localDirArt = detectDirectoryLocalArt(
+                dirName = dirName,
+                imageFiles = imageFiles,
+                includeBannerAsPoster = false,
+            )
             val localSeasonPosters = detectDirectorySeasonPosters(imageFiles)
+            val hasVideoTsChild = dirs.any { it.name.equals("VIDEO_TS", ignoreCase = true) }
 
             // Per-directory memoization avoids reading the same NFO twice when a single fallback NFO also matches a video stem.
             val dirNfoMemo = HashMap<String, ParsedNfoMetadata?>()
@@ -173,14 +204,27 @@ internal class SmbIndexer(
                 return parsed?.let { NfoWithPath(path = entry.relativePath, nfo = it) }
             }
 
-            // Collect directory-level NFOs (tvshow.nfo, movie.nfo, or single non-tvshow NFO fallback for dedicated movie folders)
+            // Collect directory-level NFOs (tvshow.nfo, movie.nfo, <FolderName>.nfo, or single non-tvshow NFO fallback)
             val showNfoEntry = nfoByStem["tvshow"]
             val showNfo = showNfoEntry?.let { readDirNfo(it) }
             val movieNfoEntry = nfoByStem["movie"]
             val movieNfo = movieNfoEntry?.let { readDirNfo(it) }
 
+            val dirStemKey = dirName.trim().takeIf { it.isNotEmpty() }?.let(SmbFilenameParser::normalizeLookupKey)
+            val dirTitleKey = SmbFilenameParser.parseTitleAndYear(dirName).first
+                .takeIf { it.isNotBlank() }
+                ?.let(SmbFilenameParser::normalizeLookupKey)
+            val folderNamedNfoEntry = if (videos.isNotEmpty() || hasVideoTsChild) {
+                listOfNotNull(dirStemKey, dirTitleKey)
+                    .distinct()
+                    .filter { it != "tvshow" && it != "movie" }
+                    .firstNotNullOfOrNull { nfoByStem[it] }
+            } else {
+                null
+            }
+
             val nonShowNfos = nfoFiles.filterNot { it.name.equals("tvshow.nfo", ignoreCase = true) }
-            val singleFallbackNfoEntry = if (movieNfoEntry == null && nonShowNfos.size == 1 && videos.isNotEmpty()) {
+            val singleFallbackNfoEntry = if (movieNfoEntry == null && nonShowNfos.size == 1 && (videos.isNotEmpty() || hasVideoTsChild)) {
                 nonShowNfos.single()
             } else {
                 null
@@ -202,13 +246,41 @@ internal class SmbIndexer(
                 }
             }
 
+            val videoStemKeys = videos.mapTo(HashSet(videos.size)) {
+                SmbFilenameParser.normalizeLookupKey(it.name.substringBeforeLast('.'))
+            }
+            val partBaseCounts = HashMap<String, Int>()
+            for (video in videos) {
+                val stem = video.name.substringBeforeLast('.')
+                if (SmbFilenameParser.hasPartStackSuffix(stem)) {
+                    val baseKey = SmbFilenameParser.normalizeLookupKey(
+                        SmbFilenameParser.stripStackedStemSuffix(stem, includePartSuffix = true)
+                    )
+                    if (baseKey.isNotEmpty()) {
+                        partBaseCounts[baseKey] = (partBaseCounts[baseKey] ?: 0) + 1
+                    }
+                }
+            }
+
             val localScannedVideos = mutableListOf<ScannedVideo>()
             for (video in videos) {
                 val videoPathKey = normalizeSmbRelativePath(video.relativePath).lowercase()
                 val added = synchronized(walkStateLock) { seenVideoPaths.add(videoPathKey) }
                 if (!added) continue
-                val stemLower = video.name.substringBeforeLast('.').lowercase()
-                val matchingNfo = nfoByStem[stemLower]?.let { readDirNfo(it) }
+                val rawVideoStem = video.name.substringBeforeLast('.')
+                val stemKey = SmbFilenameParser.normalizeLookupKey(rawVideoStem)
+                val partCandidateKey = if (SmbFilenameParser.hasPartStackSuffix(rawVideoStem)) {
+                    SmbFilenameParser.normalizeLookupKey(
+                        SmbFilenameParser.stripStackedStemSuffix(rawVideoStem, includePartSuffix = true)
+                    ).takeIf { base -> (partBaseCounts[base] ?: 0) >= 2 && base !in videoStemKeys }
+                } else {
+                    null
+                }
+                val stackedBaseKey = partCandidateKey ?: SmbFilenameParser.normalizeLookupKey(
+                    SmbFilenameParser.stripStackedStemSuffix(rawVideoStem, includePartSuffix = false)
+                ).takeIf { it.isNotEmpty() && it != stemKey }
+                val matchingNfo = nfoByStem[stemKey]?.let { readDirNfo(it) }
+                    ?: stackedBaseKey?.let(nfoByStem::get)?.let { readDirNfo(it) }
 
                 val subtitles = SmbFilenameParser.matchSidecarSubtitles(
                     videoFileName = video.name,
@@ -217,7 +289,8 @@ internal class SmbIndexer(
                     singleVideoInDir = videos.size == 1,
                 )
 
-                val fileArt = detectFileLocalArt(stemLower, imageByStem)
+                val nfoFileArt = resolveNfoLocalArt(matchingNfo?.nfo, imageByFileName, imageByStem)
+                val fileArt = detectFileLocalArt(stemKey, stackedBaseKey, imageByStem).mergeMissing(nfoFileArt)
 
                 localScannedVideos += ScannedVideo(
                     entry = video,
@@ -229,19 +302,34 @@ internal class SmbIndexer(
                 )
             }
 
+            val folderNamedNfo = folderNamedNfoEntry?.let { entry ->
+                readDirNfo(entry)?.takeIf { it.nfo.kind != NfoKind.TVSHOW && it.nfo.kind != NfoKind.EPISODE }
+            }
             val singleFallbackNfo = singleFallbackNfoEntry?.let { entry ->
                 readDirNfo(entry)?.takeIf { it.nfo.kind != NfoKind.TVSHOW && it.nfo.kind != NfoKind.EPISODE }
             }
 
+            val showNfoLocalArt = resolveNfoLocalArt(showNfo?.nfo, imageByFileName, imageByStem)
+            val effectiveDirArt = localDirArt.mergeMissing(showNfoLocalArt)
+            val movieDirNfoLocalArt = resolveNfoLocalArt(movieNfo?.nfo, imageByFileName, imageByStem)
+                .mergeMissing(resolveNfoLocalArt(folderNamedNfo?.nfo, imageByFileName, imageByStem))
+                .mergeMissing(resolveNfoLocalArt(singleFallbackNfo?.nfo, imageByFileName, imageByStem))
+
             synchronized(walkStateLock) {
                 siblingSubs.forEach { auxiliaryFingerprints[it.relativePath] = SmbFileFingerprint(it.sizeBytes, it.lastModifiedEpochMs) }
-                nfoFiles.forEach { auxiliaryFingerprints[it.relativePath] = SmbFileFingerprint(it.sizeBytes, it.lastModifiedEpochMs) }
+                nfoFiles.forEach { nfo ->
+                    if (nfo.relativePath !in failedNfoPaths) {
+                        auxiliaryFingerprints[nfo.relativePath] = SmbFileFingerprint(nfo.sizeBytes, nfo.lastModifiedEpochMs)
+                    }
+                }
                 imageFiles.forEach { auxiliaryFingerprints[it.relativePath] = SmbFileFingerprint(it.sizeBytes, it.lastModifiedEpochMs) }
                 subDirSubtitles.forEach { auxiliaryFingerprints[it.relativePath] = SmbFileFingerprint(it.sizeBytes, it.lastModifiedEpochMs) }
-                directoryArtCache[relativeDir] = localDirArt
+                directoryArtCache[relativeDir] = effectiveDirArt
+                if (movieDirNfoLocalArt.hasAny) directoryMovieNfoArtCache[relativeDir] = movieDirNfoLocalArt
                 if (localSeasonPosters.isNotEmpty()) directorySeasonPostersCache[relativeDir] = localSeasonPosters
                 if (showNfo != null) directoryNfoCache["show:$relativeDir"] = showNfo
                 if (movieNfo != null) directoryNfoCache["movie:$relativeDir"] = movieNfo
+                if (folderNamedNfo != null) directoryNfoCache["folder:$relativeDir"] = folderNamedNfo
                 if (singleFallbackNfo != null) directoryNfoCache["single:$relativeDir"] = singleFallbackNfo
                 scannedVideos.addAll(localScannedVideos)
             }
@@ -308,6 +396,7 @@ internal class SmbIndexer(
                         videos = scannedVideos.sortedBy { it.entry.relativePath },
                         directoryNfoCache = directoryNfoCache.toMap(),
                         directoryArtCache = directoryArtCache.toMap(),
+                        directoryMovieNfoArtCache = directoryMovieNfoArtCache.toMap(),
                         directorySeasonPostersCache = directorySeasonPostersCache.toMap(),
                         nfoCache = currentNfoCache.toMap(),
                     )
@@ -316,8 +405,10 @@ internal class SmbIndexer(
                     val built = buildMediaBuckets(
                         scannedVideos = snapshot.videos,
                         library = library,
+                        libraryRoot = libraryRoot,
                         directoryNfoCache = snapshot.directoryNfoCache,
                         directoryArtCache = snapshot.directoryArtCache,
+                        directoryMovieNfoArtCache = snapshot.directoryMovieNfoArtCache,
                         directorySeasonPostersCache = snapshot.directorySeasonPostersCache,
                     )
                     val mergedMovies = LinkedHashMap<String, SmbIndexedMovie>().apply {
@@ -488,10 +579,13 @@ internal class SmbIndexer(
         val scanCompletedNow = nowMs()
         val walkMs = (scanCompletedNow - walkStartedMs).coerceAtLeast(0L)
 
-        // Fast path: if fingerprints, schema version, and metadata policy are identical and previous index is settled
-        // (or TMDB isn't needed/configured), and no cached entry has a stale season-folder-like parsed title, reuse!
+        // Fast path: if fingerprints, schema version, and metadata policy are identical, no unfingerprinted/changed
+        // NFOs had to be recovered and no NFO reads failed, previous index is settled (or TMDB isn't needed/configured),
+        // and no cached entry has a stale season-folder-like parsed title, reuse!
         if (!forceRefresh &&
             !forceRebuildMetadata &&
+            !recoveredUnfingerprintedNfo.get() &&
+            failedNfoPaths.isEmpty() &&
             previous != null &&
             previous.kind == library.kind &&
             previous.metadataSchemaVersion == SMB_METADATA_SCHEMA_VERSION &&
@@ -543,15 +637,20 @@ internal class SmbIndexer(
         val initialBuckets = buildMediaBuckets(
             scannedVideos = scannedVideos,
             library = library,
+            libraryRoot = libraryRoot,
             directoryNfoCache = directoryNfoCache,
             directoryArtCache = directoryArtCache,
+            directoryMovieNfoArtCache = directoryMovieNfoArtCache,
             directorySeasonPostersCache = directorySeasonPostersCache,
+            resolveFallbackPosters = false,
         )
         val movieBuckets = initialBuckets.movies
         val mergedSeriesBuckets = initialBuckets.series
 
+        val claimedFailedMovieIds = HashSet<String>()
+        val movieFallbackPosters = HashMap<String, String>()
         val baseMovies = movieBuckets.values.map { acc ->
-            val prev = if (forceRebuildMetadata) {
+            val rawPrev = if (forceRebuildMetadata) {
                 null
             } else {
                 previousMoviesById[acc.id]
@@ -564,42 +663,68 @@ internal class SmbIndexer(
                                     candidateTitle = candidate.parsedTitle,
                                     candidateIds = candidate.externalIds,
                                     isSeries = false,
+                                    candidateNfoFailed = candidate.nfoPath != null && candidate.nfoPath in failedNfoPaths,
                                 )
                             }
                     }
             }
+            val idsConflictWithPrev = rawPrev != null && externalIdsConflict(acc.externalIds, rawPrev.externalIds)
+            val prev = if (idsConflictWithPrev) null else rawPrev
+            val nfoReadFailed = prev?.nfoPath != null && prev.nfoPath in failedNfoPaths
             val nfoMeta = acc.nfo?.toRichMetadata() ?: SmbRichMetadata()
+            val preserveFailedPrev = nfoReadFailed && !nfoMeta.hasLocalNfo && prev.metadata.hasLocalNfo
+            val effectiveLocalPoster = acc.art.poster ?: if (preserveFailedPrev) prev.localPosterPath else null
+            val effectiveLocalBackdrop = acc.art.backdrop ?: if (preserveFailedPrev) prev.localBackdropPath else null
+            val effectiveLocalLogo = acc.art.logo ?: if (preserveFailedPrev) prev.localLogoPath else null
+            val nfoChangedIdentity = prev != null && !nfoReadFailed && hasNfoIdentityChanged(
+                accIds = acc.externalIds,
+                nfoMeta = nfoMeta,
+                prevIds = prev.externalIds,
+                prevMeta = prev.metadata,
+                prevParsedTitle = prev.parsedTitle,
+                isSeries = false,
+            )
             val metadata = resolveBaseMetadata(
                 nfoMeta = nfoMeta,
                 prevMeta = prev?.metadata,
-                localPosterPath = acc.art.poster,
+                localPosterPath = effectiveLocalPoster,
                 forceRebuildMetadata = forceRebuildMetadata,
                 retryNegativeCache = retryNegativeCache,
                 mode = metadataMode,
                 preferLocalArtwork = preferLocalArtwork,
+                schemaUpgraded = schemaUpgraded,
+                nfoChangedIdentity = nfoChangedIdentity,
+                nfoReadFailed = nfoReadFailed,
             )
-            val ids = if (forceRebuildMetadata || metadataMode == LocalMetadataMode.LOCAL_ONLY) {
+            val ids = if (forceRebuildMetadata || nfoChangedIdentity || (metadataMode == LocalMetadataMode.LOCAL_ONLY && !nfoReadFailed)) {
                 acc.externalIds
             } else {
                 acc.externalIds.mergeMissing(prev?.externalIds ?: SmbExternalIds())
             }
+            val effectiveMovieId = if (preserveFailedPrev && claimedFailedMovieIds.add(prev.id)) prev.id else acc.id
+            val fallbackPoster = acc.art.fallbackPoster
+            if (effectiveLocalPoster == null && fallbackPoster != null) {
+                movieFallbackPosters[effectiveMovieId] = fallbackPoster
+            }
             SmbIndexedMovie(
-                id = acc.id,
+                id = effectiveMovieId,
                 libraryId = library.id,
-                parsedTitle = acc.parsedTitle,
-                parsedYear = acc.parsedYear,
+                parsedTitle = if (preserveFailedPrev) prev.parsedTitle else acc.parsedTitle,
+                parsedYear = if (preserveFailedPrev) prev.parsedYear else acc.parsedYear,
                 externalIds = ids,
                 metadata = metadata,
                 files = acc.files.sortedWith(MEDIA_FILE_ORDER),
-                localPosterPath = acc.art.poster,
-                localBackdropPath = acc.art.backdrop,
-                localLogoPath = acc.art.logo,
-                nfoPath = acc.nfoPath,
+                localPosterPath = effectiveLocalPoster,
+                localBackdropPath = effectiveLocalBackdrop,
+                localLogoPath = effectiveLocalLogo,
+                nfoPath = acc.nfoPath ?: if (nfoReadFailed) prev.nfoPath else null,
             )
         }
 
+        val claimedFailedSeriesIds = HashSet<String>()
+        val seriesFallbackPosters = HashMap<String, String>()
         val baseSeries = mergedSeriesBuckets.map { acc ->
-            val prev = if (forceRebuildMetadata) {
+            val rawPrev = if (forceRebuildMetadata) {
                 null
             } else {
                 previousSeriesById[acc.id]
@@ -613,36 +738,61 @@ internal class SmbIndexer(
                                         candidateTitle = candidate.parsedTitle,
                                         candidateIds = candidate.externalIds,
                                         isSeries = true,
+                                        candidateNfoFailed = candidate.nfoPath != null && candidate.nfoPath in failedNfoPaths,
                                     )
                                 }
                         }
                     }
             }
+            val idsConflictWithPrev = rawPrev != null && externalIdsConflict(acc.externalIds, rawPrev.externalIds)
+            val prev = if (idsConflictWithPrev) null else rawPrev
             val prevEpisodes = prev?.episodes.orEmpty().associateBy { it.season to it.episode }
+            val nfoReadFailed = prev?.nfoPath != null && prev.nfoPath in failedNfoPaths
             val nfoMeta = acc.nfo?.toRichMetadata() ?: SmbRichMetadata()
+            val preserveFailedPrev = nfoReadFailed && !nfoMeta.hasLocalNfo && prev.metadata.hasLocalNfo
+            val effectiveLocalPoster = acc.art.poster ?: if (preserveFailedPrev) prev.localPosterPath else null
+            val effectiveLocalBackdrop = acc.art.backdrop ?: if (preserveFailedPrev) prev.localBackdropPath else null
+            val effectiveLocalLogo = acc.art.logo ?: if (preserveFailedPrev) prev.localLogoPath else null
+            val effectiveSeriesId = if (preserveFailedPrev && claimedFailedSeriesIds.add(prev.id)) prev.id else acc.id
+            val fallbackPoster = acc.art.fallbackPoster
+            if (effectiveLocalPoster == null && fallbackPoster != null) {
+                seriesFallbackPosters[effectiveSeriesId] = fallbackPoster
+            }
+            val nfoChangedIdentity = prev != null && !nfoReadFailed && hasNfoIdentityChanged(
+                accIds = acc.externalIds,
+                nfoMeta = nfoMeta,
+                prevIds = prev.externalIds,
+                prevMeta = prev.metadata,
+                prevParsedTitle = prev.parsedTitle,
+                isSeries = true,
+            )
             val metadata = resolveBaseMetadata(
                 nfoMeta = nfoMeta,
                 prevMeta = prev?.metadata,
-                localPosterPath = acc.art.poster,
+                localPosterPath = effectiveLocalPoster,
                 forceRebuildMetadata = forceRebuildMetadata,
                 retryNegativeCache = retryNegativeCache,
                 mode = metadataMode,
                 preferLocalArtwork = preferLocalArtwork,
+                schemaUpgraded = schemaUpgraded,
+                nfoChangedIdentity = nfoChangedIdentity,
+                nfoReadFailed = nfoReadFailed,
             )
-            val ids = if (forceRebuildMetadata || metadataMode == LocalMetadataMode.LOCAL_ONLY) {
+            val ids = if (forceRebuildMetadata || nfoChangedIdentity || (metadataMode == LocalMetadataMode.LOCAL_ONLY && !nfoReadFailed)) {
                 acc.externalIds
             } else {
                 acc.externalIds.mergeMissing(prev?.externalIds ?: SmbExternalIds())
             }
-            val seasonEnrichmentValid = !forceRebuildMetadata && metadataMode != LocalMetadataMode.LOCAL_ONLY && !modeChanged
+            val seasonEnrichmentValid = !forceRebuildMetadata && !nfoChangedIdentity && metadataMode != LocalMetadataMode.LOCAL_ONLY && !modeChanged
             val seasonsWithLostNfo = mutableSetOf<Int>()
             val episodes = acc.episodes.values
                 .sortedWith(compareBy<EpisodeAccumulator> { it.season }.thenBy { it.episode })
                 .map { ep ->
                     val prevEp = prevEpisodes[ep.season to ep.episode]
+                    val epNfoReadFailed = prevEp?.nfoPath != null && prevEp.nfoPath in failedNfoPaths
                     val freshEp = SmbIndexedEpisode(
-                        id = "${acc.id}:s${ep.season}e${ep.episode}",
-                        seriesId = acc.id,
+                        id = "${effectiveSeriesId}:s${ep.season}e${ep.episode}",
+                        seriesId = effectiveSeriesId,
                         season = ep.season,
                         episode = ep.episode,
                         endEpisode = ep.endEpisode,
@@ -657,7 +807,7 @@ internal class SmbIndexer(
                         hasLocalNfo = ep.hasLocalNfo,
                         files = ep.files.sortedWith(MEDIA_FILE_ORDER),
                     )
-                    if (prevEp?.hasLocalNfo == true && !freshEp.hasLocalNfo) {
+                    if (prevEp?.hasLocalNfo == true && !freshEp.hasLocalNfo && !epNfoReadFailed) {
                         seasonsWithLostNfo += freshEp.season
                     }
                     mergeEpisodeWithPrevious(
@@ -666,6 +816,7 @@ internal class SmbIndexer(
                         mode = metadataMode,
                         forceRebuild = forceRebuildMetadata,
                         seasonWasTmdbEnriched = seasonEnrichmentValid && freshEp.season in prev?.enrichedSeasons.orEmpty(),
+                        nfoReadFailed = epNfoReadFailed,
                     )
                 }
             val seasonsWithNewEpisodes = acc.episodes.keys
@@ -677,19 +828,19 @@ internal class SmbIndexer(
                 prev?.enrichedSeasons.orEmpty() - seasonsWithNewEpisodes - seasonsWithLostNfo
             }
             SmbIndexedSeries(
-                id = acc.id,
+                id = effectiveSeriesId,
                 libraryId = library.id,
-                parsedTitle = acc.parsedTitle,
-                parsedYear = acc.parsedYear,
+                parsedTitle = if (preserveFailedPrev) prev.parsedTitle else acc.parsedTitle,
+                parsedYear = if (preserveFailedPrev) prev.parsedYear else acc.parsedYear,
                 externalIds = ids,
                 metadata = metadata,
                 episodes = episodes,
                 enrichedSeasons = enrichedSeasons,
-                localPosterPath = acc.art.poster,
-                localBackdropPath = acc.art.backdrop,
-                localLogoPath = acc.art.logo,
-                localSeasonPosterPaths = acc.seasonPosters.toMap(),
-                nfoPath = acc.nfoPath,
+                localPosterPath = effectiveLocalPoster,
+                localBackdropPath = effectiveLocalBackdrop,
+                localLogoPath = effectiveLocalLogo,
+                localSeasonPosterPaths = if (preserveFailedPrev) prev.localSeasonPosterPaths + acc.seasonPosters else acc.seasonPosters.toMap(),
+                nfoPath = acc.nfoPath ?: if (nfoReadFailed) prev.nfoPath else null,
             )
         }
 
@@ -699,8 +850,10 @@ internal class SmbIndexer(
         seenVideoPaths.clear()
         directoryNfoCache.clear()
         directoryArtCache.clear()
+        directoryMovieNfoArtCache.clear()
         directorySeasonPostersCache.clear()
         auxiliaryFingerprints.clear()
+        failedNfoPaths.clear()
         previousMoviesById.clear()
         previousMovieByPath.clear()
         previousSeriesById.clear()
@@ -731,14 +884,36 @@ internal class SmbIndexer(
         val totalToEnrich = tasks.size
         val enrichedDone = AtomicInteger(0)
 
+        fun applyFallbackMoviePosters(movies: List<SmbIndexedMovie>): List<SmbIndexedMovie> =
+            if (movieFallbackPosters.isEmpty()) movies
+            else movies.map { movie ->
+                if (movie.localPosterPath == null && movie.metadata.posterUrl.isNullOrBlank()) {
+                    val fallback = movieFallbackPosters[movie.id]
+                    if (fallback != null) movie.copy(localPosterPath = fallback) else movie
+                } else {
+                    movie
+                }
+            }
+
+        fun applyFallbackSeriesPosters(series: List<SmbIndexedSeries>): List<SmbIndexedSeries> =
+            if (seriesFallbackPosters.isEmpty()) series
+            else series.map { show ->
+                if (show.localPosterPath == null && show.metadata.posterUrl.isNullOrBlank()) {
+                    val fallback = seriesFallbackPosters[show.id]
+                    if (fallback != null) show.copy(localPosterPath = fallback) else show
+                } else {
+                    show
+                }
+            }
+
         if (totalToEnrich > 0) {
             val scannedSnapshot = if (onScanComplete != null || onPartialSave != null) {
                 SmbIndexedLibrary(
                     libraryId = library.id,
                     name = library.name,
                     kind = library.kind,
-                    movies = mergeEnrichedMovies(baseMovies, preferLocal = preferLocalOnMerge).sortedBy { it.displayTitle.lowercase() },
-                    series = mergeEnrichedSeries(baseSeries, preferLocal = preferLocalOnMerge).sortedBy { it.displayTitle.lowercase() },
+                    movies = applyFallbackMoviePosters(mergeEnrichedMovies(baseMovies, preferLocal = preferLocalOnMerge)).sortedBy { it.displayTitle.lowercase() },
+                    series = applyFallbackSeriesPosters(mergeEnrichedSeries(baseSeries, preferLocal = preferLocalOnMerge)).sortedBy { it.displayTitle.lowercase() },
                     fileFingerprints = currentFingerprints,
                     nfoCache = currentNfoCache,
                     indexedAtEpochMs = nowMs(),
@@ -784,8 +959,8 @@ internal class SmbIndexer(
                     libraryId = library.id,
                     name = library.name,
                     kind = library.kind,
-                    movies = mergeEnrichedMovies(moviesSnap, preferLocal = preferLocalOnMerge).sortedBy { it.displayTitle.lowercase() },
-                    series = mergeEnrichedSeries(seriesSnap, preferLocal = preferLocalOnMerge).sortedBy { it.displayTitle.lowercase() },
+                    movies = applyFallbackMoviePosters(mergeEnrichedMovies(moviesSnap, preferLocal = preferLocalOnMerge)).sortedBy { it.displayTitle.lowercase() },
+                    series = applyFallbackSeriesPosters(mergeEnrichedSeries(seriesSnap, preferLocal = preferLocalOnMerge)).sortedBy { it.displayTitle.lowercase() },
                     fileFingerprints = currentFingerprints,
                     nfoCache = currentNfoCache,
                     indexedAtEpochMs = nowMs(),
@@ -805,12 +980,19 @@ internal class SmbIndexer(
                                 val task = tasks[taskIdx]
                                 if (task.isMovie) {
                                     val movie = baseMovies[task.index]
+                                    val movieAltTitles = listOfNotNull(
+                                        movie.parsedTitle.takeIf {
+                                            it.isNotBlank() && !it.equals(movie.displayTitle, ignoreCase = true)
+                                        },
+                                    )
                                     val attempt = enricher.enrichMovieAttempt(
-                                        title = movie.parsedTitle,
-                                        year = movie.parsedYear,
+                                        title = movie.displayTitle,
+                                        year = movie.displayYear,
                                         existingIds = movie.externalIds,
                                         existingMetadata = movie.metadata,
                                         preferExisting = preferExistingForTmdb,
+                                        originalTitle = movie.metadata.originalTitle,
+                                        alternateTitles = movieAltTitles,
                                     )
                                     val updated = when (attempt) {
                                         is SmbEnrichAttempt.Enriched -> movie.copy(
@@ -825,12 +1007,19 @@ internal class SmbIndexer(
                                     synchronized(resultLock) { enrichedMovies[task.index] = updated }
                                 } else {
                                     val series = baseSeries[task.index]
+                                    val seriesAltTitles = listOfNotNull(
+                                        series.parsedTitle.takeIf {
+                                            it.isNotBlank() && !it.equals(series.displayTitle, ignoreCase = true)
+                                        },
+                                    )
                                     val attempt = enricher.enrichSeriesAttempt(
-                                        title = series.parsedTitle,
-                                        year = series.parsedYear,
+                                        title = series.displayTitle,
+                                        year = series.displayYear,
                                         existingIds = series.externalIds,
                                         existingMetadata = series.metadata,
                                         preferExisting = preferExistingForTmdb,
+                                        originalTitle = series.metadata.originalTitle,
+                                        alternateTitles = seriesAltTitles,
                                     )
                                     val updated = when (attempt) {
                                         is SmbEnrichAttempt.Enriched -> series.copy(
@@ -879,11 +1068,11 @@ internal class SmbIndexer(
                 }
                 throw cancelled
             }
-            finalMovies = mergeEnrichedMovies(enrichedMovies, preferLocal = preferLocalOnMerge)
-            finalSeries = mergeEnrichedSeries(enrichedSeries, preferLocal = preferLocalOnMerge)
+            finalMovies = applyFallbackMoviePosters(mergeEnrichedMovies(enrichedMovies, preferLocal = preferLocalOnMerge))
+            finalSeries = applyFallbackSeriesPosters(mergeEnrichedSeries(enrichedSeries, preferLocal = preferLocalOnMerge))
         } else {
-            finalMovies = mergeEnrichedMovies(baseMovies, preferLocal = preferLocalOnMerge)
-            finalSeries = mergeEnrichedSeries(baseSeries, preferLocal = preferLocalOnMerge)
+            finalMovies = applyFallbackMoviePosters(mergeEnrichedMovies(baseMovies, preferLocal = preferLocalOnMerge))
+            finalSeries = applyFallbackSeriesPosters(mergeEnrichedSeries(baseSeries, preferLocal = preferLocalOnMerge))
         }
         val finishedAtMs = nowMs()
         val enrichMs = if (tasks.isNotEmpty()) (finishedAtMs - enrichNow).coerceAtLeast(0L) else 0L
@@ -916,11 +1105,33 @@ internal class SmbIndexer(
         retryNegativeCache: Boolean,
         mode: LocalMetadataMode,
         preferLocalArtwork: Boolean,
+        schemaUpgraded: Boolean = false,
+        nfoChangedIdentity: Boolean = false,
+        nfoReadFailed: Boolean = false,
     ): SmbRichMetadata {
-        if (forceRebuildMetadata || mode == LocalMetadataMode.LOCAL_ONLY) {
+        if (forceRebuildMetadata) {
             return nfoMeta
         }
-        if (prevMeta == null) return nfoMeta
+        // If an existing .nfo is still on disk but failed transiently to read over SMB during this scan,
+        // preserve the previously parsed local metadata instead of wiping it as if the file were deleted.
+        if (nfoReadFailed && !nfoMeta.hasLocalNfo && prevMeta != null && prevMeta.hasLocalNfo) {
+            return prevMeta
+        }
+        if (mode == LocalMetadataMode.LOCAL_ONLY) {
+            return nfoMeta
+        }
+        if (prevMeta == null || nfoChangedIdentity) return nfoMeta
+
+        val sanitizedPrev = if (schemaUpgraded) {
+            prevMeta.copy(
+                posterUrl = prevMeta.posterUrl?.takeUnless(SmbNfoParser::isDeadLegacyArtUrl),
+                backdropUrl = prevMeta.backdropUrl?.takeUnless(SmbNfoParser::isDeadLegacyArtUrl),
+                logoUrl = prevMeta.logoUrl?.takeUnless(SmbNfoParser::isDeadLegacyArtUrl),
+            )
+        } else {
+            prevMeta
+        }
+        val clearNegativeCache = retryNegativeCache || schemaUpgraded || nfoChangedIdentity
 
         return when (mode) {
             LocalMetadataMode.LOCAL_FIRST -> {
@@ -929,19 +1140,19 @@ internal class SmbIndexer(
                 ) {
                     // Complete local NFO + cover: never retain stale TMDB data from an earlier scan.
                     nfoMeta
-                } else if (!prevMeta.tmdbEnriched) {
+                } else if (!sanitizedPrev.tmdbEnriched) {
                     // Previous entry had no TMDB data — never carry deleted/edited NFO fields from prevMeta.
-                    if (retryNegativeCache) nfoMeta else nfoMeta.copy(tmdbLastAttemptEpochMs = prevMeta.tmdbLastAttemptEpochMs)
-                } else if (prevMeta.hasLocalNfo && !nfoMeta.hasLocalNfo) {
+                    if (clearNegativeCache) nfoMeta else nfoMeta.copy(tmdbLastAttemptEpochMs = sanitizedPrev.tmdbLastAttemptEpochMs)
+                } else if (sanitizedPrev.hasLocalNfo && !nfoMeta.hasLocalNfo) {
                     // Local NFO was deleted from an earlier LOCAL_TMDB item: drop stale NFO fields baked into prevMeta
                     // so TMDB fallback can re-enrich cleanly instead of resurrecting deleted NFO text.
                     nfoMeta
                 } else {
-                    val merged = nfoMeta.mergeMissingMetadata(prevMeta, preferLocal = true).copy(
+                    val merged = nfoMeta.mergeMissingMetadata(sanitizedPrev, preferLocal = true).copy(
                         hasLocalNfo = nfoMeta.hasLocalNfo,
                         metadataSource = if (nfoMeta.hasLocalNfo) SmbMetadataSource.LOCAL_TMDB else SmbMetadataSource.TMDB,
                     )
-                    if (retryNegativeCache) {
+                    if (clearNegativeCache) {
                         if (!hasSufficientLocalOrNfoPoster(merged, localPosterPath, preferLocalArtwork)) {
                             merged.copy(tmdbEnriched = false, tmdbLastAttemptEpochMs = null)
                         } else {
@@ -954,11 +1165,11 @@ internal class SmbIndexer(
             }
             LocalMetadataMode.LOCAL_ONLY -> nfoMeta
             LocalMetadataMode.TMDB_FIRST -> {
-                if (prevMeta.tmdbEnriched && prevMeta.metadataSource != SmbMetadataSource.LOCAL_TMDB) {
-                    val base = if (retryNegativeCache && !hasSufficientLocalOrNfoPoster(prevMeta, localPosterPath, preferLocalArtwork)) {
-                        prevMeta.copy(tmdbEnriched = false, tmdbLastAttemptEpochMs = null)
+                if (sanitizedPrev.tmdbEnriched && sanitizedPrev.metadataSource != SmbMetadataSource.LOCAL_TMDB) {
+                    val base = if (clearNegativeCache && !hasSufficientLocalOrNfoPoster(sanitizedPrev, localPosterPath, preferLocalArtwork)) {
+                        sanitizedPrev.copy(tmdbEnriched = false, tmdbLastAttemptEpochMs = null)
                     } else {
-                        prevMeta
+                        sanitizedPrev
                     }
                     base.mergeMissingMetadata(nfoMeta, preferLocal = false).copy(
                         hasLocalNfo = nfoMeta.hasLocalNfo,
@@ -969,10 +1180,10 @@ internal class SmbIndexer(
                         },
                     )
                 } else {
-                    if (retryNegativeCache || prevMeta.metadataSource == SmbMetadataSource.LOCAL_TMDB) {
+                    if (clearNegativeCache || sanitizedPrev.metadataSource == SmbMetadataSource.LOCAL_TMDB) {
                         nfoMeta
                     } else {
-                        nfoMeta.copy(tmdbLastAttemptEpochMs = prevMeta.tmdbLastAttemptEpochMs)
+                        nfoMeta.copy(tmdbLastAttemptEpochMs = sanitizedPrev.tmdbLastAttemptEpochMs)
                     }
                 }
             }
@@ -985,8 +1196,25 @@ internal class SmbIndexer(
         mode: LocalMetadataMode,
         forceRebuild: Boolean,
         seasonWasTmdbEnriched: Boolean,
+        nfoReadFailed: Boolean = false,
     ): SmbIndexedEpisode {
-        if (forceRebuild || previous == null || mode == LocalMetadataMode.LOCAL_ONLY || !seasonWasTmdbEnriched) {
+        if (forceRebuild || previous == null) {
+            return fresh
+        }
+        if (nfoReadFailed && !fresh.hasLocalNfo && previous.hasLocalNfo) {
+            return fresh.copy(
+                title = previous.title?.takeIf { it.isNotBlank() } ?: fresh.title,
+                overview = previous.overview?.takeIf { it.isNotBlank() } ?: fresh.overview,
+                airDate = previous.airDate?.takeIf { it.isNotBlank() } ?: fresh.airDate,
+                thumbnailUrl = previous.thumbnailUrl?.takeIf { it.isNotBlank() } ?: fresh.thumbnailUrl,
+                localThumbnailPath = fresh.localThumbnailPath ?: previous.localThumbnailPath,
+                runtimeMinutes = previous.runtimeMinutes ?: fresh.runtimeMinutes,
+                rating = previous.rating ?: fresh.rating,
+                nfoPath = previous.nfoPath,
+                hasLocalNfo = true,
+            )
+        }
+        if (mode == LocalMetadataMode.LOCAL_ONLY || !seasonWasTmdbEnriched) {
             return fresh
         }
         if (previous.hasLocalNfo && !fresh.hasLocalNfo) {
@@ -1074,60 +1302,130 @@ internal class SmbIndexer(
         }
     }
 
-    internal fun detectDirectoryLocalArt(dirName: String, imageFiles: List<SmbFileEntry>): LocalArt {
+    internal fun detectDirectoryLocalArt(
+        dirName: String,
+        imageFiles: List<SmbFileEntry>,
+        includeBannerAsPoster: Boolean = true,
+    ): LocalArt {
         if (imageFiles.isEmpty()) return LocalArt()
-        val dirStemLower = dirName.trim().lowercase().takeIf { it.isNotEmpty() }
+        val dirStemKey = dirName.trim().takeIf { it.isNotEmpty() }?.let(SmbFilenameParser::normalizeLookupKey)
+        val dirTitleKey = SmbFilenameParser.parseTitleAndYear(dirName).first
+            .trim()
+            .takeIf { it.isNotEmpty() }
+            ?.let(SmbFilenameParser::normalizeLookupKey)
+            ?.takeIf { it != dirStemKey }
+        val dirStems = listOfNotNull(dirStemKey, dirTitleKey)
+
         val posterCandidates = buildList {
             add("poster")
+            add("movie-poster")
+            add("tvshow-poster")
+            add("season-all-poster")
             add("cover")
             add("folder")
             add("movie")
             add("show")
-            if (dirStemLower != null) {
-                add("$dirStemLower-poster")
-                add(dirStemLower)
+            add("tvshow")
+            add("season-all")
+            add("keyart")
+            add("locandina")
+            add("copertina")
+            add("front")
+            add("default")
+            add("thumb")
+            for (stem in dirStems) {
+                add("$stem-poster")
+                add("$stem-keyart")
+                add("$stem-cover")
+                add("$stem-locandina")
+                add("$stem-copertina")
+                add(stem)
             }
         }
         val backdropCandidates = buildList {
             add("fanart")
+            add("movie-fanart")
+            add("tvshow-fanart")
             add("backdrop")
             add("background")
             add("landscape")
-            if (dirStemLower != null) {
-                add("$dirStemLower-fanart")
-                add("$dirStemLower-backdrop")
-                add("$dirStemLower-background")
-                add("$dirStemLower-landscape")
+            add("movie-landscape")
+            add("tvshow-landscape")
+            for (stem in dirStems) {
+                add("$stem-fanart")
+                add("$stem-backdrop")
+                add("$stem-background")
+                add("$stem-landscape")
             }
         }
         val logoCandidates = buildList {
             add("clearlogo")
+            add("movie-clearlogo")
+            add("tvshow-clearlogo")
             add("logo")
-            if (dirStemLower != null) {
-                add("$dirStemLower-clearlogo")
-                add("$dirStemLower-logo")
+            add("movie-logo")
+            add("tvshow-logo")
+            for (stem in dirStems) {
+                add("$stem-clearlogo")
+                add("$stem-logo")
             }
         }
 
         val sorted = imageFiles.sortedWith(IMAGE_FILE_PRIORITY_ORDER)
         val byStem = HashMap<String, SmbFileEntry>(sorted.size).apply {
             for (img in sorted) {
-                val stem = img.name.substringBeforeLast('.').lowercase()
+                val stem = SmbFilenameParser.normalizeLookupKey(img.name.substringBeforeLast('.'))
                 if (stem !in this) this[stem] = img
             }
         }
 
-        val poster = posterCandidates.firstNotNullOfOrNull { byStem[it]?.relativePath }
+        val allowUniqueSuffixedArt = dirName.isNotBlank() && !SmbFilenameParser.isGenericLibraryDir(dirName)
+        fun uniqueSuffixedArt(
+            suffixes: List<String>,
+            excludeSeasonPosters: Boolean = false,
+        ): String? {
+            if (!allowUniqueSuffixedArt) return null
+            val matches = mutableListOf<Triple<Int, String, String>>()
+            for (img in sorted) {
+                val stem = SmbFilenameParser.normalizeLookupKey(img.name.substringBeforeLast('.')).trim()
+                if (excludeSeasonPosters && parseSeasonPosterStem(stem) != null) continue
+                val suffixIndex = suffixes.indexOfFirst { suffix ->
+                    stem.length > suffix.length && stem.endsWith(suffix)
+                }
+                if (suffixIndex < 0) continue
+                val baseStem = stem.substring(0, stem.length - suffixes[suffixIndex].length).trim()
+                if (baseStem.isEmpty()) continue
+                matches += Triple(suffixIndex, baseStem, img.relativePath)
+            }
+            if (matches.isEmpty()) return null
+            val distinctBases = matches.mapTo(HashSet()) { it.second }
+            if (distinctBases.size != 1) return null
+            return matches.minByOrNull { it.first }?.third
+        }
+
+        val primaryPoster = posterCandidates.firstNotNullOfOrNull { byStem[it]?.relativePath }
+            ?: uniqueSuffixedArt(
+                suffixes = listOf("-poster", "-keyart", "-cover", "-locandina", "-copertina"),
+                excludeSeasonPosters = true,
+            )
+        val bannerPoster = byStem["banner"]?.relativePath
         val backdrop = backdropCandidates.firstNotNullOfOrNull { byStem[it]?.relativePath }
+            ?: uniqueSuffixedArt(listOf("-fanart", "-backdrop", "-background", "-landscape"))
         val logo = logoCandidates.firstNotNullOfOrNull { byStem[it]?.relativePath }
-        return LocalArt(poster = poster, backdrop = backdrop, logo = logo)
+            ?: uniqueSuffixedArt(listOf("-clearlogo", "-logo"))
+        return LocalArt(
+            poster = if (includeBannerAsPoster) primaryPoster ?: bannerPoster else primaryPoster,
+            backdrop = backdrop,
+            logo = logo,
+            fallbackPoster = bannerPoster,
+        )
     }
 
     internal fun detectDirectorySeasonPosters(imageFiles: List<SmbFileEntry>): Map<Int, String> {
         if (imageFiles.isEmpty()) return emptyMap()
         val bestBySeason = linkedMapOf<Int, Pair<Int, String>>()
         for (file in imageFiles.sortedWith(IMAGE_FILE_PRIORITY_ORDER)) {
-            val stem = file.name.substringBeforeLast('.').lowercase().trim()
+            val stem = SmbFilenameParser.normalizeLookupKey(file.name.substringBeforeLast('.')).trim()
             val match = parseSeasonPosterStem(stem) ?: continue
             val (seasonNum, priority) = match
             val existing = bestBySeason[seasonNum]
@@ -1148,27 +1446,89 @@ internal class SmbIndexer(
         return seasonNum to (if (hasPosterSuffix) 0 else 1)
     }
 
-    private fun detectFileLocalArt(videoStemLower: String, imageByStem: Map<String, SmbFileEntry>): LocalArt {
+    private fun detectFileLocalArt(
+        videoStemKey: String,
+        stackedBaseKey: String?,
+        imageByStem: Map<String, SmbFileEntry>,
+    ): LocalArt {
         if (imageByStem.isEmpty()) return LocalArt()
-        val poster = imageByStem["$videoStemLower-poster"]?.relativePath
-            ?: imageByStem[videoStemLower]?.relativePath
-        val backdrop = imageByStem["$videoStemLower-fanart"]?.relativePath
-            ?: imageByStem["$videoStemLower-backdrop"]?.relativePath
-            ?: imageByStem["$videoStemLower-background"]?.relativePath
-            ?: imageByStem["$videoStemLower-landscape"]?.relativePath
-        val logo = imageByStem["$videoStemLower-clearlogo"]?.relativePath
-            ?: imageByStem["$videoStemLower-logo"]?.relativePath
-        val episodeThumb = imageByStem["$videoStemLower-thumb"]?.relativePath
-            ?: imageByStem[videoStemLower]?.relativePath
-            ?: imageByStem["$videoStemLower-poster"]?.relativePath
-            ?: imageByStem["$videoStemLower-fanart"]?.relativePath
-            ?: imageByStem["$videoStemLower-landscape"]?.relativePath
+        val stems = listOfNotNull(videoStemKey, stackedBaseKey).distinct()
+        val poster = stems.firstNotNullOfOrNull { stem ->
+            imageByStem["$stem-poster"]?.relativePath
+                ?: imageByStem[stem]?.relativePath
+                ?: imageByStem["$stem-keyart"]?.relativePath
+                ?: imageByStem["$stem-cover"]?.relativePath
+                ?: imageByStem["$stem-folder"]?.relativePath
+                ?: imageByStem["$stem-locandina"]?.relativePath
+                ?: imageByStem["$stem-copertina"]?.relativePath
+        }
+        val fallbackPoster = stems.firstNotNullOfOrNull { stem ->
+            imageByStem["$stem-thumb"]?.relativePath
+        }
+        val backdrop = stems.firstNotNullOfOrNull { stem ->
+            imageByStem["$stem-fanart"]?.relativePath
+                ?: imageByStem["$stem-backdrop"]?.relativePath
+                ?: imageByStem["$stem-background"]?.relativePath
+                ?: imageByStem["$stem-landscape"]?.relativePath
+        }
+        val logo = stems.firstNotNullOfOrNull { stem ->
+            imageByStem["$stem-clearlogo"]?.relativePath
+                ?: imageByStem["$stem-logo"]?.relativePath
+        }
+        val episodeThumb = stems.firstNotNullOfOrNull { stem ->
+            imageByStem["$stem-thumb"]?.relativePath
+                ?: imageByStem[stem]?.relativePath
+                ?: imageByStem["$stem-poster"]?.relativePath
+                ?: imageByStem["$stem-fanart"]?.relativePath
+                ?: imageByStem["$stem-landscape"]?.relativePath
+        }
         return LocalArt(
             poster = poster,
             backdrop = backdrop,
             logo = logo,
             episodeThumb = episodeThumb,
+            fallbackPoster = fallbackPoster,
         )
+    }
+
+    private fun resolveNfoLocalArt(
+        nfo: ParsedNfoMetadata?,
+        imageByFileName: Map<String, SmbFileEntry>,
+        imageByStem: Map<String, SmbFileEntry>,
+    ): LocalArt {
+        if (nfo == null || (imageByFileName.isEmpty() && imageByStem.isEmpty())) return LocalArt()
+        fun resolveRef(fileName: String?): String? {
+            val raw = fileName?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            val candidates = if ('%' in raw) {
+                listOf(raw, SmbNfoParser.percentDecodeUtf8(raw)).distinct()
+            } else {
+                listOf(raw)
+            }
+            for (candidate in candidates) {
+                val normalizedName = SmbFilenameParser.normalizeLookupKey(candidate)
+                imageByFileName[normalizedName]?.let { return it.relativePath }
+                val stem = candidate.substringBeforeLast('.', missingDelimiterValue = candidate)
+                val normalizedStem = SmbFilenameParser.normalizeLookupKey(stem)
+                imageByStem[normalizedStem]?.let { return it.relativePath }
+            }
+            return null
+        }
+        val resolvedPoster = resolveRef(nfo.localPosterFile)
+        val resolvedBackdrop = resolveRef(nfo.localBackdropFile)
+        val resolvedLogo = resolveRef(nfo.localLogoFile)
+        return if (nfo.kind == NfoKind.EPISODE) {
+            LocalArt(
+                backdrop = resolvedBackdrop,
+                logo = resolvedLogo,
+                episodeThumb = resolvedPoster,
+            )
+        } else {
+            LocalArt(
+                poster = resolvedPoster,
+                backdrop = resolvedBackdrop,
+                logo = resolvedLogo,
+            )
+        }
     }
 
     internal fun hasStaleSeasonTitledItem(library: SmbIndexedLibrary): Boolean =
@@ -1194,15 +1554,46 @@ internal class SmbIndexer(
             (a.tvdb != null && a.tvdb == b.tvdb) ||
             (!a.imdb.isNullOrBlank() && a.imdb.equals(b.imdb, ignoreCase = true))
 
+    private fun hasNfoIdentityChanged(
+        accIds: SmbExternalIds,
+        nfoMeta: SmbRichMetadata,
+        prevIds: SmbExternalIds,
+        prevMeta: SmbRichMetadata,
+        prevParsedTitle: String,
+        isSeries: Boolean,
+    ): Boolean {
+        if (externalIdsMatch(accIds, prevIds)) return false
+        val addedUnmatchedExternalId =
+            (accIds.tmdb != null && accIds.tmdb != prevIds.tmdb) ||
+                (accIds.tvdb != null && accIds.tvdb != prevIds.tvdb) ||
+                (!accIds.imdb.isNullOrBlank() && !accIds.imdb.equals(prevIds.imdb, ignoreCase = true))
+        if (addedUnmatchedExternalId) return true
+        if (!nfoMeta.hasLocalNfo) return false
+        fun normalizeKey(value: String): String =
+            if (isSeries) SmbFilenameParser.normalizeSeriesTitleKey(value) else SmbFilenameParser.normalizeTitleKey(value)
+        val nfoTitleKeys = listOfNotNull(nfoMeta.title, nfoMeta.originalTitle)
+            .map(::normalizeKey)
+            .filter { it.isNotEmpty() }
+            .toSet()
+        if (nfoTitleKeys.isEmpty()) return false
+        val prevTitleKeys = listOfNotNull(prevMeta.title, prevMeta.originalTitle, prevParsedTitle)
+            .map(::normalizeKey)
+            .filter { it.isNotEmpty() }
+            .toSet()
+        return prevTitleKeys.isNotEmpty() && nfoTitleKeys.none { it in prevTitleKeys }
+    }
+
     private fun canCarryOverByPath(
         accTitle: String,
         accIds: SmbExternalIds,
         candidateTitle: String,
         candidateIds: SmbExternalIds,
         isSeries: Boolean,
+        candidateNfoFailed: Boolean = false,
     ): Boolean {
         if (externalIdsConflict(accIds, candidateIds)) return false
         if (SmbFilenameParser.isSeasonOnlyLabel(candidateTitle)) return false
+        if (candidateNfoFailed) return true
         if (externalIdsMatch(accIds, candidateIds)) return true
         // Allow absorbed merged movies/series (different parsedTitle resolved to the same TMDB ID)
         // to reuse cached TMDB metadata on incremental scans, while rejecting stale season-titled
@@ -1284,6 +1675,7 @@ internal class SmbIndexer(
         val videos: List<ScannedVideo>,
         val directoryNfoCache: Map<String, NfoWithPath>,
         val directoryArtCache: Map<String, LocalArt>,
+        val directoryMovieNfoArtCache: Map<String, LocalArt>,
         val directorySeasonPostersCache: Map<String, Map<Int, String>>,
         val nfoCache: Map<String, ParsedNfoMetadata>,
     )
@@ -1293,41 +1685,291 @@ internal class SmbIndexer(
         val series: List<SeriesAccumulator>,
     )
 
+    private data class ClassifiedVideo(
+        val video: ScannedVideo,
+        val parsed: ParsedSmbMedia,
+        val isEpisode: Boolean,
+        val effectiveMovieDir: String,
+        val ancestorShow: Pair<String, NfoWithPath>?,
+    )
+
+    private fun effectiveMovieDirPath(dirPath: String): String {
+        val last = dirPath.substringAfterLast('/')
+        return if (last.equals("VIDEO_TS", ignoreCase = true)) {
+            if ('/' in dirPath) dirPath.substringBeforeLast('/') else ""
+        } else {
+            dirPath
+        }
+    }
+
+    private fun ancestorDirsToRoot(startDir: String, libraryRoot: String): List<String> {
+        val result = mutableListOf<String>()
+        var current = startDir
+        while (true) {
+            result += current
+            if (current.equals(libraryRoot, ignoreCase = true) || current.isEmpty()) break
+            val next = if ('/' in current) current.substringBeforeLast('/') else ""
+            if (libraryRoot.isNotEmpty() &&
+                !next.equals(libraryRoot, ignoreCase = true) &&
+                !next.startsWith("$libraryRoot/", ignoreCase = true)
+            ) {
+                break
+            }
+            if (next == current) break
+            current = next
+        }
+        return result
+    }
+
+    private fun dirsBetween(topDir: String, bottomDir: String): List<String> {
+        if (topDir.equals(bottomDir, ignoreCase = true)) return listOf(bottomDir)
+        val chain = mutableListOf<String>()
+        var current = bottomDir
+        while (true) {
+            chain += current
+            if (current.equals(topDir, ignoreCase = true) || current.isEmpty()) break
+            val next = if ('/' in current) current.substringBeforeLast('/') else ""
+            if (topDir.isNotEmpty() &&
+                !next.equals(topDir, ignoreCase = true) &&
+                !next.startsWith("$topDir/", ignoreCase = true)
+            ) {
+                break
+            }
+            if (next == current) break
+            current = next
+        }
+        return chain.asReversed()
+    }
+
+    private fun findAncestorShowNfo(
+        startDir: String,
+        libraryRoot: String,
+        directoryNfoCache: Map<String, NfoWithPath>,
+    ): Pair<String, NfoWithPath>? {
+        val matches = ancestorDirsToRoot(startDir, libraryRoot).mapNotNull { dir ->
+            directoryNfoCache["show:$dir"]?.let { dir to it }
+        }
+        if (matches.isEmpty()) return null
+        val best = matches.firstOrNull { (_, entry) -> entry.nfo.hasRichMetadata } ?: matches.first()
+        val mergedIds = matches.fold(best.second.nfo.externalIds) { acc, (_, entry) ->
+            acc.mergeMissing(entry.nfo.externalIds)
+        }
+        return best.first to best.second.copy(nfo = best.second.nfo.copy(externalIds = mergedIds))
+    }
+
+    private fun selectBestMovieNfo(candidates: List<NfoWithPath?>): NfoWithPath? {
+        val valid = candidates
+            .filterNotNull()
+            .filter { it.nfo.kind != NfoKind.TVSHOW && it.nfo.kind != NfoKind.EPISODE }
+        if (valid.isEmpty()) return null
+        val best = valid.firstOrNull { it.nfo.hasRichMetadata } ?: valid.first()
+        val mergedIds = valid.fold(best.nfo.externalIds) { acc, entry ->
+            acc.mergeMissing(entry.nfo.externalIds)
+        }
+        val mergedPosterUrl = best.nfo.posterUrl ?: valid.firstNotNullOfOrNull { it.nfo.posterUrl }
+        val mergedBackdropUrl = best.nfo.backdropUrl ?: valid.firstNotNullOfOrNull { it.nfo.backdropUrl }
+        val mergedLogoUrl = best.nfo.logoUrl ?: valid.firstNotNullOfOrNull { it.nfo.logoUrl }
+        return best.copy(
+            nfo = best.nfo.copy(
+                externalIds = mergedIds,
+                posterUrl = mergedPosterUrl,
+                backdropUrl = mergedBackdropUrl,
+                logoUrl = mergedLogoUrl,
+            )
+        )
+    }
+
+    private fun clampShowDirToLibraryRoot(candidate: String, parentDir: String, libraryRoot: String): String {
+        if (libraryRoot.isEmpty()) return candidate
+        if (candidate.equals(libraryRoot, ignoreCase = true) || candidate.startsWith("$libraryRoot/", ignoreCase = true)) {
+            return candidate
+        }
+        return if (parentDir.startsWith("$libraryRoot/", ignoreCase = true) || parentDir.equals(libraryRoot, ignoreCase = true)) {
+            libraryRoot
+        } else {
+            parentDir
+        }
+    }
+
     private fun buildMediaBuckets(
         scannedVideos: List<ScannedVideo>,
         library: ServerLibrary,
+        libraryRoot: String,
         directoryNfoCache: Map<String, NfoWithPath>,
         directoryArtCache: Map<String, LocalArt>,
+        directoryMovieNfoArtCache: Map<String, LocalArt>,
         directorySeasonPostersCache: Map<String, Map<Int, String>>,
+        resolveFallbackPosters: Boolean = true,
     ): BuiltMediaBuckets {
         val classifiedVideos = scannedVideos.map { video ->
-            val parsed = SmbFilenameParser.parseMediaFile(video.relativeToLibrary, library.kind, library.name)
+            val effectiveMovieDir = effectiveMovieDirPath(video.dirPath)
+            val ancestorShow = findAncestorShowNfo(video.dirPath, libraryRoot, directoryNfoCache)
+            val parsed = SmbFilenameParser.parseMediaFile(
+                relativePath = video.relativeToLibrary,
+                libraryKind = library.kind,
+                libraryName = library.name,
+                hasAncestorTvShowNfo = ancestorShow != null,
+            )
             val fileNfoMeta = video.fileNfo?.nfo
+            val hasExplicitMovieNfo = fileNfoMeta?.kind == NfoKind.MOVIE
+            val hasStrictSxxExx = SmbFilenameParser.hasStrictSxxExxPattern(video.entry.name)
+            val dirMovieNfo = directoryNfoCache["movie:$effectiveMovieDir"]?.takeIf { it.nfo.kind == NfoKind.MOVIE }
+                ?: if (!video.dirPath.equals(effectiveMovieDir, ignoreCase = true)) {
+                    (directoryNfoCache["movie:${video.dirPath}"]
+                        ?: directoryNfoCache["folder:${video.dirPath}"])
+                        ?.takeIf { it.nfo.kind == NfoKind.MOVIE }
+                } else {
+                    null
+                }
+            val hasDirMovieNfoOverride = dirMovieNfo != null && ancestorShow == null && !hasStrictSxxExx
             val nfoEpisode = fileNfoMeta?.takeIf {
-                it.kind == NfoKind.EPISODE && it.season != null && it.episode != null
+                it.kind == NfoKind.EPISODE && it.episode != null
             }
-            val isEpisode = nfoEpisode != null || (parsed.isEpisode && parsed.season != null && parsed.episode != null)
-            Triple(video, parsed, isEpisode)
+            val isEpisode = when {
+                hasExplicitMovieNfo -> false
+                hasDirMovieNfoOverride -> false
+                nfoEpisode != null -> true
+                else -> parsed.isEpisode && parsed.season != null && parsed.episode != null
+            }
+            val effectiveParsed = if (!isEpisode && parsed.isEpisode) {
+                val stem = video.entry.name.substringBeforeLast('.')
+                val fromFile = SmbFilenameParser.parseTitleAndYear(stem)
+                val dirLabel = effectiveMovieDir.substringAfterLast('/')
+                    .takeUnless { it.isBlank() || SmbFilenameParser.isGenericLibraryDir(it) }
+                val fromDir = dirLabel?.let(SmbFilenameParser::parseTitleAndYear)
+                val bestTitle = fromFile.first.ifBlank { fromDir?.first.orEmpty() }
+                val bestYear = fromFile.second ?: fromDir?.second ?: parsed.year
+                parsed.copy(
+                    isEpisode = false,
+                    title = bestTitle,
+                    year = bestYear,
+                    season = null,
+                    episode = null,
+                    endEpisode = null,
+                )
+            } else {
+                parsed
+            }
+            ClassifiedVideo(
+                video = video,
+                parsed = effectiveParsed,
+                isEpisode = isEpisode,
+                effectiveMovieDir = effectiveMovieDir,
+                ancestorShow = ancestorShow,
+            )
         }
-        // A directory is a dedicated single-movie folder if it contains NO episodes and all movie videos in it belong
-        // to the same movie title (e.g., 1 video or multi-version copies of the same film).
+        // A directory is a dedicated single-movie folder if it contains NO episodes and all main movie videos
+        // in it belong to the same movie (including stacked CD1/CD2/Part1/Part2, multi-edition cuts, DVD VIDEO_TS,
+        // or sibling extra/bonus clips alongside a main feature).
         // Flat multi-movie folders or mixed show+video folders must NOT share movie.nfo or folder.jpg.
         val dirsWithEpisodes = classifiedVideos
-            .filter { (_, _, isEpisode) -> isEpisode }
-            .mapTo(HashSet()) { (video, _, _) -> video.dirPath }
-        val dedicatedMovieDirs = classifiedVideos
-            .filter { (video, _, isEpisode) -> !isEpisode && video.dirPath !in dirsWithEpisodes }
-            .groupBy { (video, _, _) -> video.dirPath }
-            .filterValues { entries ->
-                entries.map { (_, p, _) -> SmbFilenameParser.normalizeTitleKey(p.title) }.distinct().size == 1
+            .filter { it.isEpisode }
+            .flatMapTo(HashSet()) { listOf(it.video.dirPath, it.effectiveMovieDir) }
+
+        val movieEntriesByEffectiveDir = classifiedVideos
+            .filter { !it.isEpisode && it.video.dirPath !in dirsWithEpisodes && it.effectiveMovieDir !in dirsWithEpisodes }
+            .groupBy { it.effectiveMovieDir }
+
+        val dedicatedMovieDirs = HashSet<String>()
+        val partStackedMovieDirs = HashSet<String>()
+        val siblingExtraPaths = HashSet<String>()
+        for ((dirPath, entries) in movieEntriesByEffectiveDir) {
+            val dirLabel = dirPath.substringAfterLast('/')
+            val dirTitleKey = dirLabel
+                .takeIf { it.isNotBlank() && !SmbFilenameParser.isGenericLibraryDir(it) }
+                ?.let { SmbFilenameParser.normalizeTitleKey(SmbFilenameParser.parseTitleAndYear(it).first) }
+                ?.takeIf { it.isNotEmpty() }
+            val fileParsedByEntry = entries.associateWith { entry ->
+                SmbFilenameParser.parseTitleAndYear(entry.video.entry.name.substringBeforeLast('.'))
             }
-            .keys
+            val initialMainEntries = entries.filterNot { entry ->
+                val fileTitleKey = fileParsedByEntry[entry]?.first
+                    ?.let(SmbFilenameParser::normalizeTitleKey)
+                    ?.takeIf { it.isNotEmpty() }
+                val matchesDirTitle = dirTitleKey != null && fileTitleKey == dirTitleKey
+                !matchesDirTitle &&
+                    SmbFilenameParser.isLikelyExtraOrBonusFile(entry.video.entry.name) &&
+                    entry.video.fileNfo?.nfo?.kind != NfoKind.MOVIE
+            }
+            val mainYears = initialMainEntries.mapNotNull { it.parsed.year }.distinct()
+            val candidateExtras = entries.filter { entry ->
+                if (entry in initialMainEntries) return@filter false
+                val explicitFileYear = fileParsedByEntry[entry]?.second
+                // Never treat a movie with its own conflicting or standalone release year (e.g.
+                // "Intervista (1987).mkv" next to "La Dolce Vita (1960).mkv") as a bonus clip.
+                if (explicitFileYear != null && (mainYears.isEmpty() || explicitFileYear !in mainYears)) {
+                    return@filter false
+                }
+                true
+            }
+            val nonExtraEntries = entries.filterNot { it in candidateExtras }
+            val hasMainMovie = nonExtraEntries.isNotEmpty()
+            val mainEntries = if (hasMainMovie) nonExtraEntries else entries
+            val distinctYears = mainEntries.mapNotNull { it.parsed.year }.distinct()
+            if (distinctYears.size > 1) continue
+
+            // Distinct per-file movie NFOs (conflicting external IDs or distinct titles) prove a folder holds multiple movies.
+            val fileNfos = mainEntries.mapNotNull { it.video.fileNfo?.nfo?.takeIf { nfo -> nfo.kind == NfoKind.MOVIE } }
+            val hasConflictingFileNfoIds = fileNfos.indices.any { i ->
+                (i + 1 until fileNfos.size).any { j ->
+                    externalIdsConflict(fileNfos[i].externalIds, fileNfos[j].externalIds)
+                }
+            }
+            if (hasConflictingFileNfoIds) continue
+            val distinctFileNfoTitles = fileNfos
+                .mapNotNull { it.title?.takeIf(String::isNotBlank)?.let(SmbFilenameParser::normalizeTitleKey)?.takeIf(String::isNotEmpty) }
+                .distinct()
+            if (distinctFileNfoTitles.size > 1) continue
+
+            val unambiguousKeys = mainEntries.map { entry ->
+                val stripped = SmbFilenameParser.stripEditionSuffixFromTitle(
+                    SmbFilenameParser.stripStackedStemSuffix(entry.parsed.title, includePartSuffix = false)
+                )
+                SmbFilenameParser.normalizeTitleKey(stripped)
+            }.distinct()
+
+            var isDedicated = unambiguousKeys.size == 1 && unambiguousKeys.single().isNotEmpty()
+            var isPartStacked = false
+            if (!isDedicated && mainEntries.size >= 2) {
+                val allHavePartSuffix = mainEntries.all { entry ->
+                    SmbFilenameParser.hasPartStackSuffix(entry.parsed.title) ||
+                        SmbFilenameParser.hasPartStackSuffix(entry.video.entry.name.substringBeforeLast('.'))
+                }
+                val canCollapseParts = allHavePartSuffix && (
+                    directoryNfoCache["movie:$dirPath"] != null ||
+                        (dirLabel.isNotEmpty() && !SmbFilenameParser.isGenericLibraryDir(dirLabel))
+                    )
+                if (canCollapseParts) {
+                    val partStrippedKeys = mainEntries.map { entry ->
+                        val stripped = SmbFilenameParser.stripEditionSuffixFromTitle(
+                            SmbFilenameParser.stripStackedStemSuffix(entry.parsed.title, includePartSuffix = true)
+                        )
+                        SmbFilenameParser.normalizeTitleKey(stripped)
+                    }.distinct()
+                    if (partStrippedKeys.size == 1 && partStrippedKeys.single().isNotEmpty()) {
+                        isDedicated = true
+                        isPartStacked = true
+                    }
+                }
+            }
+            if (isDedicated) {
+                dedicatedMovieDirs += dirPath
+                if (isPartStacked) partStackedMovieDirs += dirPath
+                if (hasMainMovie) {
+                    candidateExtras.forEach { siblingExtraPaths += it.video.entry.relativePath }
+                }
+            }
+        }
 
         val movieBuckets = linkedMapOf<String, MovieAccumulator>()
         val seriesBuckets = linkedMapOf<String, SeriesAccumulator>()
 
-        for ((video, parsed, isEpisode) in classifiedVideos) {
+        for (classified in classifiedVideos) {
+            val video = classified.video
+            val parsed = classified.parsed
+            val isEpisode = classified.isEpisode
             val parentDir = video.dirPath
+            val effectiveMovieDir = classified.effectiveMovieDir
             val mediaFile = SmbMediaFile(
                 relativePath = video.entry.relativePath,
                 fileName = video.entry.name,
@@ -1347,8 +1989,15 @@ internal class SmbIndexer(
                 val fileNfoEntry = video.fileNfo
                 val fileNfoMeta = fileNfoEntry?.nfo
                 val nfoEpisode = fileNfoMeta?.takeIf { it.kind == NfoKind.EPISODE }
-                val showDir = SmbFilenameParser.resolveShowDirRelativePath(parentDir)
-                val showNfoEntry = directoryNfoCache["show:$showDir"] ?: directoryNfoCache["show:$parentDir"]
+                val ancestorShow = classified.ancestorShow
+                val showDir = ancestorShow?.first ?: clampShowDirToLibraryRoot(
+                    candidate = SmbFilenameParser.resolveShowDirRelativePath(parentDir),
+                    parentDir = parentDir,
+                    libraryRoot = libraryRoot,
+                )
+                val showNfoEntry = ancestorShow?.second
+                    ?: directoryNfoCache["show:$showDir"]
+                    ?: directoryNfoCache["show:$parentDir"]
                 val showNfo = showNfoEntry?.nfo
                 val effectiveTitle = showNfo?.title
                     ?.let(SmbFilenameParser::stripSeasonMarkersFromShowTitle)
@@ -1365,18 +2014,29 @@ internal class SmbIndexer(
                 val effectiveYear = showNfo?.year ?: parsed.year
                 val effectiveIds = (showNfo?.externalIds ?: SmbExternalIds()).mergeMissing(parsed.externalIds)
                 val seriesKey = buildSeriesGroupKey(effectiveIds, effectiveTitle, effectiveYear)
-                val showArt = (directoryArtCache[showDir] ?: LocalArt()).mergeMissing(directoryArtCache[parentDir] ?: LocalArt())
+
+                val dirChain = dirsBetween(showDir, parentDir)
+                val showArt = dirChain.fold(LocalArt()) { accArt, dir ->
+                    val isSeasonSubdir = !dir.equals(showDir, ignoreCase = true) &&
+                        SmbFilenameParser.parseSeasonFolderNumber(dir.substringAfterLast('/')) != null
+                    if (isSeasonSubdir) {
+                        accArt
+                    } else {
+                        accArt.mergeMissing(directoryArtCache[dir] ?: LocalArt())
+                    }
+                }
 
                 val seasonPosters = linkedMapOf<Int, String>()
-                directorySeasonPostersCache[showDir]?.let { seasonPosters.putAll(it) }
-                if (parentDir != showDir) {
-                    directorySeasonPostersCache[parentDir]?.forEach { (s, path) ->
+                for (dir in dirChain) {
+                    directorySeasonPostersCache[dir]?.forEach { (s, path) ->
                         seasonPosters.putIfAbsent(s, path)
                     }
-                    val parentSeasonNum = SmbFilenameParser.parseSeasonFolderNumber(parentDir.substringAfterLast('/'))
-                    val parentDirPoster = directoryArtCache[parentDir]?.poster
-                    if (parentSeasonNum != null && parentDirPoster != null) {
-                        seasonPosters.putIfAbsent(parentSeasonNum, parentDirPoster)
+                    if (!dir.equals(showDir, ignoreCase = true)) {
+                        val dirSeasonNum = SmbFilenameParser.parseSeasonFolderNumber(dir.substringAfterLast('/'))
+                        val dirPoster = directoryArtCache[dir]?.poster
+                        if (dirSeasonNum != null && dirPoster != null) {
+                            seasonPosters.putIfAbsent(dirSeasonNum, dirPoster)
+                        }
                     }
                 }
 
@@ -1399,7 +2059,7 @@ internal class SmbIndexer(
                 acc.art = acc.art.mergeMissing(showArt)
                 seasonPosters.forEach { (s, path) -> acc.seasonPosters.putIfAbsent(s, path) }
 
-                val epSeason = nfoEpisode?.season ?: parsed.season ?: 0
+                val epSeason = nfoEpisode?.season ?: parsed.season ?: parsed.parentSeason ?: 1
                 val epNum = nfoEpisode?.episode ?: parsed.episode ?: 0
                 val epEnd = listOfNotNull(nfoEpisode?.endEpisode, parsed.endEpisode).maxOrNull()
                 val epHasRichNfo = fileNfoMeta?.hasRichMetadata == true
@@ -1456,21 +2116,57 @@ internal class SmbIndexer(
                     epAcc.files += mediaFile
                 }
             } else {
-                val isDedicatedFolder = parentDir in dedicatedMovieDirs
-                val movieNfoEntry = video.fileNfo ?: if (isDedicatedFolder) {
-                    directoryNfoCache["movie:$parentDir"] ?: directoryNfoCache["single:$parentDir"]
+                val isDedicatedFolder = effectiveMovieDir in dedicatedMovieDirs
+                if (video.entry.relativePath in siblingExtraPaths) continue
+
+                val movieNfoEntry = if (isDedicatedFolder) {
+                    selectBestMovieNfo(
+                        buildList {
+                            add(video.fileNfo)
+                            add(directoryNfoCache["movie:$effectiveMovieDir"])
+                            add(directoryNfoCache["folder:$effectiveMovieDir"])
+                            add(directoryNfoCache["single:$effectiveMovieDir"])
+                            if (!parentDir.equals(effectiveMovieDir, ignoreCase = true)) {
+                                add(directoryNfoCache["movie:$parentDir"])
+                                add(directoryNfoCache["folder:$parentDir"])
+                                add(directoryNfoCache["single:$parentDir"])
+                            }
+                        }
+                    )
                 } else {
-                    null
+                    selectBestMovieNfo(listOf(video.fileNfo))
                 }
                 val movieNfo = movieNfoEntry?.nfo
+                val cleanParsedMovieTitle = if (isDedicatedFolder) {
+                    SmbFilenameParser.stripEditionSuffixFromTitle(
+                        SmbFilenameParser.stripStackedStemSuffix(
+                            parsed.title,
+                            includePartSuffix = effectiveMovieDir in partStackedMovieDirs,
+                        )
+                    )
+                } else {
+                    SmbFilenameParser.stripStackedStemSuffix(parsed.title, includePartSuffix = false)
+                }
                 val effectiveTitle = movieNfo?.title?.takeUnless(SmbFilenameParser::isSeasonOnlyLabel)
+                    ?: cleanParsedMovieTitle.takeUnless { it.isBlank() || SmbFilenameParser.isSeasonOnlyLabel(it) }
                     ?: parsed.title.takeUnless { it.isBlank() || SmbFilenameParser.isSeasonOnlyLabel(it) }
                     ?: library.name.takeUnless { SmbFilenameParser.isGenericLibraryDir(it) || SmbFilenameParser.isSeasonOnlyLabel(it) }
                     ?: "Unknown"
                 val effectiveYear = movieNfo?.year ?: parsed.year
                 val effectiveIds = (movieNfo?.externalIds ?: SmbExternalIds()).mergeMissing(parsed.externalIds)
                 val movieKey = buildMovieGroupKey(effectiveIds, effectiveTitle, effectiveYear)
-                val dirArt = if (isDedicatedFolder) directoryArtCache[parentDir] ?: LocalArt() else LocalArt()
+                val dirArt = if (isDedicatedFolder) {
+                    var resolvedDirArt = (directoryArtCache[effectiveMovieDir] ?: LocalArt())
+                        .mergeMissing(directoryMovieNfoArtCache[effectiveMovieDir] ?: LocalArt())
+                    if (!parentDir.equals(effectiveMovieDir, ignoreCase = true)) {
+                        resolvedDirArt = resolvedDirArt
+                            .mergeMissing(directoryArtCache[parentDir] ?: LocalArt())
+                            .mergeMissing(directoryMovieNfoArtCache[parentDir] ?: LocalArt())
+                    }
+                    resolvedDirArt
+                } else {
+                    LocalArt()
+                }
                 val art = video.fileArt.mergeMissing(dirArt)
 
                 val acc = movieBuckets.getOrPut(movieKey) {
@@ -1496,9 +2192,31 @@ internal class SmbIndexer(
             }
         }
 
+        if (resolveFallbackPosters) {
+            for (acc in movieBuckets.values) {
+                if (acc.art.poster == null && acc.nfo?.posterUrl.isNullOrBlank()) {
+                    acc.art = acc.art.resolveFallbackPoster()
+                }
+            }
+        }
+
+        val mergedSeries = mergeSeriesBuckets(seriesBuckets.values)
+        for (acc in mergedSeries) {
+            if (acc.art.poster == null) {
+                val seasonFallback = acc.seasonPosters[1]
+                    ?: acc.seasonPosters.entries.filter { it.key > 0 }.minByOrNull { it.key }?.value
+                    ?: acc.seasonPosters.values.firstOrNull()
+                acc.art = when {
+                    seasonFallback != null -> acc.art.copy(poster = seasonFallback)
+                    resolveFallbackPosters && acc.nfo?.posterUrl.isNullOrBlank() -> acc.art.resolveFallbackPoster()
+                    else -> acc.art
+                }
+            }
+        }
+
         return BuiltMediaBuckets(
             movies = movieBuckets,
-            series = mergeSeriesBuckets(seriesBuckets.values),
+            series = mergedSeries,
         )
     }
 
@@ -1521,13 +2239,21 @@ internal class SmbIndexer(
         val backdrop: String? = null,
         val logo: String? = null,
         val episodeThumb: String? = null,
+        val fallbackPoster: String? = null,
     ) {
+        val hasAny: Boolean
+            get() = poster != null || backdrop != null || logo != null || episodeThumb != null || fallbackPoster != null
+
         fun mergeMissing(other: LocalArt): LocalArt = LocalArt(
             poster = poster ?: other.poster,
             backdrop = backdrop ?: other.backdrop,
             logo = logo ?: other.logo,
             episodeThumb = episodeThumb ?: other.episodeThumb,
+            fallbackPoster = fallbackPoster ?: other.fallbackPoster,
         )
+
+        fun resolveFallbackPoster(): LocalArt =
+            if (poster == null && fallbackPoster != null) copy(poster = fallbackPoster) else this
     }
 
     private fun mergeSeriesBuckets(buckets: Collection<SeriesAccumulator>): List<SeriesAccumulator> {
@@ -1695,10 +2421,15 @@ internal class SmbIndexer(
         private const val CONSTRAINED_PARTIAL_SAVE_MIN_INTERVAL_MS = 20_000L
         private const val MAX_NFO_CACHE_ENTRIES = 5_000
         private const val CONSTRAINED_MAX_NFO_CACHE_ENTRIES = 1_500
+        private const val MAX_NFO_FILE_BYTES = 2 * 1024 * 1024
+        private const val CONSTRAINED_MAX_NFO_FILE_BYTES = 1 * 1024 * 1024
         private const val MAX_CACHED_OVERVIEW_CHARS = 2_000
 
         internal fun maxNfoCacheEntries(): Int =
             if (AppMemoryPressure.isConstrainedHeap()) CONSTRAINED_MAX_NFO_CACHE_ENTRIES else MAX_NFO_CACHE_ENTRIES
+
+        internal fun maxNfoFileBytes(): Int =
+            if (AppMemoryPressure.isConstrainedHeap()) CONSTRAINED_MAX_NFO_FILE_BYTES else MAX_NFO_FILE_BYTES
 
         internal fun partialSaveEveryItems(): Int =
             if (AppMemoryPressure.isConstrainedHeap()) CONSTRAINED_PARTIAL_SAVE_EVERY_ITEMS else PARTIAL_SAVE_EVERY_ITEMS
@@ -1736,12 +2467,18 @@ internal class SmbIndexer(
                     metadata.rating != null ||
                     metadata.cast.isNotEmpty())
 
+        internal fun isFallbackBannerPoster(localPosterPath: String?): Boolean {
+            val fileName = localPosterPath?.substringAfterLast('/')?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+            return fileName.substringBeforeLast('.').equals("banner", ignoreCase = true)
+        }
+
         internal fun hasSufficientLocalOrNfoPoster(
             metadata: SmbRichMetadata,
             localPosterPath: String?,
             preferLocalArtwork: Boolean = true,
         ): Boolean =
-            (preferLocalArtwork && !localPosterPath.isNullOrBlank()) || !metadata.posterUrl.isNullOrBlank()
+            (preferLocalArtwork && !localPosterPath.isNullOrBlank() && !isFallbackBannerPoster(localPosterPath)) ||
+                !metadata.posterUrl.isNullOrBlank()
 
         internal val MEDIA_FILE_ORDER = compareByDescending<SmbMediaFile> { resolutionRank(it.resolution) }
             .thenByDescending { it.sizeBytes }
