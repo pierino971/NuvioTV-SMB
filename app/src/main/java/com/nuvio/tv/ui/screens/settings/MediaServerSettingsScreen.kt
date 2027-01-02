@@ -192,7 +192,7 @@ internal fun MediaServerSettingsContent(
                                         onClick = { editingKindLibrary = library }
                                     )
                                     val isThisLibScanning = refreshing == connection.id &&
-                                        activeLibraryScanId == library.id
+                                        activeLibraryScanId.equals(library.id, ignoreCase = true)
                                     SettingsActionRow(
                                         title = if (isThisLibScanning) "Stop Scan: ${library.name}" else "Scan ${library.name} for New Videos",
                                         subtitle = if (isThisLibScanning) {

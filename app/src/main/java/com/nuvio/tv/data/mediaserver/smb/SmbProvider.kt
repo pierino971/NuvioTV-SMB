@@ -1727,9 +1727,12 @@ class SmbProvider internal constructor(
     ): Int = withContext(workDispatcher) {
         val enabledSmbConnections = activeConnections.filter { it.enabled && it.providerId == ID }
         val activeIds = enabledSmbConnections.mapTo(mutableSetOf()) { it.id }
+        val repoState = repository?.uiState?.value
+        val repoLoaded = repoState != null && (repoState.profileId != null || repoState.connections.isNotEmpty())
+        val existenceKnown = allExistingConnectionIds != null || repoLoaded
         val existingSmbIds = allExistingConnectionIds ?: buildSet {
             addAll(activeIds)
-            repository?.uiState?.value?.connections
+            repoState?.connections
                 ?.filter { it.providerId == ID }
                 ?.forEach { add(it.id) }
         }
@@ -1749,8 +1752,8 @@ class SmbProvider internal constructor(
             if (transportLazy.isInitialized()) {
                 transportLazy.value.releaseConnectionStreams(id)
             }
-            val connectionStillExists = id in existingSmbIds
-            if (!connectionStillExists) {
+            val connectionRemoved = existenceKnown && id !in existingSmbIds
+            if (connectionRemoved) {
                 synchronized(lock) { exclusionLists.remove(id) }
             }
             withContext(ioDispatcher) {
@@ -1758,7 +1761,7 @@ class SmbProvider internal constructor(
                 if (useStreamingIndexWrite) {
                     runCatching { SmbIndexStorage.writeSummary(id, null, json) }
                 }
-                if (!connectionStillExists) {
+                if (connectionRemoved) {
                     runCatching { SmbIndexStorage.deleteExclusions(id) }
                 }
             }
@@ -1936,11 +1939,11 @@ class SmbProvider internal constructor(
                 filePaths = collectedPaths.toList(),
                 excludedAtEpochMs = nowMs(),
             )
-            val existingList = loadExclusionList(connectionId)
+            val existingList = loadExclusionListOrNull(connectionId) ?: return@withLock null
             val updatedList = SmbExclusionList(
                 entries = existingList.entries.filterNot { it.itemId == itemId } + entry,
             )
-            saveExclusionList(connectionId, updatedList)
+            if (!saveExclusionList(connectionId, updatedList)) return@withLock null
 
             synchronized(lock) {
                 localArtUrls.keys.removeAll { it.startsWith("$connectionId|") }
@@ -1963,25 +1966,26 @@ class SmbProvider internal constructor(
 
     internal suspend fun restoreExcludedItem(connectionId: String, itemId: String): Boolean = withContext(workDispatcher) {
         mutexFor(connectionId).withLock {
-            val current = loadExclusionList(connectionId)
+            val current = loadExclusionListOrNull(connectionId) ?: return@withLock false
             val filtered = current.entries.filterNot { it.itemId == itemId }
             if (filtered.size == current.entries.size) return@withLock false
             saveExclusionList(connectionId, SmbExclusionList(entries = filtered))
-            true
         }
     }
 
     internal suspend fun restoreAllExcludedItems(connectionId: String): Int = withContext(workDispatcher) {
         mutexFor(connectionId).withLock {
-            val current = loadExclusionList(connectionId)
+            val current = loadExclusionListOrNull(connectionId) ?: return@withLock 0
             val count = current.entries.size
             if (count == 0) return@withLock 0
-            saveExclusionList(connectionId, SmbExclusionList())
-            count
+            if (saveExclusionList(connectionId, SmbExclusionList())) count else 0
         }
     }
 
-    private suspend fun loadExclusionList(connectionId: String): SmbExclusionList {
+    private suspend fun loadExclusionList(connectionId: String): SmbExclusionList =
+        loadExclusionListOrNull(connectionId) ?: SmbExclusionList()
+
+    private suspend fun loadExclusionListOrNull(connectionId: String): SmbExclusionList? {
         synchronized(lock) {
             exclusionLists[connectionId]?.let { return it }
         }
@@ -1997,22 +2001,15 @@ class SmbProvider internal constructor(
                 logW("Failed to load exclusions for $connectionId", err)
                 null
             }
-        }
-        if (loaded == null) {
-            return SmbExclusionList()
-        }
+        } ?: return null
         synchronized(lock) {
             exclusionLists[connectionId] = loaded
         }
         return loaded
     }
 
-    private suspend fun saveExclusionList(connectionId: String, list: SmbExclusionList) {
-        synchronized(lock) {
-            if (list.entries.isEmpty()) exclusionLists.remove(connectionId)
-            else exclusionLists[connectionId] = list
-        }
-        if (useStreamingIndexWrite) {
+    private suspend fun saveExclusionList(connectionId: String, list: SmbExclusionList): Boolean {
+        val persisted = if (useStreamingIndexWrite) {
             withContext(ioDispatcher) {
                 try {
                     SmbIndexStorage.writeExclusions(connectionId, list, json)
@@ -2020,9 +2017,18 @@ class SmbProvider internal constructor(
                     throw cancelled
                 } catch (err: Throwable) {
                     logW("Failed to save exclusions for $connectionId", err)
+                    false
                 }
             }
+        } else {
+            true
         }
+        if (!persisted) return false
+        synchronized(lock) {
+            if (list.entries.isEmpty()) exclusionLists.remove(connectionId)
+            else exclusionLists[connectionId] = list
+        }
+        return true
     }
 
     private suspend fun excludedFilePathsFor(connectionId: String): Set<String> =

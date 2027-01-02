@@ -426,11 +426,8 @@ class NuvioMpvSurfaceView @JvmOverloads constructor(
     }
 
     fun setAudioDelayMs(delayMs: Int) {
+        if (!initialized) return
         val sec = audioDelayMsToSeconds(delayMs)
-        if (!initialized) {
-            cachedAudioDelaySec = sec
-            return
-        }
         runCatching {
             mpv.setPropertyDouble("audio-delay", sec)
         }.onSuccess {

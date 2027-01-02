@@ -333,7 +333,7 @@ internal object SmbIndexStorage {
         }
     }
 
-    fun writeExclusions(connectionId: String, exclusions: SmbExclusionList?, json: Json) {
+    fun writeExclusions(connectionId: String, exclusions: SmbExclusionList?, json: Json): Boolean {
         synchronized(lock) {
             val dir = rootDir
             if (dir == null) {
@@ -342,24 +342,25 @@ internal object SmbIndexStorage {
                 } else {
                     exclusionsMemoryFallback[connectionId] = exclusions
                 }
-                return
+                return true
             }
             val file = exclusionsFile(dir, connectionId)
             if (exclusions == null || exclusions.entries.isEmpty()) {
-                if (file.exists()) file.delete()
-                return
+                return if (file.exists()) file.delete() else true
             }
             val temp = File(dir, "${file.name}.tmp")
-            try {
+            return try {
                 if (!dir.exists()) dir.mkdirs()
                 BufferedOutputStream(FileOutputStream(temp), 4 * 1024).use { stream ->
                     json.encodeToStream(SmbExclusionList.serializer(), exclusions, stream)
                     stream.flush()
                 }
                 replaceAtomically(temp, file)
+                true
             } catch (err: Throwable) {
                 runCatching { Log.w(tag, "Failed to write exclusions file for $connectionId", err) }
                 runCatching { temp.delete() }
+                false
             }
         }
     }

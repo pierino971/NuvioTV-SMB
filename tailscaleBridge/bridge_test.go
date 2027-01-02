@@ -314,6 +314,9 @@ func TestIPv6BracketStrippingAndPerHostDialErrors(t *testing.T) {
 	}
 
 	b := &Bridge{}
+	if got := b.resolveAddressWithPeers("v6nas:445", peers); got != "[fd7a:115c:a1e0::1]:445" {
+		t.Fatalf("expected resolveAddressWithPeers to avoid double brackets, got %q", got)
+	}
 	b.recordDialError("100.64.0.10:445", syscallErr("timeout"))
 	b.recordDialError("100.64.0.20:445", syscallErr("refused"))
 	b.clearDialErrorFor("100.64.0.20:445")
@@ -323,8 +326,13 @@ func TestIPv6BracketStrippingAndPerHostDialErrors(t *testing.T) {
 	if got := b.Snapshot().LastDialError; !strings.Contains(got, "timeout") {
 		t.Fatalf("expected snapshot LastDialError to retain remaining host error, got %q", got)
 	}
-	b.clearDialErrorFor("100.64.0.10:445")
+	if err := b.StopTailscale(); err != nil {
+		t.Fatalf("StopTailscale failed: %v", err)
+	}
+	if got := b.LastDialErrorFor("100.64.0.10:445"); got != "" {
+		t.Fatalf("expected StopTailscale to clear per-host dial errors, got %q", got)
+	}
 	if got := b.Snapshot().LastDialError; got != "" {
-		t.Fatalf("expected LastDialError empty after clearing all hosts, got %q", got)
+		t.Fatalf("expected LastDialError empty after StopTailscale, got %q", got)
 	}
 }

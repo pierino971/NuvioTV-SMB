@@ -327,7 +327,11 @@ class LibraryServersViewModel @Inject constructor(
                             libraryPreferences.pruneServerItems(predicate, profileId)
                         },
                         cleanSmbProvider = { connections ->
-                            smbProvider?.cleanStaleData(connections) ?: 0
+                            repository.ensureLoaded()
+                            val existingSmbIds = repository.uiState.value.connections
+                                .filter { it.providerId == SmbProvider.ID }
+                                .mapTo(mutableSetOf()) { it.id }
+                            smbProvider?.cleanStaleData(connections, allExistingConnectionIds = existingSmbIds) ?: 0
                         },
                         clearServerMatcher = serverMatcher::clear,
                         notifyServersUpdated = repository::notifyIndexUpdated,

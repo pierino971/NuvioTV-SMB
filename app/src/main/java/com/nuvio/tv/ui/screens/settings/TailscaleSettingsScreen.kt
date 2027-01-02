@@ -210,7 +210,8 @@ fun TailscaleSettingsContent() {
                                 val summary = if (res.ok) {
                                     "SMB port 445 reachable (${res.latencyMs}ms)"
                                 } else {
-                                    "SMB 445 failed: ${res.error ?: "unreachable"}"
+                                    val detail = res.error?.takeIf { it.isNotBlank() }?.let(AppDiagnostics::redactSensitive) ?: "unreachable"
+                                    "SMB 445 failed: $detail"
                                 }
                                 probeStatusByPeer = probeStatusByPeer + (peerKey to summary)
                                 probingPeerKey = null

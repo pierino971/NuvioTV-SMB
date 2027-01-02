@@ -20,7 +20,8 @@ internal class TailscaleAwareSocketFactory(
     private val peerIpResolver: (String) -> String? = { TailscaleRepository.resolvePeerIp(it) },
     private val startupWaitTimeoutMs: Long = 15_000L,
     private val isOverlayHost: (String) -> Boolean = { TailscaleRepository.isTailscaleOverlayHost(it) },
-    private val lastDialErrorProvider: () -> String? = { TailscaleRepository.lastDialError() }
+    private val lastDialErrorProvider: () -> String? = { TailscaleRepository.lastDialError() },
+    private val onDialFailure: (() -> Unit)? = { TailscaleRepository.refreshStatus() }
 ) : SocketFactory() {
 
     override fun createSocket(): Socket = configureSocket(Socket())
@@ -57,7 +58,8 @@ internal class TailscaleAwareSocketFactory(
                     effectiveHost,
                     port,
                     socksConnectTimeoutMs,
-                    lastDialErrorProvider
+                    lastDialErrorProvider,
+                    onDialFailure
                 )
             }
             val directSocket = configureSocket(Socket())
@@ -98,7 +100,8 @@ internal class TailscaleAwareSocketFactory(
                     resolvedHost,
                     port,
                     socksConnectTimeoutMs,
-                    lastDialErrorProvider
+                    lastDialErrorProvider,
+                    onDialFailure
                 )
             } catch (socksErr: IOException) {
                 socksErr.addSuppressed(directErr)
@@ -143,7 +146,8 @@ internal class TailscaleAwareSocketFactory(
             targetHost: String,
             targetPort: Int,
             connectTimeoutMs: Int = 10_000,
-            lastDialErrorProvider: (() -> String?)? = null
+            lastDialErrorProvider: (() -> String?)? = null,
+            onDialFailure: (() -> Unit)? = null
         ): Socket {
             val hostBytes = targetHost.trim().removePrefix("[").removeSuffix("]").trim().encodeToByteArray()
             require(hostBytes.size in 1..255) { "Invalid SOCKS5 target host length" }
@@ -193,6 +197,7 @@ internal class TailscaleAwareSocketFactory(
                 val replyHeader = readExact(input, 4)
                 if (replyHeader[0] != 0x05.toByte() || replyHeader[1] != 0x00.toByte()) {
                     val code = replyHeader[1].toInt() and 0xFF
+                    onDialFailure?.invoke()
                     val reason = describeSocks5Status(code)
                     val detail = lastDialErrorProvider?.invoke()?.takeIf { it.isNotBlank() }?.let { " — $it" }.orEmpty()
                     throw IOException("Tailscale SOCKS5 CONNECT failed: $reason (code $code)$detail")

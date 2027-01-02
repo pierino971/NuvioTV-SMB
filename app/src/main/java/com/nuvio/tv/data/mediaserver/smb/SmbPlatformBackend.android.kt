@@ -37,6 +37,7 @@ internal class TailscaleFallbackSmbTransport(
     } catch (err: Throwable) {
         if (err is ServerException && err.failure == ServerFailure.UNREACHABLE) {
             bridgePreferredHosts.remove(key)
+            TailscaleRepository.refreshStatus()
         }
         throw err
     }
@@ -258,6 +259,7 @@ internal object SmbPlatformBackend {
     }
 
     fun shutdown() {
+        clearBridgePreferredHosts()
         if (jvmTransportLazy.isInitialized()) {
             jvmTransportLazy.value.shutdown()
         }

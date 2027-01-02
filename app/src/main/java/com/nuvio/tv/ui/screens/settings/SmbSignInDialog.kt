@@ -34,6 +34,7 @@ import androidx.compose.ui.unit.dp
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import com.nuvio.tv.core.diagnostics.AppDiagnostics
 import com.nuvio.tv.data.mediaserver.ServerConnection
 import com.nuvio.tv.data.mediaserver.ServerMediaKind
 import com.nuvio.tv.data.mediaserver.smb.DiscoveredSmbServer
@@ -166,12 +167,18 @@ internal fun SmbSignInDialog(
                         domain = domain,
                         guest = guest
                     )
-                    val hostPart = if (':' in target.host) "[${target.host}]" else target.host
+                    val cleanTargetHost = target.host.trim().removePrefix("[").removeSuffix("]")
+                    val hostPart = if (':' in cleanTargetHost) "[$cleanTargetHost]" else cleanTargetHost
                     shareHostAddress = if (target.port == 445) "smb://$hostPart" else "smb://$hostPart:${target.port}"
                     shares = foundShares
                     if (foundShares.isEmpty()) {
-                        val isTs = TailscaleRepository.isTailscaleHost(target.host)
-                        val dialDetail = if (isTs) tailscaleState.lastDialError?.takeIf { it.isNotBlank() } else null
+                        val isTs = TailscaleRepository.isTailscaleHost(cleanTargetHost)
+                        if (isTs) TailscaleRepository.refreshStatus()
+                        val dialDetail = if (isTs) {
+                            tailscaleState.lastDialError?.takeIf { it.isNotBlank() }?.let(AppDiagnostics::redactSensitive)
+                        } else {
+                            null
+                        }
                         error = buildString {
                             append("No shares returned.")
                             if (dialDetail != null) append(" ($dialDetail)")
@@ -189,8 +196,14 @@ internal fun SmbSignInDialog(
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (err: Throwable) {
-                    val isTs = TailscaleRepository.isTailscaleHost(hostOnly.host)
-                    val dialDetail = if (isTs) tailscaleState.lastDialError?.takeIf { it.isNotBlank() } else null
+                    val cleanErrHost = hostOnly.host.trim().removePrefix("[").removeSuffix("]")
+                    val isTs = TailscaleRepository.isTailscaleHost(cleanErrHost)
+                    if (isTs) TailscaleRepository.refreshStatus()
+                    val dialDetail = if (isTs) {
+                        tailscaleState.lastDialError?.takeIf { it.isNotBlank() }?.let(AppDiagnostics::redactSensitive)
+                    } else {
+                        null
+                    }
                     val baseMsg = err.message ?: "Failed to list SMB shares"
                     error = buildString {
                         append(baseMsg)
@@ -198,8 +211,7 @@ internal fun SmbSignInDialog(
                             append(" — ").append(dialDetail)
                         }
                         if (isTs) {
-                            val cleanHost = hostOnly.host.trim().removePrefix("[").removeSuffix("]")
-                            val tipHost = if (':' in cleanHost) "[$cleanHost]" else cleanHost
+                            val tipHost = if (':' in cleanErrHost) "[$cleanErrHost]" else cleanErrHost
                             append("\nTip: you can also enter smb://$tipHost/<ShareName> directly.")
                         }
                     }
@@ -304,7 +316,8 @@ internal fun SmbSignInDialog(
                                 )
                             }
                             itemsIndexed(onlineTailscalePeers, key = { idx, peer -> "ts_${idx}_${peer.tailscaleIp}" }) { _, peer ->
-                                val peerHost = if (':' in peer.tailscaleIp) "[${peer.tailscaleIp}]" else peer.tailscaleIp
+                                val cleanPeerIp = peer.tailscaleIp.trim().removePrefix("[").removeSuffix("]")
+                                val peerHost = if (':' in cleanPeerIp) "[$cleanPeerIp]" else cleanPeerIp
                                 SettingsActionRow(
                                     title = peer.displayName,
                                     subtitle = listOfNotNull(

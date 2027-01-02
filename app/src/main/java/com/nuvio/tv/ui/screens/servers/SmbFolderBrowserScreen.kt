@@ -215,7 +215,7 @@ fun SmbFolderBrowserScreen(
                                 }
                             )
                         }
-                        if (currentPath != rootPath) {
+                        if (!currentPath.equals(rootPath, ignoreCase = true)) {
                             item(key = "parent_dir") {
                                 SettingsActionRow(
                                     title = "..",

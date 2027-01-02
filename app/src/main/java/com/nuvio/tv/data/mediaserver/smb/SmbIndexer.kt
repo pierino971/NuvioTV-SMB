@@ -1794,7 +1794,10 @@ internal class SmbIndexer(
             return NfoWithPath(path = entry.relativePath, nfo = parsed)
         }
 
-        for (dir in dirsToSearch) {
+        val orderedDirs = dirsToSearch.sortedBy { dir ->
+            if (dir.isEmpty()) 0 else dir.count { it == '/' } + 1
+        }
+        for (dir in orderedDirs) {
             val entries = try {
                 transport.listDirectory(location, credentials, dir)
             } catch (cancelled: CancellationException) {

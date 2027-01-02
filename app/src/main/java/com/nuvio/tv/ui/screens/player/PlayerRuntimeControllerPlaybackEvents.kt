@@ -639,7 +639,7 @@ internal fun PlayerRuntimeController.startProgressUpdates() {
                     }
                 }
             }
-            val nowExoTickMs = System.currentTimeMillis()
+            val nowExoTickMs = android.os.SystemClock.elapsedRealtime()
             val exoPlaying = _uiState.value.isPlaying
             if (lastServerReportUrl != currentStreamUrl ||
                 lastServerReportPlaying != exoPlaying ||

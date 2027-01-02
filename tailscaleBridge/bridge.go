@@ -371,6 +371,7 @@ func (b *Bridge) StopTailscale() error {
 	b.tailnetName = ""
 	b.lastError = ""
 	b.lastDialError = ""
+	b.lastDialErrors = nil
 	b.peers = []PeerInfo{}
 	b.routeAllApplied.Store(false)
 	b.mu.Unlock()
@@ -1027,7 +1028,7 @@ func (b *Bridge) resolveAddressWithPeers(address string, peers []PeerInfo) strin
 		return address
 	}
 	if ip := resolveTailscalePeerIP(host, peers); ip != "" {
-		return net.JoinHostPort(ip, port)
+		return net.JoinHostPort(strings.Trim(strings.TrimSpace(ip), "[]"), port)
 	}
 	return address
 }

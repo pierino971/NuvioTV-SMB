@@ -221,6 +221,105 @@ class TailscaleRoutingTest {
     }
 
     @Test
+    fun connectViaSocks5InvokesOnDialFailureOnRejectedConnect() {
+        val server = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+        val pool = Executors.newSingleThreadExecutor()
+        val failedCalls = AtomicInteger(0)
+        try {
+            pool.submit {
+                server.accept().use { client ->
+                    val input = client.getInputStream()
+                    val out = client.getOutputStream()
+                    input.readNBytes(3) // greeting
+                    out.write(byteArrayOf(0x05, 0x02))
+                    out.flush()
+                    val authHdr = input.readNBytes(2)
+                    val uLen = authHdr[1].toInt() and 0xFF
+                    input.readNBytes(uLen)
+                    val pLen = input.read()
+                    input.readNBytes(pLen)
+                    out.write(byteArrayOf(0x01, 0x00))
+                    out.flush()
+                    val connHdr = input.readNBytes(5)
+                    val hLen = connHdr[4].toInt() and 0xFF
+                    input.readNBytes(hLen + 2)
+                    out.write(byteArrayOf(0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+                    out.flush()
+                }
+            }
+            val err = runCatching {
+                TailscaleAwareSocketFactory.connectViaSocks5(
+                    proxyPort = server.localPort,
+                    authToken = "tok",
+                    targetHost = "100.64.0.42",
+                    targetPort = 445,
+                    connectTimeoutMs = 3_000,
+                    lastDialErrorProvider = { "connection refused" },
+                    onDialFailure = { failedCalls.incrementAndGet() }
+                )
+            }.exceptionOrNull()
+            assertTrue(err is IOException)
+            assertEquals(1, failedCalls.get())
+            assertTrue(err!!.message!!.contains("connection refused"))
+        } finally {
+            pool.shutdownNow()
+            server.close()
+        }
+    }
+
+    @Test
+    fun tailscaleFallbackEvictsPreferredHostOnBridgeUnreachable() = runBlocking {
+        val primaryCalls = AtomicInteger(0)
+        val bridgeCalls = AtomicInteger(0)
+        val primary = object : SmbTransport {
+            override val isSupported: Boolean = true
+            override suspend fun testConnection(location: SmbLocation, credentials: SmbCredentials): SmbConnectionCheck {
+                val n = primaryCalls.incrementAndGet()
+                if (n == 1) throw ServerException(ServerFailure.UNREACHABLE, "direct blocked")
+                return SmbConnectionCheck("primary-recovered")
+            }
+            override suspend fun listDirectory(location: SmbLocation, credentials: SmbCredentials, relativePath: String) = emptyList<SmbFileEntry>()
+            override suspend fun readTextFile(location: SmbLocation, credentials: SmbCredentials, relativePath: String, maxBytes: Int): String? = null
+            override suspend fun listShares(host: String, port: Int, credentials: SmbCredentials) = emptyList<SmbDiscoveredShare>()
+            override suspend fun openStreamUrl(connectionId: String, location: SmbLocation, credentials: SmbCredentials, relativePath: String, fileName: String, sizeBytes: Long?) = SmbStreamHandle("t", "u")
+            override fun buildArtworkUrl(connectionId: String, location: SmbLocation, credentials: SmbCredentials, relativePath: String): String? = null
+            override fun releaseStream(token: String) = Unit
+            override fun releaseConnectionStreams(connectionId: String) = Unit
+        }
+        val bridge = object : SmbTransport {
+            override val isSupported: Boolean = true
+            override suspend fun testConnection(location: SmbLocation, credentials: SmbCredentials): SmbConnectionCheck {
+                val n = bridgeCalls.incrementAndGet()
+                if (n == 1) return SmbConnectionCheck("bridge-ok")
+                throw ServerException(ServerFailure.UNREACHABLE, "bridge dropped")
+            }
+            override suspend fun listDirectory(location: SmbLocation, credentials: SmbCredentials, relativePath: String) = emptyList<SmbFileEntry>()
+            override suspend fun readTextFile(location: SmbLocation, credentials: SmbCredentials, relativePath: String, maxBytes: Int): String? = null
+            override suspend fun listShares(host: String, port: Int, credentials: SmbCredentials) = emptyList<SmbDiscoveredShare>()
+            override suspend fun openStreamUrl(connectionId: String, location: SmbLocation, credentials: SmbCredentials, relativePath: String, fileName: String, sizeBytes: Long?) = SmbStreamHandle("t", "u")
+            override fun buildArtworkUrl(connectionId: String, location: SmbLocation, credentials: SmbCredentials, relativePath: String): String? = null
+            override fun releaseStream(token: String) = Unit
+            override fun releaseConnectionStreams(connectionId: String) = Unit
+        }
+        val loc = SmbLocation.parse("smb://100.64.0.10/Media").location
+        val creds = SmbCredentials.fromInputs("", "", "", guest = true)
+        val fallback = TailscaleFallbackSmbTransport(
+            primary = primary,
+            bridgeProvider = { bridge },
+            shouldUseFallbackForHost = { true }
+        )
+        // Call 1: primary fails, bridge succeeds -> host latched to bridge.
+        assertEquals("bridge-ok", fallback.testConnection(loc, creds).serverName)
+        // Call 2: hits bridge directly -> UNREACHABLE -> host evicted from bridgePreferredHosts.
+        val evictedErr = runCatching { fallback.testConnection(loc, creds) }.exceptionOrNull()
+        assertTrue(evictedErr is ServerException && evictedErr.failure == ServerFailure.UNREACHABLE)
+        // Call 3: retries primary (instead of staying stuck on dead bridge) and succeeds.
+        assertEquals("primary-recovered", fallback.testConnection(loc, creds).serverName)
+        assertEquals(2, primaryCalls.get())
+        assertEquals(2, bridgeCalls.get())
+    }
+
+    @Test
     fun fallbackArtSourceDoesNotLatchNullAndRethrowsCancellationAndDeduplicatesSuccess() {
         val failingPrimary = object : SmbRandomAccessSource {
             override fun sizeBytes(): Long = throw IOException("primary down")

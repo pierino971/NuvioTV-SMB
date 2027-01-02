@@ -338,4 +338,156 @@ class SmbLibraryFeaturesBeta11Test {
         assertFalse(result.foundLocalPoster)
         assertTrue(preview == null || !preview.name.contains("Wrong Generic"))
     }
+
+    @Test
+    fun `single-item series refresh prefers show poster over Season 1 poster and skips sibling show files`() = runBlocking {
+        val lib = ServerLibrary("Shows", "Shows", ServerMediaKind.SERIES, selected = true)
+        val session = testSession(listOf(lib))
+        val transport = RecordingSmbTransport(
+            dirs = linkedMapOf(
+                "Shows" to listOf(
+                    SmbFileEntry("Shows/TargetShow", "TargetShow", true, 0L, 0L),
+                ),
+                "Shows/TargetShow" to listOf(
+                    SmbFileEntry("Shows/TargetShow/Season 1", "Season 1", true, 0L, 0L),
+                    SmbFileEntry("Shows/TargetShow/poster.jpg", "poster.jpg", false, 5000L, 100L),
+                    SmbFileEntry("Shows/TargetShow/tvshow.nfo", "tvshow.nfo", false, 200L, 100L),
+                    SmbFileEntry("Shows/TargetShow/OtherShow.S01E01.mkv", "OtherShow.S01E01.mkv", false, 1000L, 100L),
+                    SmbFileEntry("Shows/TargetShow/OtherShow.S01E01.nfo", "OtherShow.S01E01.nfo", false, 100L, 100L),
+                ),
+                "Shows/TargetShow/Season 1" to listOf(
+                    SmbFileEntry("Shows/TargetShow/Season 1/TargetShow.S01E01.mkv", "TargetShow.S01E01.mkv", false, 4000L, 200L),
+                    SmbFileEntry("Shows/TargetShow/Season 1/poster.jpg", "poster.jpg", false, 3000L, 200L),
+                ),
+            ),
+            texts = linkedMapOf(
+                "Shows/TargetShow/tvshow.nfo" to "<tvshow><title>Target Show</title></tvshow>",
+                "Shows/TargetShow/OtherShow.S01E01.nfo" to "<episodedetails><title>Wrong Sibling Episode</title></episodedetails>",
+            ),
+        )
+        val provider = SmbProvider(
+            transportProvider = { transport },
+            discoveryProvider = { NoOpDiscovery },
+            enricher = SmbMetadataEnricher(httpGet = { "{}" }, apiKeyProvider = { "" }, minRequestIntervalMs = 0L),
+            indexStorageRead = { null },
+            indexStorageWrite = { _, _ -> },
+            indexStorageClear = {},
+            metadataSettingsProvider = { LocalMetadataSettings(mode = LocalMetadataMode.LOCAL_FIRST, preferLocalArtwork = true) },
+        )
+        provider.attachRepository(fakeRepo(session))
+
+        val seriesList = provider.libraryPage(session, lib, 0, 20).items
+        val targetItem = seriesList.first { it.preview.name.contains("Target") }
+        val targetRef = ServerItemRef.parse(targetItem.preview.id)!!
+        val (result, updatedPreview) = provider.refreshSingleItemLocalMetadata("c1", targetRef.itemId)
+        assertTrue(result.foundLocalPoster)
+        val posterUrl = updatedPreview?.poster
+        assertNotNull(posterUrl)
+        val parsedArtPath = SmbArtworkLink.parsePath(java.net.URI(posterUrl!!).path)
+        assertEquals("c1" to "Shows/TargetShow/poster.jpg", parsedArtPath)
+        assertTrue(posterUrl.contains("v=5000_100"))
+    }
+
+    @Test
+    fun `cleanStaleData preserves exclusions when repository is unloaded and writeExclusions fails cleanly on invalid root`() = runBlocking {
+        val tempDir = createTempDirectory("nuvio-smb-unloaded-test").toFile()
+        val regularFile = File(tempDir, "not-a-directory").apply { writeText("x") }
+        val json = Json { ignoreUnknownKeys = true }
+        try {
+            SmbIndexStorage.initializeForDirectory(tempDir)
+            val entry = SmbExcludedEntry("m1", "Hidden", listOf("Movies/Hidden.mkv"), 1L)
+            assertTrue(SmbIndexStorage.writeExclusions("c1", SmbExclusionList(listOf(entry)), json))
+
+            val unloadedRepo = mockk<ServerRepository>(relaxed = true) {
+                every { uiState } returns kotlinx.coroutines.flow.MutableStateFlow(
+                    com.nuvio.tv.data.mediaserver.ServersUiState(connections = emptyList(), profileId = null)
+                )
+            }
+            val provider = SmbProvider(
+                transportProvider = { RecordingSmbTransport() },
+                discoveryProvider = { NoOpDiscovery },
+                enricher = SmbMetadataEnricher(httpGet = { "{}" }, apiKeyProvider = { "" }, minRequestIntervalMs = 0L),
+            )
+            provider.attachRepository(unloadedRepo)
+            provider.clearConnectionLocalState("c1")
+            provider.cleanStaleData(activeConnections = emptyList())
+            assertEquals(listOf("m1"), SmbIndexStorage.readExclusions("c1", json).entries.map { it.itemId })
+
+            // Invalid storage directory must make writeExclusions return false instead of reporting success.
+            SmbIndexStorage.initializeForDirectory(regularFile)
+            assertFalse(SmbIndexStorage.writeExclusions("c1", SmbExclusionList(listOf(entry)), json))
+        } finally {
+            SmbIndexStorage.initializeForDirectory(null)
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `SmbHttpStreamServer serves smb-art while video worker pool is fully saturated`() {
+        val workerCount = SmbHttpStreamServer.runtimeMaxWorkerThreads()
+        val allVideoStarted = java.util.concurrent.CountDownLatch(workerCount)
+        val releaseVideos = java.util.concurrent.CountDownLatch(1)
+        val artPayload = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x01, 0x02, 0x03)
+        val server = SmbHttpStreamServer(
+            artSourceResolver = { connId, relPath ->
+                if (connId == "c1" && relPath == "Movies/poster.png") {
+                    "poster.png" to object : SmbRandomAccessSource {
+                        override fun sizeBytes(): Long = artPayload.size.toLong()
+                        override fun openReader(): SmbByteReader = object : SmbByteReader {
+                            override fun readAt(offset: Long, buffer: ByteArray, length: Int): Int {
+                                if (offset >= artPayload.size) return -1
+                                val n = minOf(length, artPayload.size - offset.toInt())
+                                artPayload.copyInto(buffer, 0, offset.toInt(), offset.toInt() + n)
+                                return n
+                            }
+                            override fun close() = Unit
+                        }
+                    }
+                } else null
+            }
+        )
+        val blockingVideoSource = object : SmbRandomAccessSource {
+            override fun sizeBytes(): Long {
+                allVideoStarted.countDown()
+                releaseVideos.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                return 4L
+            }
+            override fun openReader(): SmbByteReader = object : SmbByteReader {
+                override fun readAt(offset: Long, buffer: ByteArray, length: Int): Int {
+                    if (offset >= 4L) return -1
+                    buffer[0] = 0
+                    buffer[1] = 1
+                    buffer[2] = 2
+                    buffer[3] = 3
+                    return 4
+                }
+                override fun close() = Unit
+            }
+        }
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(workerCount)
+        try {
+            val handle = server.register("c1", "video.mkv", blockingVideoSource)
+            repeat(workerCount) {
+                pool.submit {
+                    runCatching {
+                        val conn = java.net.URL(handle.url).openConnection() as java.net.HttpURLConnection
+                        conn.connectTimeout = 2_000
+                        conn.readTimeout = 4_000
+                        conn.inputStream.use { it.readBytes() }
+                    }
+                }
+            }
+            assertTrue("Expected video worker pool to saturate", allVideoStarted.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            val artConn = java.net.URL(server.buildArtUrl("c1", "Movies/poster.png")).openConnection() as java.net.HttpURLConnection
+            artConn.connectTimeout = 2_000
+            artConn.readTimeout = 2_000
+            assertEquals(200, artConn.responseCode)
+            val bytes = artConn.inputStream.use { it.readBytes() }
+            assertEquals(artPayload.toList(), bytes.toList())
+        } finally {
+            releaseVideos.countDown()
+            pool.shutdownNow()
+            server.shutdown()
+        }
+    }
 }
