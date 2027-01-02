@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -52,15 +53,30 @@ type smbStreamEntry struct {
 
 func (b *Bridge) withSmbSession(ctx context.Context, req smbTargetRequest, fn func(*smb2.Session) error) error {
 	addr := formatHostPort(req.Host, req.Port)
-	conn, err := b.DialContext(ctx, "tcp", addr)
+	b.mu.RLock()
+	peers := b.peers
+	b.mu.RUnlock()
+	isTsTarget := b.isTailscaleTarget(req.Host, peers)
+	dialTarget := func() (net.Conn, error) {
+		if isTsTarget {
+			return b.DialTailscaleOnly(ctx, "tcp", addr)
+		}
+		return b.DialContext(ctx, "tcp", addr)
+	}
+	conn, err := dialTarget()
 	if err != nil {
+		b.recordDialError(addr, err)
 		return &smbCodedError{failure: "UNREACHABLE", message: err.Error()}
 	}
-	defer conn.Close()
+	b.clearDialErrorFor(addr)
+	activeConn := conn
+	defer func() {
+		_ = activeConn.Close()
+	}()
 
-	dial := func(user, pass, domain string) (*smb2.Session, error) {
+	dial := func(targetConn net.Conn, user, pass, domain string) (*smb2.Session, error) {
 		if deadline, ok := ctx.Deadline(); ok {
-			_ = conn.SetDeadline(deadline)
+			_ = targetConn.SetDeadline(deadline)
 		}
 		d := &smb2.Dialer{
 			Initiator: &smb2.NTLMInitiator{
@@ -69,30 +85,33 @@ func (b *Bridge) withSmbSession(ctx context.Context, req smbTargetRequest, fn fu
 				Domain:   domain,
 			},
 		}
-		return d.Dial(conn)
+		return d.Dial(targetConn)
 	}
 
 	var session *smb2.Session
 	if req.Guest && strings.TrimSpace(req.Username) == "" && req.Password == "" {
-		session, err = dial("Guest", "", req.Domain)
+		session, err = dial(activeConn, "Guest", "", req.Domain)
 		if err != nil {
-			conn2, dialErr := b.DialContext(ctx, "tcp", addr)
+			conn2, dialErr := dialTarget()
 			if dialErr == nil {
-				defer conn2.Close()
 				if deadline, ok := ctx.Deadline(); ok {
 					_ = conn2.SetDeadline(deadline)
 				}
 				d := &smb2.Dialer{Initiator: &smb2.NTLMInitiator{}}
 				if anonSession, anonErr := d.Dial(conn2); anonErr == nil {
+					_ = activeConn.Close()
+					activeConn = conn2
 					session = anonSession
 					err = nil
+				} else {
+					_ = conn2.Close()
 				}
 			}
 		}
 	} else {
-		session, err = dial(req.Username, req.Password, req.Domain)
+		session, err = dial(activeConn, req.Username, req.Password, req.Domain)
 	}
-	_ = conn.SetDeadline(time.Time{})
+	_ = activeConn.SetDeadline(time.Time{})
 	if err != nil {
 		return mapGoSmbError(err, true)
 	}
@@ -254,6 +273,89 @@ func (b *Bridge) handleSmbReadText(w http.ResponseWriter, r *http.Request) {
 		"found":   found,
 		"content": content,
 	})
+}
+
+const maxBinaryReadBytes = 8 * 1024 * 1024
+
+func clampBinaryMaxBytes(requested int) int {
+	if requested <= 0 || requested > maxBinaryReadBytes {
+		return maxBinaryReadBytes
+	}
+	return requested
+}
+
+func readBinaryLimited(r io.Reader, maxBytes int) ([]byte, bool, error) {
+	limit := clampBinaryMaxBytes(maxBytes)
+	buf, err := io.ReadAll(io.LimitReader(r, int64(limit)+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if len(buf) > limit {
+		return nil, true, nil
+	}
+	return buf, false, nil
+}
+
+func (b *Bridge) handleSmbReadBinary(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req smbTargetRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeSmbError(w, http.StatusBadRequest, &smbCodedError{failure: "FAILED", message: err.Error()})
+		return
+	}
+	maxBytes := clampBinaryMaxBytes(req.MaxBytes)
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+
+	fullPath := resolveShareRelativePath(req.BasePath, req.RelativePath)
+	var data []byte
+	var found bool
+	var tooLarge bool
+	err := b.withMountedShare(ctx, req, func(share *smb2.Share) error {
+		f, err := share.Open(fullPath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				found = false
+				return nil
+			}
+			return err
+		}
+		defer f.Close()
+		buf, exceeded, err := readBinaryLimited(f, maxBytes)
+		if err != nil {
+			return err
+		}
+		found = true
+		if exceeded {
+			tooLarge = true
+			return nil
+		}
+		data = buf
+		return nil
+	})
+	if err != nil {
+		writeSmbError(w, http.StatusBadGateway, err)
+		return
+	}
+	if !found {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	if tooLarge {
+		writeSmbError(
+			w,
+			http.StatusRequestEntityTooLarge,
+			&smbCodedError{failure: "FAILED", message: fmt.Sprintf("file exceeds maximum binary read size (%d bytes)", maxBytes)},
+		)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(data)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
 }
 
 func (b *Bridge) handleSmbListShares(w http.ResponseWriter, r *http.Request) {

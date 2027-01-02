@@ -44,6 +44,7 @@ import com.nuvio.tv.R
 import com.nuvio.tv.data.mediaserver.ServerCapability
 import com.nuvio.tv.data.mediaserver.ServerLibrary
 import com.nuvio.tv.data.mediaserver.messageRes
+import com.nuvio.tv.data.mediaserver.smb.SmbExcludedEntry
 import com.nuvio.tv.data.mediaserver.smb.SmbFolderConfig
 import com.nuvio.tv.data.mediaserver.smb.SmbProvider
 import com.nuvio.tv.data.mediaserver.supports
@@ -67,6 +68,8 @@ internal fun MediaServerSettingsContent(
     val smbSummaries by viewModel.smbSummaries.collectAsStateWithLifecycle()
     val favoriteBrowseFolder by viewModel.favoriteBrowseFolder.collectAsStateWithLifecycle()
     val activeRefreshOp by viewModel.activeRefreshOp.collectAsStateWithLifecycle()
+    val activeLibraryScanId by viewModel.activeLibraryScanId.collectAsStateWithLifecycle()
+    val excludedItemsMap by viewModel.excludedItems.collectAsStateWithLifecycle()
     val connection = uiState.connections.firstOrNull { it.id == connectionId }
     if (connection == null) {
         LaunchedEffect(Unit) { onBack() }
@@ -78,9 +81,13 @@ internal fun MediaServerSettingsContent(
     val isSmb = connection.providerId == SmbProvider.ID
     val activeProgress = smbProgress[connection.id]
     val summary = smbSummaries[connection.id]
+    val excludedItems = excludedItemsMap[connection.id].orEmpty()
     LaunchedEffect(connection.id, isSmb) {
-        if (isSmb && smbSummaries[connection.id] == null) {
-            viewModel.ensureSmbSummaryLoaded(connection.id)
+        if (isSmb) {
+            if (smbSummaries[connection.id] == null) {
+                viewModel.ensureSmbSummaryLoaded(connection.id)
+            }
+            viewModel.loadExcludedItems(connection.id)
         }
     }
     val providerName = provider?.displayName ?: connection.providerId
@@ -89,6 +96,8 @@ internal fun MediaServerSettingsContent(
     var editingKindLibrary by remember { mutableStateOf<ServerLibrary?>(null) }
     var loadingSubfolders by remember { mutableStateOf(false) }
     var subfolderEditorState by remember { mutableStateOf<Pair<ServerLibrary, List<SmbFolderConfig>>?>(null) }
+    var showHiddenItemsDialog by remember { mutableStateOf(false) }
+    var pinSubfolderLibrary by remember { mutableStateOf<ServerLibrary?>(null) }
 
     val folderSummary = connection.folderSummary()
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -174,13 +183,51 @@ internal fun MediaServerSettingsContent(
                                 onToggle = { viewModel.setLibrarySelected(connection.id, library.id, !library.selected) }
                             )
                             if (isSmb) {
-                                if (!library.browseOnly) {
+                                if (!library.browseOnly && library.selected) {
                                     SettingsActionRow(
                                         title = "${library.name}: Content Type",
                                         subtitle = "Choose whether this folder holds films, TV series, or both",
                                         value = library.kind.smbDisplayLabel(),
                                         enabled = connection.enabled,
                                         onClick = { editingKindLibrary = library }
+                                    )
+                                    val isThisLibScanning = refreshing == connection.id &&
+                                        activeLibraryScanId == library.id
+                                    SettingsActionRow(
+                                        title = if (isThisLibScanning) "Stop Scan: ${library.name}" else "Scan ${library.name} for New Videos",
+                                        subtitle = if (isThisLibScanning) {
+                                            "Tap to stop — scanned items are kept"
+                                        } else {
+                                            "Scan only this folder and add newly found videos to your library"
+                                        },
+                                        value = if (isThisLibScanning) "Stop Scan" else null,
+                                        leadingIcon = if (isThisLibScanning) Icons.Default.Close else Icons.Default.Sync,
+                                        enabled = connection.enabled && (refreshing == null || isThisLibScanning),
+                                        onClick = {
+                                            if (isThisLibScanning) {
+                                                viewModel.stopRescanSmb(connection.id)
+                                            } else {
+                                                viewModel.rescanSmbLibrary(
+                                                    connectionId = connection.id,
+                                                    libraryId = library.id,
+                                                    onDone = { result ->
+                                                        result.onSuccess { added ->
+                                                            val suffix = when (added) {
+                                                                0 -> "no new videos"
+                                                                1 -> "1 new video added"
+                                                                else -> "$added new videos added"
+                                                            }
+                                                            Toast.makeText(context, "${library.name}: $suffix", Toast.LENGTH_SHORT).show()
+                                                        }.onFailure { err ->
+                                                            Toast.makeText(context, err.message ?: "Scan failed", Toast.LENGTH_SHORT).show()
+                                                        }
+                                                    },
+                                                    onStopped = {
+                                                        Toast.makeText(context, "Scan stopped for ${library.name}.", Toast.LENGTH_SHORT).show()
+                                                    }
+                                                )
+                                            }
+                                        }
                                     )
                                 }
                                 SettingsActionRow(
@@ -215,34 +262,41 @@ internal fun MediaServerSettingsContent(
                                     enabled = connection.enabled,
                                     onToggle = { viewModel.setLibraryBrowseOnly(connection.id, library.id, !library.browseOnly) }
                                 )
-                                if (library.browseOnly) {
-                                    val isPinned = favoriteBrowseFolder?.connectionId == connection.id &&
-                                        favoriteBrowseFolder?.libraryId == library.id
-                                    SettingsActionRow(
-                                        title = "Browse ${library.name}",
-                                        subtitle = "Open unindexed SMB folder browser",
-                                        leadingIcon = Icons.Default.FolderOpen,
-                                        onClick = { onBrowseSmbFolder(connection.id, library.id, library.name) }
-                                    )
-                                    SettingsToggleRow(
-                                        title = "Pin ${library.name} to Home",
-                                        subtitle = if (isPinned) {
-                                            "Pinned as your Home favorite folder"
-                                        } else {
-                                            "Show a shortcut to this browse-only folder on Modern Home"
-                                        },
-                                        checked = isPinned,
-                                        enabled = connection.enabled,
-                                        onToggle = {
-                                            viewModel.toggleFavoriteBrowseFolder(
-                                                connectionId = connection.id,
-                                                libraryId = library.id,
-                                                libraryName = library.name,
-                                                serverName = connection.name
-                                            )
-                                        }
-                                    )
-                                }
+                                val isPinnedRoot = favoriteBrowseFolder?.connectionId == connection.id &&
+                                    favoriteBrowseFolder?.libraryId.equals(library.id, ignoreCase = true) &&
+                                    favoriteBrowseFolder?.relativePath.isNullOrBlank()
+                                SettingsActionRow(
+                                    title = "Browse ${library.name}",
+                                    subtitle = if (library.browseOnly) "Open unindexed SMB folder browser" else "Browse folder files & subfolders",
+                                    leadingIcon = Icons.Default.FolderOpen,
+                                    onClick = { onBrowseSmbFolder(connection.id, library.id, library.name) }
+                                )
+                                SettingsToggleRow(
+                                    title = "Pin ${library.name} to Home",
+                                    subtitle = when {
+                                        isPinnedRoot -> "Pinned directly on Modern Home"
+                                        library.browseOnly -> "Show a shortcut to this browse-only folder on Modern Home"
+                                        else -> "Show direct access to this library directory on Modern Home"
+                                    },
+                                    checked = isPinnedRoot,
+                                    enabled = connection.enabled,
+                                    onToggle = {
+                                        viewModel.toggleFavoriteBrowseFolder(
+                                            connectionId = connection.id,
+                                            libraryId = library.id,
+                                            libraryName = library.name,
+                                            serverName = connection.name,
+                                            openAsCatalog = !library.browseOnly
+                                        )
+                                    }
+                                )
+                                SettingsActionRow(
+                                    title = "Choose Subfolder to Pin to Home",
+                                    subtitle = "Pick any folder inside ${library.name} for direct access on Home",
+                                    leadingIcon = Icons.Default.FolderOpen,
+                                    enabled = connection.enabled,
+                                    onClick = { pinSubfolderLibrary = library }
+                                )
                             }
                         }
                     }
@@ -353,6 +407,21 @@ internal fun MediaServerSettingsContent(
                                 onClick = { onBrowseSmbFolder(connection.id, "", connection.name) }
                             )
                         }
+                        item(key = "smb_hidden_entries") {
+                            SettingsActionRow(
+                                title = "Hidden Library Entries (${excludedItems.size})",
+                                subtitle = if (excludedItems.isEmpty()) {
+                                    "Entries removed from Nuvio's library (files on disk untouched)"
+                                } else {
+                                    "Restore hidden entries so the next scan includes them again"
+                                },
+                                leadingIcon = Icons.AutoMirrored.Filled.Undo,
+                                onClick = {
+                                    viewModel.loadExcludedItems(connection.id)
+                                    showHiddenItemsDialog = true
+                                }
+                            )
+                        }
                     }
                     item(key = "server_refresh") {
                         SettingsActionRow(
@@ -461,6 +530,199 @@ internal fun MediaServerSettingsContent(
                     primary = true
                 )
             }
+        }
+    }
+
+    if (showHiddenItemsDialog) {
+        HiddenLibraryEntriesDialog(
+            items = excludedItems,
+            onRestore = { entry ->
+                viewModel.restoreExcludedItem(connection.id, entry.itemId) { ok ->
+                    Toast.makeText(
+                        context,
+                        if (ok) "Restored \"${entry.title}\". Rescan to re-add it." else "Could not restore item",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            },
+            onRestoreAll = {
+                viewModel.restoreAllExcludedItems(connection.id) { count ->
+                    Toast.makeText(
+                        context,
+                        if (count > 0) "Restored $count hidden entries. Rescan to re-add them." else "No hidden entries to restore",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            },
+            onDismiss = { showHiddenItemsDialog = false }
+        )
+    }
+
+    pinSubfolderLibrary?.let { library ->
+        PinSubfolderToHomeDialog(
+            rootPath = library.id,
+            rootName = library.name,
+            onLoadSubfolders = { path -> viewModel.listSmbSubfolders(connection.id, path) },
+            onPin = { chosenPath, chosenTitle ->
+                viewModel.pinHomeDirectory(
+                    connectionId = connection.id,
+                    libraryId = library.id,
+                    title = chosenTitle,
+                    serverName = connection.name,
+                    relativePath = chosenPath.takeIf { !it.equals(library.id, ignoreCase = true) },
+                    openAsCatalog = chosenPath.equals(library.id, ignoreCase = true) && !library.browseOnly
+                )
+                pinSubfolderLibrary = null
+                Toast.makeText(context, "Pinned \"$chosenTitle\" to Home", Toast.LENGTH_SHORT).show()
+            },
+            onDismiss = { pinSubfolderLibrary = null }
+        )
+    }
+}
+
+@Composable
+private fun HiddenLibraryEntriesDialog(
+    items: List<SmbExcludedEntry>,
+    onRestore: (SmbExcludedEntry) -> Unit,
+    onRestoreAll: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    NuvioDialog(
+        onDismiss = onDismiss,
+        title = "Hidden Library Entries",
+        subtitle = "Items removed ONLY from Nuvio's library (files on disk are untouched).",
+        width = 680.dp
+    ) {
+        if (items.isEmpty()) {
+            Text(
+                text = "No hidden library entries.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = NuvioTheme.colors.TextSecondary
+            )
+        } else {
+            Box(modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp)) {
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(items, key = { it.itemId }) { entry ->
+                        SettingsActionRow(
+                            title = entry.title.ifBlank { entry.itemId },
+                            subtitle = entry.filePaths.firstOrNull() ?: entry.itemId,
+                            value = "Restore",
+                            leadingIcon = Icons.AutoMirrored.Filled.Undo,
+                            onClick = { onRestore(entry) }
+                        )
+                    }
+                }
+            }
+        }
+        SettingsDialogActionRow {
+            if (items.isNotEmpty()) {
+                SettingsDialogActionButton(
+                    text = "Restore All",
+                    onClick = onRestoreAll
+                )
+            }
+            SettingsDialogActionButton(text = "Close", onClick = onDismiss, primary = true)
+        }
+    }
+}
+
+@Composable
+private fun PinSubfolderToHomeDialog(
+    rootPath: String,
+    rootName: String,
+    onLoadSubfolders: suspend (String) -> List<com.nuvio.tv.data.mediaserver.smb.SmbFileEntry>,
+    onPin: (path: String, title: String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var currentPath by remember(rootPath) { mutableStateOf(rootPath) }
+    var currentTitle by remember(rootPath, rootName) { mutableStateOf(rootName) }
+    var subfolders by remember { mutableStateOf<List<com.nuvio.tv.data.mediaserver.smb.SmbFileEntry>>(emptyList()) }
+    var loading by remember { mutableStateOf(true) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(currentPath) {
+        loading = true
+        error = null
+        try {
+            subfolders = onLoadSubfolders(currentPath)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (err: Throwable) {
+            error = err.message ?: "Unable to list subfolders"
+            subfolders = emptyList()
+        } finally {
+            loading = false
+        }
+    }
+
+    NuvioDialog(
+        onDismiss = onDismiss,
+        title = "Pin Directory to Home",
+        subtitle = "/$currentPath",
+        width = 660.dp
+    ) {
+        Box(modifier = Modifier.fillMaxWidth().heightIn(max = 340.dp)) {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (!currentPath.equals(rootPath, ignoreCase = true)) {
+                    item(key = "pin_parent") {
+                        SettingsActionRow(
+                            title = "..",
+                            subtitle = "Parent folder",
+                            leadingIcon = Icons.AutoMirrored.Filled.Undo,
+                            onClick = {
+                                val parent = currentPath.substringBeforeLast('/', "")
+                                currentPath = if (rootPath.isNotEmpty() &&
+                                    !parent.equals(rootPath, ignoreCase = true) &&
+                                    !parent.startsWith("$rootPath/", ignoreCase = true)
+                                ) rootPath else parent
+                                currentTitle = if (currentPath.equals(rootPath, ignoreCase = true)) rootName else currentPath.substringAfterLast('/')
+                            }
+                        )
+                    }
+                }
+                when {
+                    loading -> item(key = "loading") {
+                        Text(
+                            text = "Loading folders…",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = NuvioTheme.colors.TextSecondary
+                        )
+                    }
+                    error != null -> item(key = "error") {
+                        Text(
+                            text = error.orEmpty(),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = NuvioTheme.colors.Error
+                        )
+                    }
+                    subfolders.isEmpty() -> item(key = "empty") {
+                        Text(
+                            text = "No subfolders inside this directory.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = NuvioTheme.colors.TextSecondary
+                        )
+                    }
+                    else -> items(subfolders, key = { it.relativePath }) { entry ->
+                        SettingsActionRow(
+                            title = entry.name,
+                            subtitle = "Open folder",
+                            leadingIcon = Icons.Default.FolderOpen,
+                            onClick = {
+                                currentPath = entry.relativePath
+                                currentTitle = entry.name
+                            }
+                        )
+                    }
+                }
+            }
+        }
+        SettingsDialogActionRow {
+            SettingsDialogActionButton(text = stringResource(R.string.action_cancel), onClick = onDismiss)
+            SettingsDialogActionButton(
+                text = "Pin This Folder",
+                primary = true,
+                onClick = { onPin(currentPath, currentTitle.ifBlank { rootName }) }
+            )
         }
     }
 }

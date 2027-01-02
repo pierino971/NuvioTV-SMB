@@ -625,11 +625,30 @@ internal fun PlayerRuntimeController.initializePlayer(
                             "budgetMb=$budgetMbEffective host=${url.safeHost()}"
                 )
                 effectiveBackBufferDurationMs = backBufferMsAtBuild
+                val useNativeAllocator =
+                    com.nuvio.tv.core.player.Tx3MiniPlaybackPolicy.effectiveCustomBufferAllocatorNative()
+                val rawEffectiveBudgetBytes = if (useNativeAllocator) {
+                    budgetBytes
+                } else {
+                    com.nuvio.tv.core.player.Tx3MiniPlaybackPolicy.capJavaHeapBufferBytes(
+                        requestedBytes = budgetBytes.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                        maxHeapBytes = Runtime.getRuntime().maxMemory()
+                    ).toLong()
+                }
+                val effectiveBudgetBytes = if (isLowRamDevice && !budgetManaged) {
+                    val safeNativeCapBytes = com.nuvio.tv.core.player.Tx3MiniPlaybackPolicy
+                        .safeNativeMemoryLimitMb(
+                            NuvioExoPlayerPerformanceHelper.getDevicePhysicalRamBytes(context)
+                        ).toLong() * 1024L * 1024L
+                    rawEffectiveBudgetBytes.coerceAtMost(safeNativeCapBytes)
+                } else {
+                    rawEffectiveBudgetBytes
+                }
                 val allocator = androidx.media3.exoplayer.upstream.DefaultAllocator(
                     true,
                     C.DEFAULT_BUFFER_SEGMENT_SIZE,
                     64,
-                    playerSettings.nuvioPerformanceModeEnabled
+                    useNativeAllocator
                 )
                 // Both engines report through the same sampler, so whichever built last owns it.
                 NuvioExoPlayerPerformanceHelper.liveAllocator = allocator
@@ -645,7 +664,7 @@ internal fun PlayerRuntimeController.initializePlayer(
                     prioritizeTimeOverSizeThresholds = true,
                     backBufferDurationMs = backBufferMsAtBuild,
                     retainBackBufferFromKeyframe = true,
-                    budgetBytes = budgetBytes,
+                    budgetBytes = effectiveBudgetBytes,
                     allocator = allocator
                 ).also { currentBitrateAwareLoadControl = it }
             } else {
@@ -1162,6 +1181,7 @@ internal fun PlayerRuntimeController.initializePlayer(
                     .setMediaSourceFactory(DefaultMediaSourceFactory(playerDataSourceFactory, effectiveExtractorsFactory))
                     .setRenderersFactory(renderersFactory)
                     .setLoadControl(loadControl)
+                    .setWakeMode(C.WAKE_MODE_NETWORK)
                     .setReleaseTimeoutMs(PLAYER_RELEASE_TIMEOUT_MS)
                     .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF)
                     .build()
@@ -1198,6 +1218,7 @@ internal fun PlayerRuntimeController.initializePlayer(
                     .setLoadControl(loadControl)
                     .setTrackSelector(trackSelector!!)
                     .setMediaSourceFactory(DefaultMediaSourceFactory(playerDataSourceFactory, effectiveExtractorsFactory))
+                    .setWakeMode(C.WAKE_MODE_NETWORK)
                     .setReleaseTimeoutMs(PLAYER_RELEASE_TIMEOUT_MS)
                     .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF)
                     .buildWithAssSupportCompat(
@@ -2364,7 +2385,7 @@ internal fun PlayerRuntimeController.resetLoadingOverlayForNewStream() {
     endDetectionArmed = false
     mpvEofSeenClear = false
     exoEndOverrunHandled = false
-    hasMarkedCurrentEpisodeCompleted = false
+    hasMarkedCurrentEpisodeCompleted.set(false)
     shouldEnforceAutoplayOnFirstReady = true
     userPausedManually = false
     timeoutRecoveryAttempts = 0

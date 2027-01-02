@@ -57,4 +57,5 @@ interface LibraryRepository {
     suspend fun reorderPersonalLists(orderedListIds: List<String>, source: LibrarySourceMode)
     suspend fun refreshNow()
     suspend fun applyAutomaticStatusChanges(profileId: Int, changes: List<LibraryStatusChange>)
+    suspend fun removeServerItemLocally(itemId: String, itemType: String)
 }

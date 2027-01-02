@@ -227,7 +227,14 @@ class LibraryRepositoryImpl @Inject constructor(
     ): TrackingMembershipApplyResult {
         val provider = sourceMode.first().providerId?.let(trackingProviders::provider)
         if (provider != null) {
-            if (item.isServerItem) throw IllegalStateException(appContext.getString(R.string.library_server_title_unsupported))
+            if (item.isServerItem) {
+                val profileId = profileManager.activeProfileId.value
+                if (libraryPreferences.containsItem(item.itemId, item.itemType, profileId)) {
+                    libraryPreferences.removeItem(item.itemId, item.itemType, profileId)
+                    return TrackingMembershipApplyResult()
+                }
+                throw IllegalStateException(appContext.getString(R.string.library_server_title_unsupported))
+            }
             val currentMembership = provider.getMembershipSnapshot(item).listMembership
             val changes = ListMembershipChanges(
                 provider.toggledDefaultMembership(currentMembership)
@@ -393,6 +400,15 @@ class LibraryRepositoryImpl @Inject constructor(
 
     override suspend fun applyAutomaticStatusChanges(profileId: Int, changes: List<LibraryStatusChange>) {
         if (libraryPreferences.applyStatusChanges(changes, profileId)) triggerRemoteSync(profileId)
+    }
+
+    override suspend fun removeServerItemLocally(itemId: String, itemType: String) {
+        val profileId = profileManager.activeProfileId.value
+        libraryPreferences.removeItem(
+            itemId = itemId,
+            itemType = itemType,
+            profileId = profileId
+        )
     }
 
     override suspend fun createPersonalList(name: String, description: String?, privacy: LibraryListPrivacy, source: LibrarySourceMode) {

@@ -60,6 +60,13 @@ internal class BridgeSmbTransport(
         maxBytes: Int
     ): String? = client().smbReadText(location, credentials, relativePath, maxBytes)
 
+    override suspend fun readBinaryFile(
+        location: SmbLocation,
+        credentials: SmbCredentials,
+        relativePath: String,
+        maxBytes: Int
+    ): ByteArray? = client().smbReadBinary(location, credentials, relativePath, maxBytes)
+
     override suspend fun listShares(
         host: String,
         port: Int,

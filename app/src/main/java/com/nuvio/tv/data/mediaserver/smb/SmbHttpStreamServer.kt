@@ -84,6 +84,9 @@ internal class SmbHttpStreamServer(
     private var executor: ExecutorService? = null
 
     @Volatile
+    private var artworkExecutor: ExecutorService? = null
+
+    @Volatile
     private var prefetchExecutor: ExecutorService? = null
 
     val port: Int
@@ -141,6 +144,8 @@ internal class SmbHttpStreamServer(
         acceptThread = null
         runCatching { executor?.shutdownNow() }
         executor = null
+        runCatching { artworkExecutor?.shutdownNow() }
+        artworkExecutor = null
         runCatching { prefetchExecutor?.shutdownNow() }
         prefetchExecutor = null
     }
@@ -157,11 +162,19 @@ internal class SmbHttpStreamServer(
         val pool = Executors.newFixedThreadPool(runtimeMaxWorkerThreads()) { runnable ->
             Thread(runnable, "nuvio-smb-http-${threadCounter.getAndIncrement()}").apply {
                 isDaemon = true
+                priority = (Thread.NORM_PRIORITY + 1).coerceAtMost(Thread.MAX_PRIORITY)
+            }
+        }
+        val artPool = Executors.newFixedThreadPool(ARTWORK_WORKER_THREADS) { runnable ->
+            Thread(runnable, "nuvio-smb-art-${threadCounter.getAndIncrement()}").apply {
+                isDaemon = true
+                priority = Thread.NORM_PRIORITY
             }
         }
         val prefetchPool = Executors.newFixedThreadPool(runtimeMaxWorkerThreads()) { runnable ->
             Thread(runnable, "nuvio-smb-prefetch-${threadCounter.getAndIncrement()}").apply {
                 isDaemon = true
+                priority = (Thread.NORM_PRIORITY + 1).coerceAtMost(Thread.MAX_PRIORITY)
             }
         }
         val acceptor = Thread(
@@ -169,7 +182,9 @@ internal class SmbHttpStreamServer(
                 while (!socket.isClosed && !closed.get()) {
                     try {
                         val client = socket.accept()
-                        pool.execute { handleClient(client) }
+                        runCatching { client.soTimeout = 2_000 }
+                        runCatching { client.tcpNoDelay = true }
+                        dispatchIncomingClient(client, pool, artPool)
                     } catch (_: SocketException) {
                         break
                     } catch (error: Throwable) {
@@ -187,20 +202,56 @@ internal class SmbHttpStreamServer(
 
         serverSocket = socket
         executor = pool
+        artworkExecutor = artPool
         prefetchExecutor = prefetchPool
         acceptThread = acceptor
         started.set(true)
         runCatching { Log.i("SmbHttpStreamServer", "SMB loopback streaming proxy listening on 127.0.0.1:${socket.localPort}") }
     }
 
-    private fun handleClient(socket: Socket) {
+    private fun dispatchIncomingClient(
+        socket: Socket,
+        videoPool: ExecutorService,
+        artPool: ExecutorService,
+    ) {
+        var handedOff = false
+        try {
+            val input = BufferedInputStream(socket.getInputStream(), 8192)
+            val requestLine = readAsciiLine(input) ?: return
+            val parts = requestLine.split(' ')
+            if (parts.size < 2) {
+                socket.use { conn ->
+                    val output = BufferedOutputStream(conn.getOutputStream(), runtimeOutputBufferSize())
+                    writeError(output, 400, "Bad Request")
+                }
+                return
+            }
+            val rawPath = parts[1].substringBefore('?')
+            val targetPool = if (rawPath.startsWith(SmbArtworkLink.PATH_PREFIX)) artPool else videoPool
+            targetPool.execute {
+                handleClient(socket, preReadRequestLine = requestLine, preBufferedInput = input)
+            }
+            handedOff = true
+        } catch (_: Throwable) {
+            if (!handedOff) runCatching { socket.close() }
+        } finally {
+            if (!handedOff) runCatching { socket.close() }
+        }
+    }
+
+    private fun handleClient(
+        socket: Socket,
+        preReadRequestLine: String? = null,
+        preBufferedInput: BufferedInputStream? = null,
+    ) {
         socket.use { conn ->
             conn.soTimeout = 30_000
             conn.tcpNoDelay = true
-            val input = BufferedInputStream(conn.getInputStream(), 8192)
+            runCatching { conn.sendBufferSize = 256 * 1024 }
+            val input = preBufferedInput ?: BufferedInputStream(conn.getInputStream(), 8192)
             val output = BufferedOutputStream(conn.getOutputStream(), runtimeOutputBufferSize())
 
-            val requestLine = readAsciiLine(input) ?: return
+            val requestLine = preReadRequestLine ?: readAsciiLine(input) ?: return
             val parts = requestLine.split(' ')
             if (parts.size < 2) {
                 writeError(output, 400, "Bad Request")
@@ -379,17 +430,13 @@ internal class SmbHttpStreamServer(
                         readAheadSlots = runtimeReadAheadSlots(),
                         executor = readAheadPool,
                     ).use { readAhead ->
-                        var firstChunkFlushed = false
                         while (true) {
                             val chunk = readAhead.takeNext()
                             chunk.error?.let { throw it }
                             if (chunk.length <= 0) break
                             try {
                                 output.write(chunk.buffer, 0, chunk.length)
-                                if (!firstChunkFlushed) {
-                                    output.flush()
-                                    firstChunkFlushed = true
-                                }
+                                output.flush()
                             } finally {
                                 readAhead.recycle(chunk.buffer)
                             }
@@ -487,6 +534,7 @@ internal class SmbHttpStreamServer(
 
     companion object {
         private const val MAX_WORKER_THREADS = 8
+        private const val ARTWORK_WORKER_THREADS = 2
         private const val MAX_PREFETCH_THREADS = MAX_WORKER_THREADS
         private const val OUTPUT_BUFFER_SIZE = 128 * 1024
         private const val SMALL_STREAM_CHUNK_SIZE = 64 * 1024
@@ -502,7 +550,7 @@ internal class SmbHttpStreamServer(
             if (AppMemoryPressure.isConstrainedHeap()) 4 else MAX_WORKER_THREADS
 
         internal fun runtimeOutputBufferSize(): Int =
-            if (AppMemoryPressure.isConstrainedHeap()) 32 * 1024 else OUTPUT_BUFFER_SIZE
+            if (AppMemoryPressure.isConstrainedHeap()) 64 * 1024 else OUTPUT_BUFFER_SIZE
 
         internal fun runtimeStreamChunkSize(): Int =
             if (AppMemoryPressure.isConstrainedHeap()) 256 * 1024 else ANDROID_STREAM_CHUNK_SIZE

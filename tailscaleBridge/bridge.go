@@ -31,21 +31,23 @@ type PeerInfo struct {
 	HostName    string   `json:"hostName"`
 	DNSName     string   `json:"dnsName"`
 	TailscaleIP string   `json:"tailscaleIp"`
+	AllIPs      []string `json:"allIps,omitempty"`
 	Online      bool     `json:"online"`
 	OS          string   `json:"os"`
 	Routes      []string `json:"routes,omitempty"`
 }
 
 type StatusSnapshot struct {
-	State       string     `json:"state"`
-	AuthURL     string     `json:"authUrl,omitempty"`
-	SelfIP      string     `json:"selfIp,omitempty"`
-	Hostname    string     `json:"hostname,omitempty"`
-	TailnetName string     `json:"tailnetName,omitempty"`
-	SocksPort   int        `json:"socksPort"`
-	Peers       []PeerInfo `json:"peers"`
-	Error       string     `json:"error,omitempty"`
-	RecentLogs  []string   `json:"recentLogs,omitempty"`
+	State         string     `json:"state"`
+	AuthURL       string     `json:"authUrl,omitempty"`
+	SelfIP        string     `json:"selfIp,omitempty"`
+	Hostname      string     `json:"hostname,omitempty"`
+	TailnetName   string     `json:"tailnetName,omitempty"`
+	SocksPort     int        `json:"socksPort"`
+	Peers         []PeerInfo `json:"peers"`
+	Error         string     `json:"error,omitempty"`
+	LastDialError string     `json:"lastDialError,omitempty"`
+	RecentLogs    []string   `json:"recentLogs,omitempty"`
 }
 
 const (
@@ -92,11 +94,14 @@ type Bridge struct {
 	hostname    string
 	state       string
 	authURL     string
-	selfIP      string
-	tailnetName string
-	lastError   string
-	peers       []PeerInfo
-	closed      bool
+	selfIP          string
+	tailnetName     string
+	lastError       string
+	lastDialError   string
+	lastDialErrors  map[string]string
+	peers           []PeerInfo
+	closed          bool
+	routeAllApplied atomic.Bool
 
 	logMu      sync.Mutex
 	recentLogs []string
@@ -227,9 +232,11 @@ func StartBridge(defaultStateDir string) (*Bridge, error) {
 	mux.HandleFunc("/v1/start", b.requireAuth(b.handleStart))
 	mux.HandleFunc("/v1/stop", b.requireAuth(b.handleStop))
 	mux.HandleFunc("/v1/logout", b.requireAuth(b.handleLogout))
+	mux.HandleFunc("/v1/probe", b.requireAuth(b.handleProbe))
 	mux.HandleFunc("/v1/smb/test", b.requireAuth(b.handleSmbTest))
 	mux.HandleFunc("/v1/smb/list", b.requireAuth(b.handleSmbList))
 	mux.HandleFunc("/v1/smb/read-text", b.requireAuth(b.handleSmbReadText))
+	mux.HandleFunc("/v1/smb/read-binary", b.requireAuth(b.handleSmbReadBinary))
 	mux.HandleFunc("/v1/smb/list-shares", b.requireAuth(b.handleSmbListShares))
 	mux.HandleFunc("/v1/smb/open-stream", b.requireAuth(b.handleSmbOpenStream))
 	mux.HandleFunc("/v1/smb/release-stream", b.requireAuth(b.handleSmbReleaseStream))
@@ -363,7 +370,9 @@ func (b *Bridge) StopTailscale() error {
 	b.selfIP = ""
 	b.tailnetName = ""
 	b.lastError = ""
+	b.lastDialError = ""
 	b.peers = []PeerInfo{}
+	b.routeAllApplied.Store(false)
 	b.mu.Unlock()
 
 	if cancel != nil {
@@ -423,18 +432,7 @@ func (b *Bridge) monitorTailscale(ctx context.Context, srv *tsnet.Server) {
 	// (tsnet defaults RouteAll=false on macOS and Linux, which blocks reaching remote LAN IPs
 	// such as 192.168.x.y via a Tailscale subnet router). Retry once connected in case
 	// preferences were not persisted prior to initial login.
-	var routeAllApplied atomic.Bool
-	applyRouteAll := func() {
-		prefsCtx, prefsCancel := context.WithTimeout(ctx, 4*time.Second)
-		defer prefsCancel()
-		if _, err := lc.EditPrefs(prefsCtx, &ipn.MaskedPrefs{
-			Prefs:       ipn.Prefs{RouteAll: true},
-			RouteAllSet: true,
-		}); err == nil {
-			routeAllApplied.Store(true)
-		}
-	}
-	applyRouteAll()
+	b.tryApplyRouteAll(ctx, srv)
 
 	refresh := func() {
 		statusCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
@@ -455,15 +453,15 @@ func (b *Bridge) monitorTailscale(ctx context.Context, srv *tsnet.Server) {
 		switch st.BackendState {
 		case "Running":
 			mappedState = "connected"
-			if !routeAllApplied.Load() {
-				applyRouteAll()
+			if !b.routeAllApplied.Load() {
+				b.tryApplyRouteAll(ctx, srv)
 			}
 		case "NeedsLogin", "NeedsMachineAuth":
 			mappedState = "needs_login"
-			routeAllApplied.Store(false)
+			b.routeAllApplied.Store(false)
 		case "Stopped", "NoState":
 			mappedState = "stopped"
-			routeAllApplied.Store(false)
+			b.routeAllApplied.Store(false)
 		}
 
 		var selfIP string
@@ -484,10 +482,11 @@ func (b *Bridge) monitorTailscale(ctx context.Context, srv *tsnet.Server) {
 				continue
 			}
 			var ip string
+			allIPs := make([]string, 0, len(p.TailscaleIPs))
 			for _, candidate := range p.TailscaleIPs {
-				if candidate.Is4() {
+				allIPs = append(allIPs, candidate.String())
+				if ip == "" && candidate.Is4() {
 					ip = candidate.String()
-					break
 				}
 			}
 			if ip == "" {
@@ -507,6 +506,7 @@ func (b *Bridge) monitorTailscale(ctx context.Context, srv *tsnet.Server) {
 				HostName:    p.HostName,
 				DNSName:     strings.TrimSuffix(p.DNSName, "."),
 				TailscaleIP: ip,
+				AllIPs:      allIPs,
 				Online:      p.Online,
 				OS:          p.OS,
 				Routes:      routes,
@@ -588,23 +588,172 @@ func (b *Bridge) monitorTailscale(ctx context.Context, srv *tsnet.Server) {
 	}
 }
 
+func (b *Bridge) tryApplyRouteAll(ctx context.Context, srv *tsnet.Server) bool {
+	if srv == nil {
+		return false
+	}
+	lc, err := srv.LocalClient()
+	if err != nil {
+		return false
+	}
+	prefsCtx, prefsCancel := context.WithTimeout(ctx, 4*time.Second)
+	defer prefsCancel()
+	if _, err := lc.EditPrefs(prefsCtx, &ipn.MaskedPrefs{
+		Prefs:       ipn.Prefs{RouteAll: true},
+		RouteAllSet: true,
+	}); err == nil {
+		b.routeAllApplied.Store(true)
+		return true
+	}
+	return false
+}
+
+func normalizeDialErrorHost(target string) string {
+	host, _, err := net.SplitHostPort(target)
+	if err != nil {
+		host = target
+	}
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(strings.Trim(host, "[]"))), ".")
+}
+
+func joinCleanHostPort(host string, port int) string {
+	if port <= 0 {
+		port = 445
+	}
+	clean := strings.TrimSpace(strings.Trim(strings.TrimSpace(host), "[]"))
+	return net.JoinHostPort(clean, strconv.Itoa(port))
+}
+
+func (b *Bridge) recordDialError(target string, err error) {
+	if err == nil {
+		return
+	}
+	msg := strings.TrimSpace(fmt.Sprintf("%s: %v", target, err))
+	hostKey := normalizeDialErrorHost(target)
+	b.mu.Lock()
+	if b.lastDialErrors == nil {
+		b.lastDialErrors = make(map[string]string)
+	}
+	if hostKey != "" {
+		b.lastDialErrors[hostKey] = msg
+	}
+	b.lastDialError = msg
+	b.mu.Unlock()
+}
+
+func (b *Bridge) clearDialError() {
+	b.mu.Lock()
+	b.lastDialError = ""
+	b.lastDialErrors = nil
+	b.mu.Unlock()
+}
+
+func (b *Bridge) clearDialErrorFor(target string) {
+	hostKey := normalizeDialErrorHost(target)
+	b.mu.Lock()
+	if hostKey != "" && b.lastDialErrors != nil {
+		if prev, ok := b.lastDialErrors[hostKey]; ok {
+			delete(b.lastDialErrors, hostKey)
+			if b.lastDialError == prev {
+				b.lastDialError = ""
+				for _, remaining := range b.lastDialErrors {
+					b.lastDialError = remaining
+					break
+				}
+			}
+		}
+	}
+	if len(b.lastDialErrors) == 0 {
+		b.lastDialError = ""
+	}
+	b.mu.Unlock()
+}
+
+func (b *Bridge) LastDialErrorFor(target string) string {
+	hostKey := normalizeDialErrorHost(target)
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if hostKey != "" && b.lastDialErrors != nil {
+		if msg, ok := b.lastDialErrors[hostKey]; ok {
+			return msg
+		}
+	}
+	return b.lastDialError
+}
+
 func (b *Bridge) Snapshot() StatusSnapshot {
 	b.mu.RLock()
 	peersCopy := make([]PeerInfo, len(b.peers))
 	copy(peersCopy, b.peers)
 	snap := StatusSnapshot{
-		State:       b.state,
-		AuthURL:     b.authURL,
-		SelfIP:      b.selfIP,
-		Hostname:    b.hostname,
-		TailnetName: b.tailnetName,
-		SocksPort:   b.socksPort,
-		Peers:       peersCopy,
-		Error:       b.lastError,
+		State:         b.state,
+		AuthURL:       b.authURL,
+		SelfIP:        b.selfIP,
+		Hostname:      b.hostname,
+		TailnetName:   b.tailnetName,
+		SocksPort:     b.socksPort,
+		Peers:         peersCopy,
+		Error:         b.lastError,
+		LastDialError: b.lastDialError,
 	}
 	b.mu.RUnlock()
 	snap.RecentLogs = b.snapshotLogs()
 	return snap
+}
+
+func resolveCandidateAddresses(address string, peers []PeerInfo) []string {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return []string{address}
+	}
+	trimmed := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(strings.Trim(host, "[]"))), ".")
+	if trimmed == "" {
+		return []string{address}
+	}
+	seen := make(map[string]struct{}, 4)
+	var v4, v6, other []string
+	addAddr := func(candidate string) {
+		c := strings.TrimSpace(strings.Trim(strings.TrimSpace(candidate), "[]"))
+		if c == "" {
+			return
+		}
+		joined := net.JoinHostPort(c, port)
+		if _, ok := seen[joined]; ok {
+			return
+		}
+		seen[joined] = struct{}{}
+		if parsed, parseErr := netip.ParseAddr(c); parseErr == nil {
+			if parsed.Unmap().Is4() {
+				v4 = append(v4, joined)
+			} else {
+				v6 = append(v6, joined)
+			}
+		} else {
+			other = append(other, joined)
+		}
+	}
+
+	if _, parseErr := netip.ParseAddr(trimmed); parseErr != nil {
+		for _, onlineFirst := range []bool{true, false} {
+			for _, p := range peers {
+				if p.Online != onlineFirst || !matchesPeerName(p, trimmed) {
+					continue
+				}
+				for _, ip := range p.AllIPs {
+					addAddr(ip)
+				}
+				if p.TailscaleIP != "" {
+					addAddr(p.TailscaleIP)
+				}
+			}
+		}
+	}
+	addAddr(host)
+	out := make([]string, 0, len(v4)+len(v6)+len(other))
+	out = append(out, v4...)
+	out = append(out, v6...)
+	out = append(out, other...)
+	return out
 }
 
 func (b *Bridge) DialTailscaleOnly(ctx context.Context, network, address string) (net.Conn, error) {
@@ -613,10 +762,159 @@ func (b *Bridge) DialTailscaleOnly(ctx context.Context, network, address string)
 	peers := b.peers
 	b.mu.RUnlock()
 	if srv == nil {
-		return nil, errors.New("tailscale is not started")
+		err := errors.New("tailscale is not started")
+		b.recordDialError(address, err)
+		return nil, err
 	}
-	resolved := b.resolveAddressWithPeers(address, peers)
-	return srv.Dial(ctx, network, resolved)
+	candidates := resolveCandidateAddresses(address, peers)
+	dialCandidates := func(label string) (net.Conn, error) {
+		var dialErr error
+		deadline, hasDeadline := ctx.Deadline()
+		for i, candidate := range candidates {
+			if ctx.Err() != nil {
+				if dialErr == nil {
+					dialErr = ctx.Err()
+				}
+				break
+			}
+			candCtx := ctx
+			var candCancel context.CancelFunc
+			if len(candidates) > 1 {
+				remainingCandidates := len(candidates) - i
+				var perAttempt time.Duration
+				if hasDeadline {
+					remaining := time.Until(deadline)
+					if remaining <= 0 {
+						dialErr = context.DeadlineExceeded
+						break
+					}
+					perAttempt = remaining / time.Duration(remainingCandidates)
+					if perAttempt < 2*time.Second {
+						perAttempt = remaining
+						if perAttempt > 2*time.Second {
+							perAttempt = 2 * time.Second
+						}
+					}
+				} else {
+					perAttempt = 10 * time.Second
+				}
+				candCtx, candCancel = context.WithTimeout(ctx, perAttempt)
+			}
+			conn, err := srv.Dial(candCtx, network, candidate)
+			if candCancel != nil {
+				candCancel()
+			}
+			if err == nil {
+				b.clearDialErrorFor(address)
+				return conn, nil
+			}
+			dialErr = err
+			b.appendLog("%s %s failed: %v", label, candidate, err)
+		}
+		return nil, dialErr
+	}
+	conn, lastErr := dialCandidates("tailscale dial")
+	if conn != nil {
+		return conn, nil
+	}
+	if !b.routeAllApplied.Load() && ctx.Err() == nil {
+		if b.tryApplyRouteAll(ctx, srv) {
+			retryConn, retryErr := dialCandidates("tailscale dial retry")
+			if retryConn != nil {
+				return retryConn, nil
+			}
+			if retryErr != nil {
+				lastErr = retryErr
+			}
+		}
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no candidate addresses available")
+	}
+	b.recordDialError(address, lastErr)
+	return nil, lastErr
+}
+
+func interfacesHaveNonLoopbackAddr(ifs []net.Interface) bool {
+	for i := range ifs {
+		if ifs[i].Flags&net.FlagUp == 0 || ifs[i].Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := ifs[i].Addrs()
+		if err != nil {
+			continue
+		}
+		if ifaceAddrsHaveNonLoopbackIP(addrs) {
+			return true
+		}
+	}
+	return false
+}
+
+func ifaceAddrsHaveNonLoopbackIP(addrs []net.Addr) bool {
+	for _, addr := range addrs {
+		var ip net.IP
+		switch v := addr.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if ip != nil && !ip.IsLoopback() && !ip.IsUnspecified() {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *Bridge) handleProbe(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Host string `json:"host"`
+		Port int    `json:"port"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	host := strings.TrimSpace(req.Host)
+	if host == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "host is required"})
+		return
+	}
+	port := req.Port
+	if port <= 0 {
+		port = 445
+	}
+	target := joinCleanHostPort(host, port)
+	b.mu.RLock()
+	peers := b.peers
+	b.mu.RUnlock()
+	resolvedAddr := b.resolveAddressWithPeers(target, peers)
+
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	start := time.Now()
+	conn, err := b.DialTailscaleOnly(ctx, "tcp", target)
+	latencyMs := time.Since(start).Milliseconds()
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":           false,
+			"resolvedAddr": resolvedAddr,
+			"latencyMs":    latencyMs,
+			"error":        err.Error(),
+		})
+		return
+	}
+	_ = conn.Close()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"resolvedAddr": resolvedAddr,
+		"latencyMs":    latencyMs,
+	})
 }
 
 func (b *Bridge) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
@@ -632,8 +930,7 @@ func (b *Bridge) DialContext(ctx context.Context, network, address string) (net.
 	b.mu.RUnlock()
 
 	if srv != nil && b.isTailscaleTarget(host, peers) {
-		resolved := b.resolveAddressWithPeers(address, peers)
-		return srv.Dial(ctx, network, resolved)
+		return b.DialTailscaleOnly(ctx, network, address)
 	}
 
 	directDialer := &net.Dialer{Timeout: 10 * time.Second}
@@ -642,8 +939,7 @@ func (b *Bridge) DialContext(ctx context.Context, network, address string) (net.
 		return conn, nil
 	}
 	if srv != nil && connected {
-		resolved := b.resolveAddressWithPeers(address, peers)
-		if tsConn, tsErr := srv.Dial(ctx, network, resolved); tsErr == nil {
+		if tsConn, tsErr := b.DialTailscaleOnly(ctx, network, address); tsErr == nil {
 			return tsConn, nil
 		}
 	}
@@ -875,8 +1171,5 @@ func sanitizeHostname(raw string) string {
 }
 
 func formatHostPort(host string, port int) string {
-	if port <= 0 {
-		port = 445
-	}
-	return net.JoinHostPort(host, strconv.Itoa(port))
+	return joinCleanHostPort(host, port)
 }

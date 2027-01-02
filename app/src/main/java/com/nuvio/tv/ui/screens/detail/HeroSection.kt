@@ -19,6 +19,8 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -94,6 +96,8 @@ import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Visibility
@@ -149,7 +153,11 @@ fun HeroContentSection(
     onHeroActionFocused: () -> Unit = {},
     onPlayFocusRestored: () -> Unit = {},
     onShowFullDescription: () -> Unit = {},
-    onTruncationChanged: (Boolean) -> Unit = {}
+    onTruncationChanged: (Boolean) -> Unit = {},
+    isSmbServerItem: Boolean = false,
+    isSearchingLocalMetadata: Boolean = false,
+    onSearchLocalMetadata: (() -> Unit)? = null,
+    onRemoveFromLibraryOnly: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val isSeriesApi = remember(meta.apiType) {
@@ -310,6 +318,7 @@ fun HeroContentSection(
                     }
                 ) {
                     Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.md),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -395,8 +404,38 @@ fun HeroContentSection(
                                 ),
                                 serverRepository = heroExtras.serverRepository(),
                                 serverMatcher = heroExtras.serverMatcher(),
+                                onRemoveFromLibraryOnly = onRemoveFromLibraryOnly,
+                                onSearchLocalMetadata = if (isSmbServerItem) onSearchLocalMetadata else null,
                                 onDismiss = { showHeroFileDetails = false }
                             )
+                        }
+
+                        if (isSmbServerItem && onSearchLocalMetadata != null) {
+                            if (meta.poster.isNullOrBlank()) {
+                                Button(
+                                    onClick = { if (!isSearchingLocalMetadata) onSearchLocalMetadata() },
+                                    colors = ButtonDefaults.colors(
+                                        containerColor = NuvioTheme.colors.BackgroundCard,
+                                        contentColor = NuvioTheme.colors.TextPrimary
+                                    ),
+                                    modifier = Modifier.onFocusChanged { if (it.isFocused) onHeroActionFocused() }
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Search,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(if (isSearchingLocalMetadata) "Searching…" else "Local Meta")
+                                }
+                            } else {
+                                ActionIconButton(
+                                    icon = Icons.Default.Refresh,
+                                    contentDescription = "Local Meta",
+                                    onClick = { if (!isSearchingLocalMetadata) onSearchLocalMetadata() },
+                                    onFocused = onHeroActionFocused
+                                )
+                            }
                         }
 
                         if (canToggleWatched) {

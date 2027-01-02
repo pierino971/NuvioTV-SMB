@@ -32,6 +32,7 @@ internal object SmbIndexStorage {
     private val memoryFallback = mutableMapOf<String, String>()
     private val summaryMemoryFallback = mutableMapOf<String, SmbIndexSummarySidecar>()
     private val nfoMemoryFallback = mutableMapOf<String, Map<String, Map<String, ParsedNfoMetadata>>>()
+    private val exclusionsMemoryFallback = mutableMapOf<String, SmbExclusionList>()
     private val nfoSerializer = MapSerializer(
         String.serializer(),
         MapSerializer(String.serializer(), ParsedNfoMetadata.serializer()),
@@ -303,6 +304,98 @@ internal object SmbIndexStorage {
         }
     }
 
+    fun readExclusions(connectionId: String, json: Json): SmbExclusionList =
+        readExclusionsOrNull(connectionId, json) ?: SmbExclusionList()
+
+    /**
+     * Returns `null` when an unexpected I/O error prevents reading the sidecar so callers
+     * do not cache a transient failure as an empty exclusion list.
+     */
+    fun readExclusionsOrNull(connectionId: String, json: Json): SmbExclusionList? = synchronized(lock) {
+        val dir = rootDir ?: return@synchronized exclusionsMemoryFallback[connectionId] ?: SmbExclusionList()
+        val file = exclusionsFile(dir, connectionId)
+        if (!file.isFile) return@synchronized SmbExclusionList()
+        try {
+            BufferedInputStream(FileInputStream(file), 4 * 1024).use { stream ->
+                json.decodeFromStream(SmbExclusionList.serializer(), stream)
+            }
+        } catch (err: SerializationException) {
+            runCatching { Log.w(tag, "Corrupt exclusions file for $connectionId; deleting", err) }
+            runCatching { file.delete() }
+            SmbExclusionList()
+        } catch (err: IllegalArgumentException) {
+            runCatching { Log.w(tag, "Invalid exclusions file for $connectionId; deleting", err) }
+            runCatching { file.delete() }
+            SmbExclusionList()
+        } catch (err: Throwable) {
+            runCatching { Log.w(tag, "Failed to read exclusions file for $connectionId", err) }
+            null
+        }
+    }
+
+    fun writeExclusions(connectionId: String, exclusions: SmbExclusionList?, json: Json) {
+        synchronized(lock) {
+            val dir = rootDir
+            if (dir == null) {
+                if (exclusions == null || exclusions.entries.isEmpty()) {
+                    exclusionsMemoryFallback.remove(connectionId)
+                } else {
+                    exclusionsMemoryFallback[connectionId] = exclusions
+                }
+                return
+            }
+            val file = exclusionsFile(dir, connectionId)
+            if (exclusions == null || exclusions.entries.isEmpty()) {
+                if (file.exists()) file.delete()
+                return
+            }
+            val temp = File(dir, "${file.name}.tmp")
+            try {
+                if (!dir.exists()) dir.mkdirs()
+                BufferedOutputStream(FileOutputStream(temp), 4 * 1024).use { stream ->
+                    json.encodeToStream(SmbExclusionList.serializer(), exclusions, stream)
+                    stream.flush()
+                }
+                replaceAtomically(temp, file)
+            } catch (err: Throwable) {
+                runCatching { Log.w(tag, "Failed to write exclusions file for $connectionId", err) }
+                runCatching { temp.delete() }
+            }
+        }
+    }
+
+    fun deleteExclusions(connectionId: String) {
+        synchronized(lock) {
+            val dir = rootDir
+            if (dir == null) {
+                exclusionsMemoryFallback.remove(connectionId)
+                return
+            }
+            exclusionsFile(dir, connectionId).takeIf { it.exists() }?.delete()
+        }
+    }
+
+    /**
+     * Clears cached index, summary, and NFO sidecars while preserving `*.exclusions.json`.
+     */
+    fun clearCacheFiles() {
+        synchronized(lock) {
+            val dir = rootDir
+            if (dir == null) {
+                memoryFallback.clear()
+                summaryMemoryFallback.clear()
+                nfoMemoryFallback.clear()
+                return
+            }
+            if (!dir.exists()) return
+            dir.listFiles()?.forEach { child ->
+                if (child.isFile && !child.name.endsWith(".exclusions.json")) {
+                    child.delete()
+                }
+            }
+        }
+    }
+
     fun clearAll() {
         synchronized(lock) {
             val dir = rootDir
@@ -310,6 +403,7 @@ internal object SmbIndexStorage {
                 memoryFallback.clear()
                 summaryMemoryFallback.clear()
                 nfoMemoryFallback.clear()
+                exclusionsMemoryFallback.clear()
                 return
             }
             if (!dir.exists()) return
@@ -341,5 +435,10 @@ internal object SmbIndexStorage {
     private fun nfoFile(dir: File, connectionId: String): File {
         val safe = connectionId.replace(SAFE_NAME, "_")
         return File(dir, "$safe.nfo.json")
+    }
+
+    private fun exclusionsFile(dir: File, connectionId: String): File {
+        val safe = connectionId.replace(SAFE_NAME, "_")
+        return File(dir, "$safe.exclusions.json")
     }
 }

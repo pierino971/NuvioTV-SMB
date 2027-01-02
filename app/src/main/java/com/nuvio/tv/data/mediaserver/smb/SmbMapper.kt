@@ -52,7 +52,8 @@ internal class SmbMapper(
             imdbId = movie.externalIds.imdb,
             director = movie.metadata.directors,
             writer = movie.metadata.writers,
-            metadataSource = movie.metadata.effectiveMetadataSource.toDomain()
+            metadataSource = movie.metadata.effectiveMetadataSource.toDomain(),
+            addedAtEpochMs = movie.latestFileModifiedEpochMs.takeIf { it > 0L }
         ),
         externalIds = movie.externalIds.toTrackingExternalIds()
     )
@@ -89,7 +90,8 @@ internal class SmbMapper(
                 director = series.metadata.directors,
                 writer = series.metadata.writers,
                 seasonCount = seasonCount,
-                metadataSource = series.metadata.effectiveMetadataSource.toDomain()
+                metadataSource = series.metadata.effectiveMetadataSource.toDomain(),
+                addedAtEpochMs = series.latestFileModifiedEpochMs.takeIf { it > 0L }
             ),
             externalIds = series.externalIds.toTrackingExternalIds()
         )

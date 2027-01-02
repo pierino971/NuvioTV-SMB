@@ -116,7 +116,7 @@ class ServerMatcher internal constructor(
         return title.copy(season = requestedSeason, episode = requestedEpisode)
     }
 
-    private fun titleRequest(type: String, contentId: String): MatchRequest? {
+    internal fun titleRequest(type: String, contentId: String): MatchRequest? {
         if (ServerItemRef.isServerId(contentId)) return null
         val kind = ServerMediaKind.fromContentType(type) ?: return null
         val parentId = contentId.split(':').take(parentSize(contentId)).joinToString(":")
@@ -135,6 +135,12 @@ class ServerMatcher internal constructor(
     fun supports(connection: ServerConnection, kind: ServerMediaKind): Boolean =
         connection.selectedLibraries(kind).isNotEmpty() &&
             repository.provider(connection)?.supports(ServerCapability.EXTERNAL_ID_LOOKUP) == true
+
+    internal suspend fun matchTitle(
+        connection: ServerConnection,
+        request: MatchRequest,
+        forceRefresh: Boolean = false
+    ): List<ServerItemRef> = titleItemIds(connection, request, forceRefresh).map { ServerItemRef(connection.id, it) }
 
     suspend fun match(connection: ServerConnection, request: MatchRequest, forceRefresh: Boolean): List<ServerItemRef> {
         val itemIds = titleItemIds(connection, request, forceRefresh)

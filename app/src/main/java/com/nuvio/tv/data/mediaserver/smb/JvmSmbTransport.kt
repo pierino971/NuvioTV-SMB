@@ -15,6 +15,7 @@ import com.hierynomus.smbj.connection.Connection
 import com.hierynomus.smbj.session.Session
 import com.hierynomus.smbj.share.DiskShare
 import com.hierynomus.smbj.share.File as SmbFile
+import com.nuvio.tv.core.memory.AppMemoryPressure
 import com.nuvio.tv.data.mediaserver.ServerException
 import com.nuvio.tv.data.mediaserver.ServerFailure
 import com.nuvio.tv.data.mediaserver.ServerSession
@@ -47,6 +48,7 @@ internal class JvmSmbTransport(
     private val sessionProvider: (String) -> ServerSession? = { SmbProvider.sharedOrNull?.sessionFor(it) },
     private val clientFactory: () -> SMBClient = ::createDefaultSmbClient,
     private val discoveryClientFactory: () -> SMBClient = ::createDiscoverySmbClient,
+    private val artFallbackResolver: ((location: SmbLocation, credentials: SmbCredentials, relativePath: String, maxBytes: Int) -> ByteArray?)? = null,
 ) : SmbTransport {
     private val artTargets = ConcurrentHashMap<String, Pair<SmbLocation, SmbCredentials>>()
     private val httpServer: SmbHttpStreamServer = httpServer ?: SmbHttpStreamServer(
@@ -243,7 +245,84 @@ internal class JvmSmbTransport(
             if (loc != null && creds != null) loc to creds else null
         } ?: artTargets[connectionId] ?: return null
         val fileName = normPath.substringAfterLast('/').ifBlank { "poster.jpg" }
-        return fileName to openRandomAccessSource(target.first, target.second, normPath, sizeBytes = null)
+        val primary = openRandomAccessSource(target.first, target.second, normPath, sizeBytes = null)
+        val fallback = artFallbackResolver ?: return fileName to primary
+        return fileName to FallbackArtRandomAccessSource(
+            primary = primary,
+            fallbackBytes = { fallback(target.first, target.second, normPath, runtimeMaxArtworkFallbackBytes()) },
+        )
+    }
+
+    internal class FallbackArtRandomAccessSource(
+        private val primary: SmbRandomAccessSource,
+        private val fallbackBytes: () -> ByteArray?,
+    ) : SmbRandomAccessSource {
+        private val fallbackLock = Any()
+
+        @Volatile
+        private var cachedBytes: ByteArray? = null
+
+        @Volatile
+        private var useFallback = false
+
+        private fun resolveFallback(): ByteArray? {
+            if (useFallback) return cachedBytes
+            synchronized(fallbackLock) {
+                if (useFallback) return cachedBytes
+                val resolved = try {
+                    fallbackBytes()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Throwable) {
+                    null
+                }
+                if (resolved != null) {
+                    cachedBytes = resolved
+                    useFallback = true
+                }
+                return resolved
+            }
+        }
+
+        override fun sizeBytes(): Long {
+            if (useFallback) return cachedBytes?.size?.toLong() ?: throw IOException("Artwork unavailable")
+            return try {
+                primary.sizeBytes()
+            } catch (err: Throwable) {
+                if (err is ServerException && err.failure != ServerFailure.UNREACHABLE && err.failure != ServerFailure.FAILED) {
+                    throw err
+                }
+                resolveFallback()?.size?.toLong() ?: throw err
+            }
+        }
+
+        override fun openReader(): SmbByteReader {
+            if (useFallback) {
+                val bytes = cachedBytes ?: throw IOException("Artwork unavailable")
+                return InMemoryByteReader(bytes)
+            }
+            return try {
+                primary.openReader()
+            } catch (err: Throwable) {
+                if (err is ServerException && err.failure != ServerFailure.UNREACHABLE && err.failure != ServerFailure.FAILED) {
+                    throw err
+                }
+                val bytes = resolveFallback() ?: throw err
+                InMemoryByteReader(bytes)
+            }
+        }
+
+        private class InMemoryByteReader(private val data: ByteArray) : SmbByteReader {
+            override fun readAt(offset: Long, buffer: ByteArray, length: Int): Int {
+                if (offset < 0L || offset >= data.size) return -1
+                val start = offset.toInt()
+                val toCopy = minOf(length, data.size - start)
+                data.copyInto(buffer, 0, start, start + toCopy)
+                return toCopy
+            }
+
+            override fun close() = Unit
+        }
     }
 
     override fun releaseStream(token: String) {
@@ -927,6 +1006,15 @@ internal class JvmSmbTransport(
         private const val SHARE_ENUM_TOTAL_TIMEOUT_MS = 55_000L
         private const val SHARE_ENUM_RETRY_MIN_REMAINING_MS = 8_000L
         private const val ANDROID_READ_BUFFER_BYTES = 512 * 1024
+        private const val CONSTRAINED_READ_BUFFER_BYTES = 256 * 1024
+        private const val MAX_ARTWORK_FALLBACK_BYTES = 8 * 1024 * 1024
+        private const val CONSTRAINED_ARTWORK_FALLBACK_BYTES = 4 * 1024 * 1024
+
+        internal fun runtimeMaxArtworkFallbackBytes(): Int =
+            if (AppMemoryPressure.isConstrainedHeap()) CONSTRAINED_ARTWORK_FALLBACK_BYTES else MAX_ARTWORK_FALLBACK_BYTES
+
+        internal fun runtimeReadBufferBytes(): Int =
+            if (AppMemoryPressure.isConstrainedHeap()) CONSTRAINED_READ_BUFFER_BYTES else ANDROID_READ_BUFFER_BYTES
         private val AUTH_NT_STATUS_CODES = setOf(
             0xC0000064L, // STATUS_NO_SUCH_USER
             0xC000006AL, // STATUS_WRONG_PASSWORD
@@ -966,7 +1054,7 @@ internal class JvmSmbTransport(
                 .withMultiProtocolNegotiate(true)
                 .withTimeout(30, TimeUnit.SECONDS)
                 .withSoTimeout(40, TimeUnit.SECONDS)
-                .withReadBufferSize(ANDROID_READ_BUFFER_BYTES)
+                .withReadBufferSize(runtimeReadBufferBytes())
                 .withDfsEnabled(false)
                 .build()
             return SMBClient(config)
@@ -985,7 +1073,7 @@ internal class JvmSmbTransport(
                 .withMultiProtocolNegotiate(true)
                 .withTimeout(30, TimeUnit.SECONDS)
                 .withSoTimeout(35, TimeUnit.SECONDS)
-                .withReadBufferSize(ANDROID_READ_BUFFER_BYTES)
+                .withReadBufferSize(runtimeReadBufferBytes())
                 .withDfsEnabled(false)
                 .build()
             return SMBClient(config)

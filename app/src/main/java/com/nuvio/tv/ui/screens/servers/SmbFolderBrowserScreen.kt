@@ -21,11 +21,14 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -33,19 +36,23 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import android.widget.Toast
 import androidx.tv.material3.Button
 import androidx.tv.material3.ButtonDefaults
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Icon
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import com.nuvio.tv.core.di.AppExtrasEntryPoint
 import com.nuvio.tv.data.mediaserver.MediaFileDetailsRequest
 import com.nuvio.tv.data.mediaserver.ServerRepository
 import com.nuvio.tv.data.mediaserver.formatHumanReadableBytes
 import com.nuvio.tv.data.mediaserver.smb.SmbBrowseItem
 import com.nuvio.tv.data.mediaserver.smb.SmbProvider
 import com.nuvio.tv.data.mediaserver.smb.normalizeSmbRelativePath
+import com.nuvio.tv.domain.model.FavoriteBrowseFolderRef
 import com.nuvio.tv.ui.components.LoadingIndicator
 import com.nuvio.tv.ui.components.MediaFileDetailsDialog
 import com.nuvio.tv.ui.components.NuvioDialog
@@ -74,17 +81,28 @@ fun SmbFolderBrowserScreen(
     var optionsItem by remember { mutableStateOf<SmbBrowseItem?>(null) }
     var detailsItem by remember { mutableStateOf<SmbBrowseItem?>(null) }
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val layoutPrefs = remember(context) { AppExtrasEntryPoint.from(context).layoutPreferenceDataStore() }
+    val pinnedFolder by layoutPrefs.favoriteBrowseFolder.collectAsState(initial = null)
+    val connection = remember(serverRepository, connectionId) { serverRepository.connection(connectionId) }
+    val isCurrentPinned = remember(pinnedFolder, connectionId, rootPath, currentPath) {
+        val pin = pinnedFolder ?: return@remember false
+        pin.connectionId == connectionId && pin.effectivePath.equals(currentPath, ignoreCase = true)
+    }
     val smbProvider = remember(serverRepository) {
         serverRepository.providers.firstOrNull { it.id == SmbProvider.ID } as? SmbProvider
             ?: SmbProvider.sharedOrNull
     }
 
     fun navigateUpOrBack() {
-        if (currentPath == rootPath || currentPath.isEmpty()) {
+        if (currentPath.equals(rootPath, ignoreCase = true) || currentPath.isEmpty()) {
             onBackPress()
         } else {
             val parent = currentPath.substringBeforeLast('/', "")
-            currentPath = if (rootPath.isNotEmpty() && !parent.startsWith(rootPath)) rootPath else parent
+            currentPath = if (rootPath.isNotEmpty() &&
+                !parent.equals(rootPath, ignoreCase = true) &&
+                !parent.startsWith("$rootPath/", ignoreCase = true)
+            ) rootPath else parent
         }
     }
 
@@ -164,6 +182,39 @@ fun SmbFolderBrowserScreen(
                         contentPadding = PaddingValues(bottom = 32.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        item(key = "pin_current_folder") {
+                            SettingsActionRow(
+                                title = if (isCurrentPinned) "Pinned on Home" else "Pin to Home",
+                                subtitle = if (isCurrentPinned) {
+                                    "Remove this directory shortcut from Modern Home"
+                                } else {
+                                    "Add direct access to /${currentPath} on Modern Home"
+                                },
+                                leadingIcon = if (isCurrentPinned) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
+                                onClick = {
+                                    scope.launch {
+                                        if (isCurrentPinned) {
+                                            layoutPrefs.setFavoriteBrowseFolder(null)
+                                            Toast.makeText(context, "Removed shortcut from Home", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            val folderTitle = currentPath.substringAfterLast('/')
+                                                .ifBlank { title.ifBlank { connection?.name.orEmpty().ifBlank { "SMB Share" } } }
+                                            layoutPrefs.setFavoriteBrowseFolder(
+                                                FavoriteBrowseFolderRef(
+                                                    connectionId = connectionId,
+                                                    libraryId = rootPath,
+                                                    title = folderTitle,
+                                                    serverName = connection?.name.orEmpty(),
+                                                    relativePath = currentPath.takeIf { !it.equals(rootPath, ignoreCase = true) },
+                                                    openAsCatalog = false
+                                                )
+                                            )
+                                            Toast.makeText(context, "Pinned \"$folderTitle\" to Home", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                }
+                            )
+                        }
                         if (currentPath != rootPath) {
                             item(key = "parent_dir") {
                                 SettingsActionRow(

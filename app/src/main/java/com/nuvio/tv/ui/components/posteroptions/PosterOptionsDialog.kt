@@ -236,6 +236,34 @@ fun PosterOptionsHost(
             onDismiss = controller::cancelDestructiveRemoval
         )
     }
+
+    state.pendingServerLibraryRemoval?.let { pendingItem ->
+        NuvioDialog(
+            onDismiss = controller::cancelServerLibraryRemoval,
+            title = "Remove from Library?",
+            subtitle = "Removes \"${pendingItem.name}\" from Nuvio's library only and prevents future scans from re-adding it. Files on your disk / NAS will NOT be deleted.",
+            width = 580.dp,
+            suppressFirstKeyUp = false
+        ) {
+            Button(
+                onClick = controller::confirmServerLibraryRemoval,
+                enabled = !state.isLibraryPending,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Remove from Library")
+            }
+            Button(
+                onClick = controller::cancelServerLibraryRemoval,
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.colors(
+                    containerColor = NuvioTheme.colors.BackgroundCard,
+                    contentColor = NuvioTheme.colors.TextPrimary
+                )
+            ) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        }
+    }
 }
 
 @Composable

@@ -138,6 +138,20 @@ object Tx3MiniPlaybackPolicy {
     fun shouldUseNativeCompactAllocator(sdkInt: Int = Build.VERSION.SDK_INT): Boolean =
         sdkInt >= Build.VERSION_CODES.O
 
+    fun effectiveCustomBufferAllocatorNative(sdkInt: Int = Build.VERSION.SDK_INT): Boolean =
+        sdkInt >= Build.VERSION_CODES.O
+
+    /**
+     * Caps custom Java-heap ExoPlayer buffers (e.g. API 25 without native allocator) to 25% of
+     * max heap (minimum 16 MB) so oversized user buffer settings cannot cause GC pauses or OOM.
+     */
+    fun capJavaHeapBufferBytes(requestedBytes: Int, maxHeapBytes: Long): Int {
+        if (requestedBytes <= 0) return requestedBytes
+        if (maxHeapBytes <= 0L) return requestedBytes
+        val cap = (maxHeapBytes / 4L).coerceAtLeast(16L * 1024L * 1024L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        return requestedBytes.coerceAtMost(cap)
+    }
+
     fun compactLoadControlParams(
         isLowRam: Boolean,
         useNativeAllocator: Boolean = false
@@ -225,6 +239,10 @@ object Tx3MiniPlaybackPolicy {
         if (isLowRam || legacy) {
             put("demuxer-max-bytes", MPV_LOW_RAM_DEMUXER_MAX_BYTES.toString())
             put("demuxer-max-back-bytes", MPV_LOW_RAM_DEMUXER_BACK_BYTES.toString())
+            put("cache", "yes")
+            put("cache-secs", "30")
+            put("demuxer-readahead-secs", "20")
+            put("audio-buffer", "0.2")
         }
     }
 

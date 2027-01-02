@@ -50,7 +50,8 @@ internal fun MetaPreview.toServerSavedLibraryItem(addonBaseUrl: String): SavedLi
         imdbRating = imdbRating,
         genres = genres,
         addonBaseUrl = addonBaseUrl,
-        logo = logo
+        logo = logo,
+        addedAt = addedAtEpochMs?.takeIf { it > 0L } ?: 0L
     )
 }
 
@@ -191,6 +192,56 @@ class ServerLibraryAutoSaver @Inject constructor(
                     error
                 )
             }
+        }
+    }
+
+    suspend fun syncLibraryToSaved(
+        connectionId: String,
+        libraryId: String,
+        profileId: Int = profileManager.activeProfileId.value
+    ): Int {
+        val mutex = mutexes.getOrPut("$profileId:$connectionId") { Mutex() }
+        return mutex.withLock {
+            if (profileManager.activeProfileId.value != profileId) return@withLock 0
+            val connection = repository.connection(connectionId, profileId) ?: return@withLock 0
+            val targetLib = connection.libraries.firstOrNull {
+                it.id.equals(libraryId, ignoreCase = true) &&
+                    !it.browseOnly &&
+                    it.selected &&
+                    it.kind != ServerMediaKind.COLLECTION
+            } ?: return@withLock 0
+            val scopedConnection = connection.copy(libraries = listOf(targetLib.copy(selected = true)))
+            libraryPreferences.compactBloatedServerItems(profileId)
+            syncServerLibraryItemsToSaved(
+                connection = scopedConnection,
+                isStillActive = {
+                    profileManager.activeProfileId.value == profileId &&
+                        repository.connection(connectionId, profileId)?.enabled == true
+                },
+                loadFirstPage = { libId -> serverCatalog.row(connectionId, libId) },
+                loadNextPage = { row, skip -> serverCatalog.page(row, skip) },
+                importItems = { items ->
+                    libraryPreferences.importItems(items = items, replace = false, profileId = profileId)
+                },
+                batchSize = defaultAutoSaveBatchSize(),
+                existingIdentities = {
+                    libraryPreferences.getExistingItemIdentities(profileId)
+                },
+                existingServerItems = {
+                    libraryPreferences.getExistingServerItems(profileId)
+                },
+                updateExistingItems = { items ->
+                    libraryPreferences.upsertServerDisplayItems(items = items, profileId = profileId)
+                },
+                pruneStaleServerItems = null,
+                onLibraryError = { library, error ->
+                    AppDiagnostics.recordError(
+                        "ServerAutoSave",
+                        "Failed to auto-save library '${library.name}' from '${connection.name}'",
+                        error
+                    )
+                }
+            )
         }
     }
 

@@ -1039,6 +1039,10 @@ fun MetaDetailsScreen(
                     selectedSeason = uiState.selectedSeason,
                     episodesForSeason = uiState.episodesForSeason,
                     isInLibrary = uiState.isInLibrary,
+                    isSmbServerItem = uiState.isSmbServerItem,
+                    isSearchingLocalMetadata = uiState.isSearchingLocalMetadata,
+                    onSearchLocalMetadata = viewModel::searchLocalMetadataForCurrentItem,
+                    onRemoveFromLibraryOnly = onBackPress,
                     librarySourceMode = uiState.librarySourceMode,
                     nextToWatch = uiState.nextToWatch,
                     episodeProgressMap = uiState.episodeProgressMap,
@@ -1304,6 +1308,68 @@ fun MetaDetailsScreen(
             )
         }
 
+        if (uiState.pendingSmbLibraryRemoval) {
+            val pendingMeta = uiState.meta
+            val dialogContext = LocalContext.current
+            val dialogScope = rememberCoroutineScope()
+            var removingSmb by remember(pendingMeta?.id) { mutableStateOf(false) }
+            com.nuvio.tv.ui.components.NuvioDialog(
+                onDismiss = { if (!removingSmb) viewModel.onEvent(MetaDetailsEvent.OnDismissSmbLibraryRemoval) },
+                title = "Remove from Library?",
+                subtitle = "Removes \"${pendingMeta?.name.orEmpty()}\" from Nuvio's library only and prevents future scans from re-adding it. Files on your disk / NAS will NOT be deleted.",
+                width = 580.dp
+            ) {
+                com.nuvio.tv.ui.screens.settings.SettingsDialogActionRow {
+                    com.nuvio.tv.ui.screens.settings.SettingsDialogActionButton(
+                        text = "Cancel",
+                        enabled = !removingSmb,
+                        onClick = { viewModel.onEvent(MetaDetailsEvent.OnDismissSmbLibraryRemoval) }
+                    )
+                    com.nuvio.tv.ui.screens.settings.SettingsDialogActionButton(
+                        text = if (removingSmb) "Removing…" else "Remove from Library",
+                        enabled = !removingSmb && pendingMeta != null,
+                        primary = true,
+                        onClick = {
+                            val target = pendingMeta ?: return@SettingsDialogActionButton
+                            removingSmb = true
+                            dialogScope.launch {
+                                try {
+                                    val removed = com.nuvio.tv.core.di.AppExtrasEntryPoint.from(dialogContext)
+                                        .serverLibraryExclusionManager()
+                                        .removeFromLibraryOnly(
+                                            itemId = target.id,
+                                            itemType = target.apiType
+                                        )
+                                    android.widget.Toast.makeText(
+                                        dialogContext,
+                                        if (removed) {
+                                            "Removed from library (files on disk untouched)"
+                                        } else {
+                                            "Could not remove entry from library"
+                                        },
+                                        android.widget.Toast.LENGTH_SHORT
+                                    ).show()
+                                    viewModel.onEvent(MetaDetailsEvent.OnSmbLibraryRemovalCompleted(removed))
+                                    if (removed) onBackPress()
+                                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                    throw cancelled
+                                } catch (err: Throwable) {
+                                    android.widget.Toast.makeText(
+                                        dialogContext,
+                                        err.message ?: "Failed to remove from library",
+                                        android.widget.Toast.LENGTH_SHORT
+                                    ).show()
+                                    viewModel.onEvent(MetaDetailsEvent.OnDismissSmbLibraryRemoval)
+                                } finally {
+                                    removingSmb = false
+                                }
+                            }
+                        }
+                    )
+                }
+            }
+        }
+
         val message = uiState.userMessage
         if (!message.isNullOrBlank()) {
             Box(
@@ -1388,6 +1454,10 @@ private fun MetaDetailsContent(
     selectedSeason: Int,
     episodesForSeason: List<Video>,
     isInLibrary: Boolean,
+    isSmbServerItem: Boolean = false,
+    isSearchingLocalMetadata: Boolean = false,
+    onSearchLocalMetadata: (() -> Unit)? = null,
+    onRemoveFromLibraryOnly: (() -> Unit)? = null,
     librarySourceMode: LibrarySourceMode,
     nextToWatch: NextToWatch?,
     episodeProgressMap: Map<Pair<Int, Int>, WatchProgress>,
@@ -2872,7 +2942,11 @@ private fun MetaDetailsContent(
                             clearPendingRestore()
                         },
                         onShowFullDescription = { showSynopsisOverlay = true },
-                        onTruncationChanged = { synopsisTruncated = it }
+                        onTruncationChanged = { synopsisTruncated = it },
+                        isSmbServerItem = isSmbServerItem,
+                        isSearchingLocalMetadata = isSearchingLocalMetadata,
+                        onSearchLocalMetadata = onSearchLocalMetadata,
+                        onRemoveFromLibraryOnly = onRemoveFromLibraryOnly
                     )
                 }
             }

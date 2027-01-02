@@ -174,16 +174,18 @@ class LayoutPreferenceDataStore @Inject constructor(
         val raw = prefs[favoriteBrowseFolderKey]?.trim().orEmpty()
         if (raw.isEmpty()) return@profileFlow null
         runCatching {
-            gson.fromJson(raw, FavoriteBrowseFolderRef::class.java)
-        }.getOrNull()?.takeIf(::isValidFavoriteBrowseFolderRef)
+            val parsed = gson.fromJson(raw, FavoriteBrowseFolderRef::class.java) ?: return@runCatching null
+            normalizeFavoriteBrowseFolderRef(parsed)?.takeIf(::isValidFavoriteBrowseFolderRef)
+        }.getOrNull()
     }
 
     suspend fun setFavoriteBrowseFolder(ref: FavoriteBrowseFolderRef?) {
+        val normalized = normalizeFavoriteBrowseFolderRef(ref)
         store().edit { prefs ->
-            if (!isValidFavoriteBrowseFolderRef(ref)) {
+            if (!isValidFavoriteBrowseFolderRef(normalized)) {
                 prefs.remove(favoriteBrowseFolderKey)
             } else {
-                prefs[favoriteBrowseFolderKey] = gson.toJson(ref)
+                prefs[favoriteBrowseFolderKey] = gson.toJson(normalized)
             }
         }
     }
@@ -1108,8 +1110,34 @@ internal fun mergeDefaultDisabledHomeCatalogKeys(
     .filter { it.isNotEmpty() }
     .distinct()
     .toList()
-internal fun isValidFavoriteBrowseFolderRef(ref: FavoriteBrowseFolderRef?): Boolean =
-    ref != null && ref.connectionId.isNotBlank()
+@Suppress("USELESS_CAST")
+internal fun normalizeFavoriteBrowseFolderRef(ref: FavoriteBrowseFolderRef?): FavoriteBrowseFolderRef? {
+    if (ref == null) return null
+    val connectionId = (ref.connectionId as String?)?.trim().orEmpty()
+    val libraryId = (ref.libraryId as String?)?.trim().orEmpty()
+    val title = (ref.title as String?)?.trim().orEmpty()
+    val serverName = (ref.serverName as String?)?.trim().orEmpty()
+    val relativePath = (ref.relativePath as String?)?.trim()?.takeIf { it.isNotEmpty() }
+    val catalogApiType = (ref.catalogApiType as String?)?.trim()?.takeIf { it.isNotEmpty() }
+    val openAsCatalog = ref.openAsCatalog && relativePath == null && libraryId.isNotBlank()
+    return FavoriteBrowseFolderRef(
+        connectionId = connectionId,
+        libraryId = libraryId,
+        title = title,
+        serverName = serverName,
+        relativePath = relativePath,
+        openAsCatalog = openAsCatalog,
+        catalogApiType = if (openAsCatalog) catalogApiType else null
+    )
+}
+
+@Suppress("USELESS_CAST")
+internal fun isValidFavoriteBrowseFolderRef(ref: FavoriteBrowseFolderRef?): Boolean {
+    if (ref == null) return false
+    val connectionId = (ref.connectionId as String?)?.trim().orEmpty()
+    val title = (ref.title as String?)?.trim().orEmpty()
+    return connectionId.isNotEmpty() && title.isNotEmpty()
+}
 
 internal val discoverLocationKey = stringPreferencesKey("discover_location")
 internal val lastNonOffDiscoverLocationKey = stringPreferencesKey("last_non_off_discover_location")

@@ -447,9 +447,9 @@ class HomeViewModel @Inject constructor(
             viewModelScope.launch {
                 combine(
                     layoutPreferenceDataStore.favoriteBrowseFolder,
-                    serverCatalog.browseOnlyLibrariesFlow
-                ) { pinned, available ->
-                    resolvePinnedBrowseFolder(pinned, available)
+                    serverCatalog.enabledConnectionsFlow
+                ) { pinned, connections ->
+                    com.nuvio.tv.data.mediaserver.resolvePinnedHomeDirectory(pinned, connections)
                 }.distinctUntilChanged().collect { resolved ->
                     _uiState.update { it.copy(favoriteBrowseFolder = resolved) }
                 }

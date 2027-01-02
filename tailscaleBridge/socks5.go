@@ -4,9 +4,10 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
-	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -33,7 +34,11 @@ func (b *Bridge) handleSocks5Conn(client net.Conn) {
 			b.logPanic("handleSocks5Conn", r)
 		}
 	}()
-	_ = client.SetDeadline(time.Now().Add(20 * time.Second))
+	if tcp, ok := client.(*net.TCPConn); ok {
+		_ = tcp.SetNoDelay(true)
+		_ = tcp.SetKeepAlive(true)
+	}
+	_ = client.SetDeadline(time.Now().Add(30 * time.Second))
 
 	header := make([]byte, 2)
 	if _, err := io.ReadFull(client, header); err != nil || header[0] != 0x05 {
@@ -130,18 +135,20 @@ func (b *Bridge) handleSocks5Conn(client net.Conn) {
 		return
 	}
 	port := int(binary.BigEndian.Uint16(portBuf))
-	target := net.JoinHostPort(host, strconv.Itoa(port))
+	target := joinCleanHostPort(host, port)
 
 	_ = client.SetDeadline(time.Time{})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	upstream, err := b.DialTailscaleOnly(ctx, "tcp", target)
 	cancel()
 	if err != nil {
 		b.appendLog("socks5 dial %s failed: %v", target, err)
-		_, _ = client.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		b.recordDialError(target, err)
+		_, _ = client.Write([]byte{0x05, mapSocks5DialError(err), 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
 	}
+	b.clearDialErrorFor(target)
 	defer upstream.Close()
 
 	if _, err := client.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
@@ -175,4 +182,26 @@ func (b *Bridge) handleSocks5Conn(client net.Conn) {
 		}
 	}()
 	wg.Wait()
+}
+
+func mapSocks5DialError(err error) byte {
+	if err == nil {
+		return 0x00
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return 0x06
+	}
+	lower := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(lower, "network is unreachable") || strings.Contains(lower, "no route to host"):
+		return 0x03
+	case strings.Contains(lower, "host unreachable") || strings.Contains(lower, "no such host") || strings.Contains(lower, "not started"):
+		return 0x04
+	case strings.Contains(lower, "connection refused") || strings.Contains(lower, "refused"):
+		return 0x05
+	case strings.Contains(lower, "timeout") || strings.Contains(lower, "deadline exceeded") || strings.Contains(lower, "ttl"):
+		return 0x06
+	default:
+		return 0x01
+	}
 }

@@ -17,6 +17,7 @@ data class TailscalePeer(
     @SerialName("hostName") val hostName: String = "",
     @SerialName("dnsName") val dnsName: String = "",
     @SerialName("tailscaleIp") val tailscaleIp: String = "",
+    @SerialName("allIps") val allIps: List<String> = emptyList(),
     @SerialName("online") val online: Boolean = false,
     @SerialName("os") val os: String = "",
     @SerialName("routes") val routes: List<String> = emptyList()
@@ -44,11 +45,20 @@ data class TailscaleUiState(
     val socksPort: Int? = null,
     val peers: List<TailscalePeer> = emptyList(),
     val errorMessage: String? = null,
+    val lastDialError: String? = null,
     val recentLogs: List<String> = emptyList()
 ) {
     val onlinePeersCount: Int
         get() = peers.count { it.online }
 }
+
+@Serializable
+data class TailscaleProbeResult(
+    @SerialName("ok") val ok: Boolean = false,
+    @SerialName("resolvedAddr") val resolvedAddr: String = "",
+    @SerialName("latencyMs") val latencyMs: Long = 0L,
+    @SerialName("error") val error: String? = null
+)
 
 private val IPV4_TAILSCALE_REGEX = Regex("""^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$""")
 private val PEER_NAME_SEPARATOR_REGEX = Regex("""[\s_-]+""")

@@ -16,6 +16,7 @@ import com.nuvio.tv.data.mediaserver.ServerProvider
 import com.nuvio.tv.data.mediaserver.ServerRepository
 import com.nuvio.tv.data.mediaserver.ServersUiState
 import com.nuvio.tv.data.mediaserver.serverFailure
+import com.nuvio.tv.data.mediaserver.smb.SmbExcludedEntry
 import com.nuvio.tv.data.mediaserver.smb.SmbFileEntry
 import com.nuvio.tv.data.mediaserver.smb.SmbFolderConfig
 import com.nuvio.tv.data.mediaserver.smb.SmbIndexProgress
@@ -34,6 +35,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -98,6 +100,12 @@ class MediaServersViewModel @Inject constructor(
     private val _activeRefreshOp = MutableStateFlow<ServerRefreshOperation?>(null)
     val activeRefreshOp: StateFlow<ServerRefreshOperation?> = _activeRefreshOp.asStateFlow()
 
+    private val _activeLibraryScanId = MutableStateFlow<String?>(null)
+    val activeLibraryScanId: StateFlow<String?> = _activeLibraryScanId.asStateFlow()
+
+    private val _excludedItems = MutableStateFlow<Map<String, List<SmbExcludedEntry>>>(emptyMap())
+    internal val excludedItems: StateFlow<Map<String, List<SmbExcludedEntry>>> = _excludedItems.asStateFlow()
+
     private var rescanJob: Job? = null
     private val userRequestedStop = AtomicBoolean(false)
 
@@ -120,21 +128,117 @@ class MediaServersViewModel @Inject constructor(
         }
     }
 
+    fun loadExcludedItems(connectionId: String) {
+        val smb = smbProvider ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val items = try {
+                smb.excludedItems(connectionId)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            _excludedItems.update { it + (connectionId to items) }
+        }
+    }
+
+    fun restoreExcludedItem(connectionId: String, itemId: String, onDone: (Boolean) -> Unit = {}) {
+        val smb = smbProvider ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = try {
+                smb.restoreExcludedItem(connectionId, itemId)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                false
+            }
+            val updated = try {
+                smb.excludedItems(connectionId)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            _excludedItems.update { it + (connectionId to updated) }
+            withContext(Dispatchers.Main) { onDone(ok) }
+        }
+    }
+
+    fun restoreAllExcludedItems(connectionId: String, onDone: (Int) -> Unit = {}) {
+        val smb = smbProvider ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val count = try {
+                smb.restoreAllExcludedItems(connectionId)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                0
+            }
+            val updated = try {
+                smb.excludedItems(connectionId)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            _excludedItems.update { it + (connectionId to updated) }
+            withContext(Dispatchers.Main) { onDone(count) }
+        }
+    }
+
+    fun pinHomeDirectory(
+        connectionId: String,
+        libraryId: String,
+        title: String,
+        serverName: String,
+        relativePath: String? = null,
+        openAsCatalog: Boolean = false
+    ) {
+        val cleanRel = relativePath?.takeIf { it.isNotBlank() }?.let(::normalizeSmbRelativePath)
+        val ref = FavoriteBrowseFolderRef(
+            connectionId = connectionId,
+            libraryId = libraryId,
+            title = title,
+            serverName = serverName,
+            relativePath = cleanRel,
+            openAsCatalog = openAsCatalog && cleanRel == null && libraryId.isNotBlank()
+        )
+        viewModelScope.launch {
+            layoutPreferenceDataStore.setFavoriteBrowseFolder(ref)
+        }
+    }
+
+    fun clearFavoriteBrowseFolder() {
+        viewModelScope.launch {
+            layoutPreferenceDataStore.setFavoriteBrowseFolder(null)
+        }
+    }
+
     fun toggleFavoriteBrowseFolder(
         connectionId: String,
         libraryId: String,
         libraryName: String,
-        serverName: String
+        serverName: String,
+        relativePath: String? = null,
+        openAsCatalog: Boolean = false
     ) {
         val current = _favoriteBrowseFolder.value
-        val next = if (current?.connectionId == connectionId && current.libraryId == libraryId) {
+        val cleanRel = relativePath?.takeIf { it.isNotBlank() }?.let(::normalizeSmbRelativePath)
+        val currentRel = current?.relativePath?.takeIf { it.isNotBlank() }
+        val sameTarget = current != null &&
+            current.connectionId == connectionId &&
+            current.libraryId.equals(libraryId, ignoreCase = true) &&
+            (if (currentRel == null && cleanRel == null) true else currentRel.equals(cleanRel, ignoreCase = true))
+        val next = if (sameTarget) {
             null
         } else {
             FavoriteBrowseFolderRef(
                 connectionId = connectionId,
                 libraryId = libraryId,
                 title = libraryName,
-                serverName = serverName
+                serverName = serverName,
+                relativePath = cleanRel,
+                openAsCatalog = openAsCatalog && cleanRel == null && libraryId.isNotBlank()
             )
         }
         viewModelScope.launch {
@@ -308,16 +412,60 @@ class MediaServersViewModel @Inject constructor(
         }
     }
 
-    fun setLibraryBrowseOnly(connectionId: String, libraryId: String, browseOnly: Boolean) {
-        if (!browseOnly) {
-            val pinned = _favoriteBrowseFolder.value
-            if (pinned?.connectionId == connectionId && pinned.libraryId == libraryId) {
-                viewModelScope.launch { layoutPreferenceDataStore.setFavoriteBrowseFolder(null) }
+    fun rescanSmbLibrary(
+        connectionId: String,
+        libraryId: String,
+        onDone: (Result<Int>) -> Unit,
+        onStopped: () -> Unit = {}
+    ) {
+        val smb = smbProvider ?: return
+        if (mutableRefreshing.value != null) return
+        mutableRefreshing.value = connectionId
+        _activeLibraryScanId.value = libraryId
+        _activeRefreshOp.value = ServerRefreshOperation.RESCAN_INCREMENTAL
+        userRequestedStop.set(false)
+        AppMemoryPressure.trimNow(aggressive = false, excludeConnectionId = connectionId)
+        rescanJob = viewModelScope.launch {
+            try {
+                smb.reindexLibrary(
+                    connectionId = connectionId,
+                    libraryId = libraryId,
+                    forceRebuildMetadata = false,
+                    retryMissingMetadata = true
+                )
+                val added = try {
+                    serverLibraryAutoSaver.syncLibraryToSaved(connectionId, libraryId)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (err: Throwable) {
+                    AppDiagnostics.recordError("ServerAutoSave", "Failed to auto-save after library scan", err)
+                    0
+                }
+                repository.notifyIndexUpdated()
+                onDone(Result.success(added))
+            } catch (cancelled: CancellationException) {
+                if (userRequestedStop.compareAndSet(true, false)) {
+                    withContext(NonCancellable) { repository.notifyIndexUpdated() }
+                    onStopped()
+                } else {
+                    throw cancelled
+                }
+            } catch (err: Throwable) {
+                onDone(Result.failure(err))
+            } finally {
+                rescanJob = null
+                userRequestedStop.set(false)
+                _activeLibraryScanId.value = null
+                _activeRefreshOp.value = null
+                mutableRefreshing.value = null
             }
         }
+    }
+
+    fun setLibraryBrowseOnly(connectionId: String, libraryId: String, browseOnly: Boolean) {
         updateConnectionLibraries(connectionId) { connection ->
             val toggled = connection.libraries.map { lib ->
-                if (lib.id == libraryId) {
+                if (lib.id.equals(libraryId, ignoreCase = true)) {
                     lib.copy(browseOnly = browseOnly, selected = !browseOnly)
                 } else {
                     lib
@@ -389,13 +537,13 @@ class MediaServersViewModel @Inject constructor(
 
     fun setLibrarySelected(connectionId: String, libraryId: String, selected: Boolean) {
         updateConnectionLibraries(connectionId) { connection ->
-            val target = connection.libraries.firstOrNull { it.id == libraryId }
+            val target = connection.libraries.firstOrNull { it.id.equals(libraryId, ignoreCase = true) }
             if (target?.browseOnly == true) {
                 connection.libraries
             } else {
                 repository.provider(connection)?.updateLibrarySelection(connection.libraries, libraryId, selected)
                     ?: connection.libraries.map {
-                        if (it.id == libraryId) it.copy(selected = selected) else it
+                        if (it.id.equals(libraryId, ignoreCase = true)) it.copy(selected = selected) else it
                     }
             }
         }

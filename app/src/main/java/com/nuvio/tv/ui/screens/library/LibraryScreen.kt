@@ -4,6 +4,8 @@ import android.view.KeyEvent as AndroidKeyEvent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -39,6 +41,7 @@ import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.LinearProgressIndicator
@@ -191,12 +194,14 @@ fun LibraryScreen(
     }
     val servers by serversViewModel.servers.collectAsState()
     val serverShelves by serversViewModel.shelves.collectAsState()
+    val serverSortOrder by serversViewModel.serverSortOrder.collectAsState()
     val browseFolders by serversViewModel.browseFolders.collectAsState()
     val isUpdatingLibrary by serversViewModel.isUpdatingLibrary.collectAsState()
     val isCleaningLibrary by serversViewModel.isCleaningLibrary.collectAsState()
     val smbProgress by serversViewModel.smbProgress.collectAsState()
     val activeSmbProgress = remember(smbProgress) { smbProgress.values.firstOrNull() }
     var showCleanLibraryConfirm by remember { mutableStateOf(false) }
+    var showScanSourceDialog by remember { mutableStateOf(false) }
     val hasServers = servers.enabledConnections.isNotEmpty() || browseFolders.isNotEmpty()
     val viewModes = remember(hasServers) {
         LibraryViewMode.entries.filter { it != LibraryViewMode.Servers || hasServers }
@@ -458,6 +463,7 @@ fun LibraryScreen(
         item(key = "library_maintenance_actions", span = { GridItemSpan(maxLineSpan) }) {
             LibraryMaintenanceActionsRow(
                 showBrowseFolders = browseFolders.isNotEmpty(),
+                showScanSource = servers.enabledConnections.isNotEmpty(),
                 isUpdating = isUpdatingLibrary,
                 isCleaning = isCleaningLibrary,
                 primaryFocusRequester = primaryFocusRequester,
@@ -469,6 +475,9 @@ fun LibraryScreen(
                     } else {
                         selectedViewMode = LibraryViewMode.Servers
                     }
+                },
+                onScanSource = {
+                    showScanSourceDialog = true
                 },
                 onUpdateLibrary = {
                     serversViewModel.updateLibrary(
@@ -671,6 +680,8 @@ fun LibraryScreen(
                 shelves = serverShelves,
                 browseFolders = browseFolders,
                 onBrowseFolder = onBrowseSmbFolder,
+                sortOrder = serverSortOrder,
+                onSelectSortOrder = serversViewModel::setServerSortOrder,
                 posterCardStyle = posterCardStyle,
                 rowInset = NuvioTheme.spacing.xxxl,
                 focusTarget = serverFocusTarget,
@@ -791,6 +802,57 @@ fun LibraryScreen(
             onDelete = { showDeleteConfirm = true },
             onDismiss = viewModel::onCloseManageLists
         )
+    }
+
+    if (showScanSourceDialog) {
+        val sources = remember(servers.enabledConnections) { serversViewModel.availableScanSources() }
+        NuvioDialog(
+            onDismiss = { showScanSourceDialog = false },
+            title = "Scan Source for New Videos",
+            subtitle = "Choose a single server or SMB library folder to scan and add new videos.",
+            width = 620.dp
+        ) {
+            if (sources.isEmpty()) {
+                Text(
+                    text = "No enabled server sources found.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = NuvioTheme.colors.TextSecondary
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(sources, key = { "${it.connectionId}:${it.libraryId ?: "*"}" }) { source ->
+                        Button(
+                            onClick = {
+                                showScanSourceDialog = false
+                                serversViewModel.scanSingleSource(source) { message, isError ->
+                                    viewModel.showTransientFeedback(message, isError)
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = ButtonDefaults.colors(
+                                containerColor = NuvioTheme.colors.BackgroundCard,
+                                contentColor = NuvioTheme.colors.TextPrimary
+                            )
+                        ) {
+                            Text(source.label)
+                        }
+                    }
+                }
+            }
+            Button(
+                onClick = { showScanSourceDialog = false },
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.colors(
+                    containerColor = NuvioTheme.colors.BackgroundCard,
+                    contentColor = NuvioTheme.colors.TextSecondary
+                )
+            ) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        }
     }
 
     if (showDeleteConfirm && uiState.showManageDialog) {
@@ -1714,11 +1776,13 @@ private fun LibraryActionsRow(
 @Composable
 private fun LibraryMaintenanceActionsRow(
     showBrowseFolders: Boolean,
+    showScanSource: Boolean = false,
     isUpdating: Boolean,
     isCleaning: Boolean,
     primaryFocusRequester: FocusRequester,
     maintenanceFocusRequester: FocusRequester,
     onBrowseFolders: () -> Unit,
+    onScanSource: () -> Unit = {},
     onUpdateLibrary: () -> Unit,
     onStopUpdateLibrary: () -> Unit,
     onCleanLibrary: () -> Unit
@@ -1727,7 +1791,9 @@ private fun LibraryMaintenanceActionsRow(
     val actionContentColor = if (isBusy) NuvioTheme.colors.TextSecondary else NuvioTheme.colors.TextPrimary
     val updateButtonContentColor = if (isCleaning) NuvioTheme.colors.TextSecondary else NuvioTheme.colors.TextPrimary
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.md),
         verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
     ) {
@@ -1777,6 +1843,25 @@ private fun LibraryMaintenanceActionsRow(
                     if (isUpdating) R.string.library_action_stop_update else R.string.library_action_update
                 )
             )
+        }
+        if (showScanSource) {
+            Button(
+                onClick = { if (!isBusy) onScanSource() },
+                modifier = Modifier.focusProperties { up = primaryFocusRequester },
+                colors = ButtonDefaults.colors(
+                    containerColor = NuvioTheme.colors.BackgroundCard,
+                    contentColor = actionContentColor
+                )
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Sync,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                    tint = actionContentColor
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Scan Source")
+            }
         }
         Button(
             onClick = { if (!isBusy) onCleanLibrary() },

@@ -261,6 +261,7 @@ private fun ModernCatalogRowItem(
     onNavigateToDetail: (String, String, String) -> Unit,
     onNavigateToFolderDetail: (String, String) -> Unit,
     onNavigateToSmbFolder: (String, String, String) -> Unit = { _, _, _ -> },
+    onNavigateToCatalogSeeAll: (String, String, String) -> Unit = { _, _, _ -> },
     onLongPress: () -> Unit,
     onBackdropInteraction: () -> Unit,
     onExpandedCatalogFocusKeyChange: (String?) -> Unit,
@@ -477,11 +478,19 @@ private fun ModernCatalogRowItem(
                     )
                 }
                 is ModernPayload.FavoriteBrowseFolder -> {
-                    onNavigateToSmbFolder(
-                        payload.connectionId,
-                        payload.path,
-                        payload.title
-                    )
+                    if (payload.openAsCatalog && payload.catalogAddonId.isNotBlank()) {
+                        onNavigateToCatalogSeeAll(
+                            payload.path,
+                            payload.catalogAddonId,
+                            payload.catalogApiType
+                        )
+                    } else {
+                        onNavigateToSmbFolder(
+                            payload.connectionId,
+                            payload.path,
+                            payload.title
+                        )
+                    }
                 }
                 is ModernPayload.ContinueWatching -> Unit
             }
@@ -544,6 +553,7 @@ internal fun ModernRowSection(
     onNavigateToDetail: (String, String, String) -> Unit,
     onNavigateToFolderDetail: (String, String) -> Unit,
     onNavigateToSmbFolder: (String, String, String) -> Unit = { _, _, _ -> },
+    onNavigateToCatalogSeeAll: (String, String, String) -> Unit = { _, _, _ -> },
     onLoadMoreCatalog: (String, String, String) -> Unit,
     onBackdropInteraction: () -> Unit,
     onExpandedCatalogFocusKeyChange: (String?) -> Unit,
@@ -1094,6 +1104,7 @@ internal fun ModernRowSection(
                                 onNavigateToDetail = onNavigateToDetail,
                                 onNavigateToFolderDetail = onNavigateToFolderDetail,
                                 onNavigateToSmbFolder = onNavigateToSmbFolder,
+                                onNavigateToCatalogSeeAll = onNavigateToCatalogSeeAll,
                                 onLongPress = onLongPress,
                                 onBackdropInteraction = onBackdropInteraction,
                                 onExpandedCatalogFocusKeyChange = onExpandedCatalogFocusKeyChange,

@@ -396,6 +396,7 @@ fun HomeScreen(
                                 showContinueWatchingManualPlayOption = effectiveAutoplayEnabled,
                                 onNavigateToFolderDetail = onNavigateToFolderDetailStable,
                                 onNavigateToSmbFolder = onNavigateToSmbFolderStable,
+                                onNavigateToCatalogSeeAll = onNavigateToCatalogSeeAllStable,
                                 isCatalogItemWatched = isCatalogItemWatched,
                                 onCatalogItemLongPress = onCatalogItemLongPress
                             )
@@ -677,6 +678,7 @@ private fun ModernHomeRoute(
     showContinueWatchingManualPlayOption: Boolean,
     onNavigateToFolderDetail: (String, String) -> Unit = { _, _ -> },
     onNavigateToSmbFolder: (String, String, String) -> Unit = { _, _, _ -> },
+    onNavigateToCatalogSeeAll: (String, String, String) -> Unit = { _, _, _ -> },
     isCatalogItemWatched: (MetaPreview) -> Boolean,
     onCatalogItemLongPress: (MetaPreview, String) -> Unit
 ) {
@@ -810,6 +812,7 @@ private fun ModernHomeRoute(
         onCatalogItemLongPress = onCatalogItemLongPress,
         onNavigateToFolderDetail = onNavigateToFolderDetail,
         onNavigateToSmbFolder = onNavigateToSmbFolder,
+        onNavigateToCatalogSeeAll = onNavigateToCatalogSeeAll,
         onItemFocus = remember(viewModel) {
             { item -> viewModel.onItemFocus(item) }
         },

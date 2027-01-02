@@ -607,6 +607,9 @@ internal data class SmbIndexedMovie(
 
     val displayYear: Int?
         get() = metadata.year ?: parsedYear
+
+    val latestFileModifiedEpochMs: Long
+        get() = files.maxOfOrNull { it.lastModifiedEpochMs }?.takeIf { it > 0L } ?: 0L
 }
 
 @Serializable
@@ -655,6 +658,12 @@ internal data class SmbIndexedSeries(
 
     val displayYear: Int?
         get() = metadata.year ?: parsedYear
+
+    val latestFileModifiedEpochMs: Long
+        get() = episodes.asSequence()
+            .flatMap { it.files.asSequence() }
+            .maxOfOrNull { it.lastModifiedEpochMs }
+            ?.takeIf { it > 0L } ?: 0L
 }
 
 @Serializable
@@ -836,4 +845,28 @@ internal data class SmbConnectionCheck(
 internal data class SmbStreamHandle(
     val token: String,
     val url: String,
+)
+
+@Serializable
+internal data class SmbExcludedEntry(
+    val itemId: String,
+    val title: String,
+    val filePaths: List<String> = emptyList(),
+    val excludedAtEpochMs: Long = 0L,
+)
+
+@Serializable
+internal data class SmbExclusionList(
+    val entries: List<SmbExcludedEntry> = emptyList(),
+)
+
+data class SmbSingleItemMetadataRefreshResult(
+    val itemId: String,
+    val title: String,
+    val foundLocalNfo: Boolean,
+    val foundLocalPoster: Boolean,
+    val foundLocalBackdrop: Boolean,
+    val foundLocalLogo: Boolean,
+    val metadataSource: MetadataSource,
+    val searchedFolders: List<String>,
 )

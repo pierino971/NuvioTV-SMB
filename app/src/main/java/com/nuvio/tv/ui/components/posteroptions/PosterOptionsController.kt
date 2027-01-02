@@ -12,6 +12,8 @@ import com.nuvio.tv.core.tracking.toggleTrackingMembershipSelection
 import com.nuvio.tv.data.favorites.FavoriteItem
 import com.nuvio.tv.data.favorites.FavoritesRepository
 import com.nuvio.tv.data.local.WatchedSeriesStateHolder
+import com.nuvio.tv.data.mediaserver.ServerItemRef
+import com.nuvio.tv.data.mediaserver.ServerLibraryExclusionManager
 import com.nuvio.tv.data.repository.parseContentIds
 import com.nuvio.tv.domain.model.LibraryEntryInput
 import com.nuvio.tv.domain.model.ListMembershipChanges
@@ -55,7 +57,8 @@ class PosterOptionsController @Inject constructor(
     private val watchProgressRepository: WatchProgressRepository,
     private val metaRepository: MetaRepository,
     private val watchedSeriesStateHolder: WatchedSeriesStateHolder,
-    private val tmdbService: TmdbService
+    private val tmdbService: TmdbService,
+    private val serverLibraryExclusionManager: ServerLibraryExclusionManager
 ) {
     private val _state = MutableStateFlow(PosterOptionsState())
     val state: StateFlow<PosterOptionsState> = _state.asStateFlow()
@@ -231,6 +234,10 @@ class PosterOptionsController @Inject constructor(
         val state = _state.value
         val item = state.target ?: return
         if (state.isLibraryPending) return
+        if (ServerItemRef.isServerId(item.id) && state.isInLibrary) {
+            _state.update { it.copy(pendingServerLibraryRemoval = item) }
+            return
+        }
         val scope = this.scope ?: return
 
         _state.update { it.copy(isLibraryPending = true) }
@@ -238,6 +245,43 @@ class PosterOptionsController @Inject constructor(
             val input = canonicalize(item).toLibraryEntryInput(state.addonBaseUrl.takeIf { it.isNotBlank() })
             applyLibraryToggle(input, wasInLibrary = state.isInLibrary, confirmedRemovalProviders = emptySet())
         }
+    }
+
+    fun confirmServerLibraryRemoval() {
+        val item = _state.value.pendingServerLibraryRemoval ?: return
+        val scope = this.scope ?: return
+        _state.update { it.copy(isLibraryPending = true, pendingServerLibraryRemoval = null) }
+        scope.launch {
+            val result = try {
+                Result.success(
+                    serverLibraryExclusionManager.removeFromLibraryOnly(
+                        itemId = item.id,
+                        itemType = item.apiType
+                    )
+                )
+            } catch (cancelled: CancellationException) {
+                _state.update { it.copy(isLibraryPending = false) }
+                throw cancelled
+            } catch (error: Throwable) {
+                Result.failure(error)
+            }
+            result.onSuccess { removed ->
+                _state.update { it.copy(isLibraryPending = false, isInLibrary = if (removed) false else it.isInLibrary) }
+                Toast.makeText(
+                    appContext,
+                    if (removed) "Removed from library (files on disk untouched)" else "Could not remove entry from library",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }.onFailure { error ->
+                Log.w(TAG, "Failed to exclude server item ${item.id}: ${error.message}")
+                _state.update { it.copy(isLibraryPending = false) }
+                Toast.makeText(appContext, error.message ?: "Failed to remove from library", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    fun cancelServerLibraryRemoval() {
+        _state.update { it.copy(pendingServerLibraryRemoval = null) }
     }
 
     private suspend fun applyLibraryToggle(

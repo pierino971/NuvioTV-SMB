@@ -13,11 +13,14 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -35,6 +38,7 @@ import androidx.compose.ui.unit.dp
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import com.nuvio.tv.core.diagnostics.AppDiagnostics
 import com.nuvio.tv.core.qr.QrCodeGenerator
 import com.nuvio.tv.data.mediaserver.tailscale.TailscaleConnectionState
 import com.nuvio.tv.data.mediaserver.tailscale.TailscaleRepository
@@ -62,6 +66,9 @@ fun TailscaleSettingsContent() {
     val scope = rememberCoroutineScope()
     var showAuthKeyDialog by remember { mutableStateOf(false) }
     var authKeyInput by remember { mutableStateOf("") }
+    var showLogsDialog by remember { mutableStateOf(false) }
+    var probeStatusByPeer by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var probingPeerKey by remember { mutableStateOf<String?>(null) }
 
     val qrBitmap = remember(state.authUrl) {
         state.authUrl?.takeIf { it.isNotBlank() }?.let { url ->
@@ -158,19 +165,94 @@ fun TailscaleSettingsContent() {
                 }
             }
 
+            item(key = "ts_logs") {
+                val redactedDialError = state.lastDialError?.let(AppDiagnostics::redactSensitive)
+                SettingsActionRow(
+                    title = "View Tailscale Logs",
+                    subtitle = redactedDialError ?: "Inspect recent bridge connection logs (${state.recentLogs.size})",
+                    onClick = {
+                        TailscaleRepository.refreshStatus()
+                        showLogsDialog = true
+                    }
+                )
+            }
+
             if (state.peers.isNotEmpty()) {
                 item(key = "ts_peers_header") {
-                    ServerSectionLabel("Tailnet Peers (${state.peers.size})")
+                    ServerSectionLabel("Tailnet Peers (${state.peers.size}) — select online peer to test SMB (445)")
                 }
-                items(state.peers, key = { "${it.hostName}:${it.tailscaleIp}:${it.dnsName}" }) { peer ->
+                itemsIndexed(
+                    items = state.peers,
+                    key = { idx, peer -> "${idx}_${peer.tailscaleIp}_${peer.dnsName}" }
+                ) { _, peer ->
+                    val peerKey = peer.tailscaleIp.ifBlank { peer.dnsName.ifBlank { peer.hostName } }
+                    val isProbing = probingPeerKey == peerKey
+                    val probeNote = probeStatusByPeer[peerKey]
+                    val subtitleParts = buildList {
+                        add(peerKey)
+                        add(if (peer.online) "Online" else "Offline")
+                        if (peer.routes.isNotEmpty()) add("routes: ${peer.routes.joinToString(", ")}")
+                        if (probeNote != null) add(probeNote)
+                    }
                     SettingsActionRow(
                         title = peer.displayName,
-                        subtitle = "${peer.tailscaleIp.ifBlank { peer.dnsName.ifBlank { peer.hostName } }} · ${if (peer.online) "Online" else "Offline"}",
-                        value = if (peer.online) "●" else "○",
-                        enabled = false,
-                        onClick = {}
+                        subtitle = subtitleParts.joinToString(" · "),
+                        value = when {
+                            isProbing -> "Testing…"
+                            peer.online -> "Test SMB"
+                            else -> "○"
+                        },
+                        enabled = peer.online && !isProbing,
+                        onClick = {
+                            probingPeerKey = peerKey
+                            scope.launch {
+                                val res = TailscaleRepository.probePeer(peerKey, 445)
+                                val summary = if (res.ok) {
+                                    "SMB port 445 reachable (${res.latencyMs}ms)"
+                                } else {
+                                    "SMB 445 failed: ${res.error ?: "unreachable"}"
+                                }
+                                probeStatusByPeer = probeStatusByPeer + (peerKey to summary)
+                                probingPeerKey = null
+                            }
+                        }
                     )
                 }
+            }
+        }
+    }
+
+    if (showLogsDialog) {
+        val redactedDialError = state.lastDialError?.let(AppDiagnostics::redactSensitive)
+        NuvioDialog(
+            onDismiss = { showLogsDialog = false },
+            title = "Tailscale Logs",
+            subtitle = redactedDialError?.let { "Last dial error: $it" } ?: "State: ${state.state.name}",
+            width = 760.dp
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 360.dp)
+                    .background(NuvioTheme.colors.Background, RoundedCornerShape(10.dp))
+                    .border(1.dp, NuvioTheme.colors.Border, RoundedCornerShape(10.dp))
+                    .padding(12.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                val logText = if (state.recentLogs.isEmpty()) {
+                    "No Tailscale logs recorded yet."
+                } else {
+                    state.recentLogs.joinToString("\n", transform = AppDiagnostics::redactSensitive)
+                }
+                Text(
+                    text = logText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = NuvioTheme.colors.TextSecondary
+                )
+            }
+            SettingsDialogActionRow {
+                SettingsDialogActionButton(text = "Refresh", onClick = { TailscaleRepository.refreshStatus() })
+                SettingsDialogActionButton(text = "Close", primary = true, onClick = { showLogsDialog = false })
             }
         }
     }

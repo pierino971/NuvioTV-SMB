@@ -307,6 +307,9 @@ class NuvioMpvSurfaceView @JvmOverloads constructor(
         }.getOrNull()
     }
 
+    @Volatile
+    private var cachedAudioDelaySec: Double = 0.0
+
     fun currentPositionMs(): Long {
         if (!initialized) return 0L
         val timePos = mpv.getPropertyDouble("time-pos/full")
@@ -316,7 +319,7 @@ class NuvioMpvSurfaceView @JvmOverloads constructor(
             timePosSec = timePos,
             audioPtsSec = mpv.getPropertyDouble("audio-pts"),
             seeking = mpv.getPropertyBoolean("seeking") == true,
-            audioDelaySec = mpv.getPropertyDouble("audio-delay") ?: 0.0
+            audioDelaySec = cachedAudioDelaySec
         )
         return (seconds * 1000.0).roundToLong().coerceAtLeast(0L)
     }
@@ -423,9 +426,15 @@ class NuvioMpvSurfaceView @JvmOverloads constructor(
     }
 
     fun setAudioDelayMs(delayMs: Int) {
-        if (!initialized) return
+        val sec = audioDelayMsToSeconds(delayMs)
+        if (!initialized) {
+            cachedAudioDelaySec = sec
+            return
+        }
         runCatching {
-            mpv.setPropertyDouble("audio-delay", audioDelayMsToSeconds(delayMs))
+            mpv.setPropertyDouble("audio-delay", sec)
+        }.onSuccess {
+            cachedAudioDelaySec = sec
         }.onFailure {
             Log.w(TAG, "Failed to set audio delay on mpv (delayMs=$delayMs): ${it.message}")
         }

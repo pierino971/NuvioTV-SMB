@@ -53,14 +53,50 @@ internal fun resolvePinnedBrowseFolder(
     available: List<ServerLibraryRef>
 ): FavoriteBrowseFolderRef? {
     if (ref == null) return null
+    @Suppress("USELESS_CAST")
+    val connId = (ref.connectionId as String?)?.trim().orEmpty()
+    @Suppress("USELESS_CAST")
+    val libId = (ref.libraryId as String?)?.trim().orEmpty()
+    if (connId.isEmpty()) return null
     val match = available.firstOrNull {
-        it.connection.id == ref.connectionId && it.library.id == ref.libraryId
+        it.connection.id == connId && it.library.id.equals(libId, ignoreCase = true)
     } ?: return null
     return FavoriteBrowseFolderRef(
         connectionId = match.connection.id,
         libraryId = match.library.id,
         title = match.library.name,
         serverName = match.connection.name
+    )
+}
+
+@Suppress("USELESS_CAST")
+internal fun resolvePinnedHomeDirectory(
+    ref: FavoriteBrowseFolderRef?,
+    enabledConnections: List<ServerConnection>
+): FavoriteBrowseFolderRef? {
+    if (ref == null) return null
+    val connId = (ref.connectionId as String?)?.trim().orEmpty()
+    if (connId.isEmpty()) return null
+    val libId = (ref.libraryId as String?)?.trim().orEmpty()
+    val title = (ref.title as String?)?.trim().orEmpty()
+    val serverName = (ref.serverName as String?)?.trim().orEmpty()
+    val connection = enabledConnections.firstOrNull { it.id == connId } ?: return null
+    val cleanRel = (ref.relativePath as String?)?.trim()?.takeIf { it.isNotBlank() }
+    val matchingLib = connection.libraries.firstOrNull { it.id.equals(libId, ignoreCase = true) }
+    val allowCatalog = ref.openAsCatalog &&
+        cleanRel == null &&
+        libId.isNotBlank() &&
+        matchingLib != null &&
+        !matchingLib.browseOnly &&
+        matchingLib.selected
+    return FavoriteBrowseFolderRef(
+        connectionId = connId,
+        libraryId = matchingLib?.id ?: libId,
+        title = title.ifBlank { matchingLib?.name ?: connection.name },
+        serverName = connection.name.ifBlank { serverName },
+        relativePath = cleanRel,
+        openAsCatalog = allowCatalog,
+        catalogApiType = if (allowCatalog) matchingLib.kind.contentType else null
     )
 }
 
@@ -102,6 +138,10 @@ class ServerCatalog @Inject constructor(
         repository.enabledConnections().flatMap { connection ->
             connection.selectedLibraries.map { ServerLibraryRef(connection, it) }
         }
+
+    val enabledConnectionsFlow: Flow<List<ServerConnection>> = repository.uiState
+        .map { state -> state.enabledConnections }
+        .distinctUntilChanged()
 
     val browseOnlyLibrariesFlow: Flow<List<ServerLibraryRef>> = repository.uiState
         .map { state ->

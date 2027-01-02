@@ -182,3 +182,149 @@ func TestBackgroundGoroutinePanicRecovery(t *testing.T) {
 		t.Fatalf("expected monitorTailscale panic to be recovered and logged, got logs: %q", logs)
 	}
 }
+
+func TestProbeEndpointAndLastDialError(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "bridge-probe")
+	b, err := StartBridge(base)
+	if err != nil {
+		t.Fatalf("StartBridge failed: %v", err)
+	}
+	defer b.Close()
+
+	body := bytes.NewBufferString(`{"host":"100.64.0.42","port":445}`)
+	req, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:"+strconv.Itoa(b.ControlPort())+"/v1/probe", body)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("X-Nuvio-Bridge-Token", b.Token())
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("probe request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from /v1/probe, got %d", resp.StatusCode)
+	}
+	var probeResp map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&probeResp); err != nil {
+		t.Fatalf("decode probe response: %v", err)
+	}
+	if ok, _ := probeResp["ok"].(bool); ok {
+		t.Fatalf("expected ok=false when tailscale not started, got %v", probeResp)
+	}
+	if got, _ := probeResp["resolvedAddr"].(string); got != "100.64.0.42:445" {
+		t.Fatalf("expected resolvedAddr 100.64.0.42:445, got %q", got)
+	}
+	snap := b.Snapshot()
+	if !strings.Contains(snap.LastDialError, "tailscale is not started") {
+		t.Fatalf("expected lastDialError recorded in status snapshot, got %q", snap.LastDialError)
+	}
+}
+
+func TestMapSocks5DialErrorCodes(t *testing.T) {
+	cases := []struct {
+		err  error
+		want byte
+	}{
+		{context.DeadlineExceeded, 0x06},
+		{net.ErrClosed, 0x01},
+		{&net.OpError{Err: syscallErr("network is unreachable")}, 0x03},
+		{&net.OpError{Err: syscallErr("no such host")}, 0x04},
+		{&net.OpError{Err: syscallErr("connection refused")}, 0x05},
+		{&net.OpError{Err: syscallErr("i/o timeout")}, 0x06},
+	}
+	for _, tc := range cases {
+		if got := mapSocks5DialError(tc.err); got != tc.want {
+			t.Fatalf("mapSocks5DialError(%v) = 0x%02x, want 0x%02x", tc.err, got, tc.want)
+		}
+	}
+}
+
+type syscallErr string
+
+func (e syscallErr) Error() string { return string(e) }
+
+func TestIfaceAddrsHaveNonLoopbackIP(t *testing.T) {
+	if ifaceAddrsHaveNonLoopbackIP(nil) {
+		t.Fatalf("expected nil addrs to return false")
+	}
+	loopback := []net.Addr{&net.IPNet{IP: net.IPv4(127, 0, 0, 1), Mask: net.CIDRMask(8, 32)}}
+	if ifaceAddrsHaveNonLoopbackIP(loopback) {
+		t.Fatalf("expected loopback-only addrs to return false")
+	}
+	unspec := []net.Addr{&net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)}}
+	if ifaceAddrsHaveNonLoopbackIP(unspec) {
+		t.Fatalf("expected unspecified addr to return false")
+	}
+	lan := []net.Addr{&net.IPNet{IP: net.IPv4(192, 168, 1, 10), Mask: net.CIDRMask(24, 32)}}
+	if !ifaceAddrsHaveNonLoopbackIP(lan) {
+		t.Fatalf("expected LAN IPv4 addr to return true")
+	}
+}
+
+func TestHandleSmbReadBinaryMethodAndSizeLimits(t *testing.T) {
+	b := &Bridge{token: "tok"}
+	getReq := httptest.NewRequest(http.MethodGet, "/v1/smb/read-binary", nil)
+	getRec := httptest.NewRecorder()
+	b.handleSmbReadBinary(getRec, getReq)
+	if getRec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for GET /v1/smb/read-binary, got %d", getRec.Code)
+	}
+
+	if got := clampBinaryMaxBytes(0); got != maxBinaryReadBytes {
+		t.Fatalf("expected default maxBinaryReadBytes %d, got %d", maxBinaryReadBytes, got)
+	}
+	if got := clampBinaryMaxBytes(maxBinaryReadBytes + 1024); got != maxBinaryReadBytes {
+		t.Fatalf("expected oversized maxBytes clamped to %d, got %d", maxBinaryReadBytes, got)
+	}
+	if got := clampBinaryMaxBytes(1024); got != 1024 {
+		t.Fatalf("expected valid maxBytes 1024 preserved, got %d", got)
+	}
+
+	exact, exceeded, err := readBinaryLimited(bytes.NewReader(make([]byte, 16)), 16)
+	if err != nil || exceeded || len(exact) != 16 {
+		t.Fatalf("expected exact-size read ok, got len=%d exceeded=%v err=%v", len(exact), exceeded, err)
+	}
+	_, exceeded, err = readBinaryLimited(bytes.NewReader(make([]byte, 17)), 16)
+	if err != nil || !exceeded {
+		t.Fatalf("expected oversized read to flag exceeded=true, got exceeded=%v err=%v", exceeded, err)
+	}
+}
+
+func TestIPv6BracketStrippingAndPerHostDialErrors(t *testing.T) {
+	if got := formatHostPort("[fd7a:115c:a1e0::1]", 445); got != "[fd7a:115c:a1e0::1]:445" {
+		t.Fatalf("expected properly bracketed IPv6 host:port, got %q", got)
+	}
+	if got := joinCleanHostPort("  [fd7a:115c:a1e0::2]  ", 0); got != "[fd7a:115c:a1e0::2]:445" {
+		t.Fatalf("expected joinCleanHostPort default port & single brackets, got %q", got)
+	}
+	peers := []PeerInfo{
+		{
+			HostName:    "v6nas",
+			DNSName:     "v6nas.tail123.ts.net.",
+			TailscaleIP: "[fd7a:115c:a1e0::1]",
+			AllIPs:      []string{"[fd7a:115c:a1e0::1]", "100.64.0.99"},
+			Online:      true,
+		},
+	}
+	cands := resolveCandidateAddresses("v6nas:445", peers)
+	if len(cands) < 2 || cands[0] != "100.64.0.99:445" || cands[1] != "[fd7a:115c:a1e0::1]:445" {
+		t.Fatalf("unexpected candidates: %v", cands)
+	}
+
+	b := &Bridge{}
+	b.recordDialError("100.64.0.10:445", syscallErr("timeout"))
+	b.recordDialError("100.64.0.20:445", syscallErr("refused"))
+	b.clearDialErrorFor("100.64.0.20:445")
+	if got := b.LastDialErrorFor("100.64.0.10:445"); !strings.Contains(got, "timeout") {
+		t.Fatalf("expected clearing host B not to wipe host A error, got %q", got)
+	}
+	if got := b.Snapshot().LastDialError; !strings.Contains(got, "timeout") {
+		t.Fatalf("expected snapshot LastDialError to retain remaining host error, got %q", got)
+	}
+	b.clearDialErrorFor("100.64.0.10:445")
+	if got := b.Snapshot().LastDialError; got != "" {
+		t.Fatalf("expected LastDialError empty after clearing all hosts, got %q", got)
+	}
+}

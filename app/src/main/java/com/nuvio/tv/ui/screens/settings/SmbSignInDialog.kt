@@ -70,8 +70,16 @@ internal fun SmbSignInDialog(
 ) {
     val scope = rememberCoroutineScope()
     val tailscaleState by TailscaleRepository.uiState.collectAsStateWithLifecycle()
-    val onlineTailscalePeers = remember(tailscaleState.peers) {
-        tailscaleState.peers.filter { it.online && it.tailscaleIp.isNotBlank() }
+    val onlineTailscalePeers = remember(tailscaleState.peers, tailscaleState.selfIp) {
+        val selfIp = tailscaleState.selfIp?.trim().orEmpty()
+        tailscaleState.peers.filter { peer ->
+            peer.online &&
+                peer.tailscaleIp.isNotBlank() &&
+                (selfIp.isEmpty() || (
+                    !peer.tailscaleIp.equals(selfIp, ignoreCase = true) &&
+                        peer.allIps.none { it.equals(selfIp, ignoreCase = true) }
+                    ))
+        }
     }
     var step by remember { mutableStateOf(SmbSignInStep.HOST_AND_AUTH) }
     var address by remember { mutableStateOf(initialAddress) }
@@ -162,14 +170,39 @@ internal fun SmbSignInDialog(
                     shareHostAddress = if (target.port == 445) "smb://$hostPart" else "smb://$hostPart:${target.port}"
                     shares = foundShares
                     if (foundShares.isEmpty()) {
-                        error = "No shares returned. Enter smb://host/share manually."
+                        val isTs = TailscaleRepository.isTailscaleHost(target.host)
+                        val dialDetail = if (isTs) tailscaleState.lastDialError?.takeIf { it.isNotBlank() } else null
+                        error = buildString {
+                            append("No shares returned.")
+                            if (dialDetail != null) append(" ($dialDetail)")
+                            append(
+                                if (isTs) {
+                                    " Tip: you can also enter smb://$hostPart/<ShareName> directly."
+                                } else {
+                                    " Enter smb://host/share manually."
+                                }
+                            )
+                        }
                     } else {
                         step = SmbSignInStep.SHARES
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (err: Throwable) {
-                    error = err.message ?: "Failed to list SMB shares"
+                    val isTs = TailscaleRepository.isTailscaleHost(hostOnly.host)
+                    val dialDetail = if (isTs) tailscaleState.lastDialError?.takeIf { it.isNotBlank() } else null
+                    val baseMsg = err.message ?: "Failed to list SMB shares"
+                    error = buildString {
+                        append(baseMsg)
+                        if (dialDetail != null && !baseMsg.contains(dialDetail, ignoreCase = true)) {
+                            append(" — ").append(dialDetail)
+                        }
+                        if (isTs) {
+                            val cleanHost = hostOnly.host.trim().removePrefix("[").removeSuffix("]")
+                            val tipHost = if (':' in cleanHost) "[$cleanHost]" else cleanHost
+                            append("\nTip: you can also enter smb://$tipHost/<ShareName> directly.")
+                        }
+                    }
                 } finally {
                     busy = false
                 }
@@ -277,7 +310,8 @@ internal fun SmbSignInDialog(
                                     subtitle = listOfNotNull(
                                         "smb://$peerHost",
                                         peer.dnsName.takeIf { it.isNotBlank() },
-                                        peer.os.takeIf { it.isNotBlank() }
+                                        peer.os.takeIf { it.isNotBlank() },
+                                        peer.routes.takeIf { it.isNotEmpty() }?.joinToString(", ") { "route:$it" }
                                     ).joinToString(" · "),
                                     onClick = {
                                         address = "smb://$peerHost"

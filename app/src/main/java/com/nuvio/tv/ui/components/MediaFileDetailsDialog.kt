@@ -11,6 +11,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -23,6 +25,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -31,8 +34,10 @@ import androidx.compose.ui.unit.dp
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import com.nuvio.tv.core.di.AppExtrasEntryPoint
 import com.nuvio.tv.data.mediaserver.MediaFileDetailsRequest
 import com.nuvio.tv.data.mediaserver.ServerItemFileDetails
+import com.nuvio.tv.data.mediaserver.ServerItemRef
 import com.nuvio.tv.data.mediaserver.ServerMatcher
 import com.nuvio.tv.data.mediaserver.ServerRepository
 import com.nuvio.tv.data.mediaserver.formatEpochDateTime
@@ -41,21 +46,30 @@ import com.nuvio.tv.data.mediaserver.formatFileSizeWithBytes
 import com.nuvio.tv.data.mediaserver.formatMediaFileDetailsReport
 import com.nuvio.tv.data.mediaserver.formatMetadataSourceLabel
 import com.nuvio.tv.data.mediaserver.loadMediaFileDetails
+import com.nuvio.tv.data.mediaserver.smb.SmbProvider
 import com.nuvio.tv.ui.screens.settings.SettingsDialogActionButton
 import com.nuvio.tv.ui.screens.settings.SettingsDialogActionRow
 import com.nuvio.tv.ui.theme.NuvioTheme
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun MediaFileDetailsDialog(
     request: MediaFileDetailsRequest,
     serverRepository: ServerRepository,
     serverMatcher: ServerMatcher? = null,
+    onRemoveFromLibraryOnly: (() -> Unit)? = null,
+    onSearchLocalMetadata: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var loading by remember(request) { mutableStateOf(true) }
     var detailsList by remember(request) { mutableStateOf<List<ServerItemFileDetails>>(emptyList()) }
     var errorMessage by remember(request) { mutableStateOf<String?>(null) }
+    var confirmRemoveFromLibrary by remember(request) { mutableStateOf(false) }
+    var removingFromLibrary by remember(request) { mutableStateOf(false) }
 
     LaunchedEffect(request) {
         loading = true
@@ -66,6 +80,8 @@ fun MediaFileDetailsDialog(
                 serverRepository = serverRepository,
                 serverMatcher = serverMatcher
             )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (err: Throwable) {
             errorMessage = err.message ?: "Failed to load file details"
         } finally {
@@ -221,7 +237,35 @@ fun MediaFileDetailsDialog(
                 }
             }
         }
-        SettingsDialogActionRow {
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            val catalogRequest = request as? MediaFileDetailsRequest.CatalogItem
+            val directRef = catalogRequest?.let { ServerItemRef.parse(it.metaId) }
+            val isSmbItem = when {
+                directRef != null -> serverRepository.connection(directRef.connectionId)?.providerId == SmbProvider.ID
+                else -> detailsList.any { it.providerName.equals("SMB", ignoreCase = true) }
+            }
+            val canRemoveFromLibrary = catalogRequest != null && isSmbItem
+            if (onSearchLocalMetadata != null && !loading) {
+                SettingsDialogActionButton(
+                    text = "Local Meta",
+                    enabled = !removingFromLibrary,
+                    onClick = {
+                        onSearchLocalMetadata()
+                        onDismiss()
+                    }
+                )
+            }
+            if (canRemoveFromLibrary && !loading) {
+                SettingsDialogActionButton(
+                    text = "Remove from Library",
+                    enabled = !removingFromLibrary,
+                    onClick = { confirmRemoveFromLibrary = true }
+                )
+            }
             if (detailsList.isNotEmpty()) {
                 SettingsDialogActionButton(
                     text = "Copy Report",
@@ -235,6 +279,65 @@ fun MediaFileDetailsDialog(
                 )
             }
             SettingsDialogActionButton(text = "Close", onClick = onDismiss, primary = true)
+        }
+    }
+
+    if (confirmRemoveFromLibrary && request is MediaFileDetailsRequest.CatalogItem) {
+        NuvioDialog(
+            onDismiss = { if (!removingFromLibrary) confirmRemoveFromLibrary = false },
+            title = "Remove from Library?",
+            subtitle = "Removes from Nuvio's library only and prevents future scans from re-adding it. Files on your disk / NAS will NOT be deleted.",
+            width = 580.dp
+        ) {
+            SettingsDialogActionRow {
+                SettingsDialogActionButton(
+                    text = "Cancel",
+                    enabled = !removingFromLibrary,
+                    onClick = { confirmRemoveFromLibrary = false }
+                )
+                SettingsDialogActionButton(
+                    text = if (removingFromLibrary) "Removing…" else "Remove from Library",
+                    enabled = !removingFromLibrary,
+                    primary = true,
+                    onClick = {
+                        removingFromLibrary = true
+                        scope.launch {
+                            try {
+                                val removed = AppExtrasEntryPoint.from(context)
+                                    .serverLibraryExclusionManager()
+                                    .removeFromLibraryOnly(
+                                        itemId = request.metaId,
+                                        itemType = request.type
+                                    )
+                                Toast.makeText(
+                                    context,
+                                    if (removed) {
+                                        "Removed from library (files on disk untouched)"
+                                    } else {
+                                        "Could not remove entry from library"
+                                    },
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                                confirmRemoveFromLibrary = false
+                                if (removed) {
+                                    onRemoveFromLibraryOnly?.invoke()
+                                    onDismiss()
+                                }
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (err: Throwable) {
+                                Toast.makeText(
+                                    context,
+                                    err.message ?: "Failed to remove from library",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            } finally {
+                                removingFromLibrary = false
+                            }
+                        }
+                    }
+                )
+            }
         }
     }
 }

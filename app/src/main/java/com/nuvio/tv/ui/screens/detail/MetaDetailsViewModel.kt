@@ -12,6 +12,7 @@ import com.nuvio.tv.core.tmdb.TmdbMetadataService
 import com.nuvio.tv.core.tmdb.TmdbMovieCollection
 import com.nuvio.tv.core.tmdb.TmdbService
 import com.nuvio.tv.data.local.LayoutPreferenceDataStore
+import com.nuvio.tv.data.local.LibraryPreferences
 import com.nuvio.tv.data.local.MDBListSettingsDataStore
 import com.nuvio.tv.data.local.PlayerSettingsDataStore
 import com.nuvio.tv.data.local.TraktAuthDataStore
@@ -53,7 +54,12 @@ import com.nuvio.tv.domain.repository.MetaRepository
 import com.nuvio.tv.domain.repository.WatchProgressRepository
 import com.nuvio.tv.data.local.WatchedItemsPreferences
 import com.nuvio.tv.data.local.TrailerSettingsDataStore
+import com.nuvio.tv.data.mediaserver.ServerCatalog
 import com.nuvio.tv.data.mediaserver.ServerItemRef
+import com.nuvio.tv.data.mediaserver.ServerMatcher
+import com.nuvio.tv.data.mediaserver.ServerRepository
+import com.nuvio.tv.data.mediaserver.smb.SmbProvider
+import com.nuvio.tv.data.mediaserver.toServerSavedLibraryItem
 import com.nuvio.tv.data.trailer.TrailerService
 import com.nuvio.tv.core.util.withAppLocale
 import com.nuvio.tv.core.util.isUnreleased
@@ -144,6 +150,9 @@ class MetaDetailsViewModel @Inject constructor(
     val posterOptions: com.nuvio.tv.ui.components.posteroptions.PosterOptionsController,
     private val simklSyncRepository: com.nuvio.tv.data.simkl.SimklSyncRepository,
     private val simklTrackingHistoryWriter: com.nuvio.tv.data.simkl.SimklTrackingHistoryWriter,
+    private val serverRepository: ServerRepository,
+    private val libraryPreferences: LibraryPreferences,
+    private val serverMatcher: ServerMatcher,
     savedStateHandle: SavedStateHandle
 ) : ViewModel() {
     private val itemId: String = savedStateHandle["itemId"] ?: ""
@@ -472,6 +481,15 @@ class MetaDetailsViewModel @Inject constructor(
             MetaDetailsEvent.OnPickerDismiss -> dismissListPicker()
             MetaDetailsEvent.OnRemovalConfirmed -> confirmPickerRemoval()
             MetaDetailsEvent.OnRemovalCancelled -> cancelPickerRemoval()
+            MetaDetailsEvent.OnDismissSmbLibraryRemoval -> _uiState.update { it.copy(pendingSmbLibraryRemoval = false) }
+            is MetaDetailsEvent.OnSmbLibraryRemovalCompleted -> {
+                _uiState.update {
+                    it.copy(
+                        pendingSmbLibraryRemoval = false,
+                        isInLibrary = if (event.removed) false else it.isInLibrary
+                    )
+                }
+            }
             is MetaDetailsEvent.OnShowMessage -> showMessage(event.message, event.isError)
             MetaDetailsEvent.OnClearMessage -> clearMessage()
             MetaDetailsEvent.OnLifecyclePause -> handleLifecyclePause()
@@ -895,6 +913,8 @@ class MetaDetailsViewModel @Inject constructor(
             }
 
             val metaLookupId = resolveMetaLookupId(itemId = itemId, itemType = itemType)
+            val resolvedSmbRef = resolveSmbItemRef(metaLookupId)
+            _uiState.update { it.copy(isSmbServerItem = resolvedSmbRef != null) }
             // Update effective content ID as early as possible so watch-progress
             // observers use the canonical (usually IMDB) ID, not the navigation ID.
             if (metaLookupId != itemId) {
@@ -1132,6 +1152,8 @@ class MetaDetailsViewModel @Inject constructor(
     }
 
     private suspend fun applyMetaWithEnrichment(meta: Meta) {
+        val resolvedSmbRef = resolveSmbItemRef(meta.id)
+        _uiState.update { it.copy(isSmbServerItem = resolvedSmbRef != null) }
         if (!isServerItem) loadMoreLikeThisAsync(meta)
         val enriched = if (isServerItem) meta else enrichMeta(meta)
 
@@ -2451,6 +2473,89 @@ class MetaDetailsViewModel @Inject constructor(
     // Same rule the player uses to resume, so Resume never restarts from 0
     private fun shouldResumeProgress(progress: WatchProgress): Boolean = progress.isInProgress()
 
+    private suspend fun resolveSmbItemRef(candidateId: String = _uiState.value.meta?.id ?: itemId): ServerItemRef? {
+        val direct = ServerItemRef.parse(itemId)
+            ?: ServerItemRef.parse(candidateId)
+            ?: _uiState.value.meta?.id?.let(ServerItemRef::parse)
+        if (direct != null) {
+            val conn = serverRepository.connection(direct.connectionId)
+            return if (conn?.providerId == SmbProvider.ID) direct else null
+        }
+        val req = serverMatcher.request(itemType, candidateId, season = null, episode = null)
+            ?: serverMatcher.titleRequest(itemType, candidateId)
+            ?: return null
+        for (conn in serverRepository.enabledConnections()) {
+            if (conn.providerId != SmbProvider.ID || !serverMatcher.supports(conn, req.kind)) continue
+            val matches = try {
+                if (req.season != null && req.episode != null) {
+                    serverMatcher.match(conn, req, forceRefresh = false)
+                } else {
+                    serverMatcher.matchTitle(conn, req, forceRefresh = false)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            val firstMatch = matches.firstOrNull { it.connectionId.isNotBlank() && it.itemId.isNotBlank() }
+            if (firstMatch != null) return firstMatch
+        }
+        return null
+    }
+
+    fun searchLocalMetadataForCurrentItem() {
+        if (_uiState.value.isSearchingLocalMetadata) return
+        viewModelScope.launch {
+            val ref = resolveSmbItemRef()
+            val smbProvider = serverRepository.providers.firstOrNull { it.id == SmbProvider.ID } as? SmbProvider
+                ?: SmbProvider.sharedOrNull
+            if (ref == null || smbProvider == null) {
+                showMessage("Local metadata search is only available for SMB library items.", isError = true)
+                return@launch
+            }
+            _uiState.update { it.copy(isSearchingLocalMetadata = true) }
+            try {
+                val (result, preview) = smbProvider.refreshSingleItemLocalMetadata(ref.connectionId, ref.itemId)
+                if (preview != null) {
+                    preview.toServerSavedLibraryItem(ServerCatalog.baseUrl(ref.connectionId))?.let { saved ->
+                        try {
+                            libraryPreferences.upsertServerDisplayItems(listOf(saved))
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+                try {
+                    metaRepository.clearCache()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Throwable) {
+                }
+                val foundParts = buildList {
+                    if (result.foundLocalNfo) add("NFO")
+                    if (result.foundLocalPoster) add("cover")
+                    if (result.foundLocalBackdrop) add("backdrop")
+                    if (result.foundLocalLogo) add("logo")
+                }
+                val message = if (foundParts.isEmpty()) {
+                    val where = result.searchedFolders.joinToString(", ").ifBlank { "item folder" }
+                    "No local .nfo or cover found in: $where"
+                } else {
+                    "Local metadata updated: found ${foundParts.joinToString(", ")}"
+                }
+                loadMeta()
+                showMessage(message, isError = false)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (err: Throwable) {
+                showMessage(err.message ?: "Failed to search local metadata", isError = true)
+            } finally {
+                _uiState.update { it.copy(isSearchingLocalMetadata = false) }
+            }
+        }
+    }
+
     private fun toggleLibrary() {
         if (
             _uiState.value.defaultLibraryTogglePending ||
@@ -2459,6 +2564,10 @@ class MetaDetailsViewModel @Inject constructor(
             return
         }
         val meta = _uiState.value.meta ?: return
+        if (_uiState.value.isSmbServerItem && _uiState.value.isInLibrary && ServerItemRef.isServerId(meta.id)) {
+            _uiState.update { it.copy(pendingSmbLibraryRemoval = true) }
+            return
+        }
         viewModelScope.launch {
             val input = meta.toLibraryEntryInput()
             val wasInWatchlist = _uiState.value.isInWatchlist

@@ -1,6 +1,8 @@
 package com.nuvio.tv.ui.screens.library
 
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -14,6 +16,10 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.tv.material3.Button
+import androidx.tv.material3.ButtonDefaults
+import androidx.tv.material3.ExperimentalTvMaterial3Api
+import androidx.tv.material3.Text
 import com.nuvio.tv.R
 import com.nuvio.tv.data.mediaserver.ServerLibraryRef
 import com.nuvio.tv.data.mediaserver.messageRes
@@ -25,11 +31,15 @@ import com.nuvio.tv.ui.components.LoadingIndicator
 import com.nuvio.tv.ui.components.PosterCardStyle
 import com.nuvio.tv.ui.screens.settings.ServerSectionLabel
 import com.nuvio.tv.ui.screens.settings.SettingsActionRow
+import com.nuvio.tv.ui.theme.NuvioTheme
 
+@OptIn(ExperimentalTvMaterial3Api::class)
 internal fun LazyGridScope.libraryServerContent(
     shelves: List<LibraryServerShelf>?,
     browseFolders: List<ServerLibraryRef> = emptyList(),
     onBrowseFolder: (connectionId: String, path: String, title: String) -> Unit = { _, _, _ -> },
+    sortOrder: ServerSortOrder = ServerSortOrder.DEFAULT,
+    onSelectSortOrder: (ServerSortOrder) -> Unit = {},
     posterCardStyle: PosterCardStyle,
     rowInset: Dp,
     focusTarget: Pair<String, Int>?,
@@ -40,6 +50,29 @@ internal fun LazyGridScope.libraryServerContent(
     onSeeAll: (CatalogRow) -> Unit,
     onItemLongPress: (MetaPreview, String) -> Unit
 ) {
+    if (shelves != null && shelves.any { it.row?.items?.isNotEmpty() == true }) {
+        item(key = "server_sort_row", span = { GridItemSpan(maxLineSpan) }) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(text = "Order:", color = NuvioTheme.colors.TextSecondary)
+                ServerSortOrder.entries.forEach { option ->
+                    val selected = option == sortOrder
+                    Button(
+                        onClick = { onSelectSortOrder(option) },
+                        colors = ButtonDefaults.colors(
+                            containerColor = if (selected) NuvioTheme.colors.Secondary else NuvioTheme.colors.BackgroundCard,
+                            contentColor = if (selected) NuvioTheme.colors.OnSecondary else NuvioTheme.colors.TextPrimary
+                        )
+                    ) {
+                        Text(option.label)
+                    }
+                }
+            }
+        }
+    }
     if (browseFolders.isNotEmpty()) {
         item(key = "bookshelf_header", span = { GridItemSpan(maxLineSpan) }) {
             ServerSectionLabel("Browse Folders / Bookshelf")

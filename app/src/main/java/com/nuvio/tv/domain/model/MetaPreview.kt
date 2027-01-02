@@ -38,7 +38,8 @@ data class MetaPreview(
     val sourceAddonBaseUrl: String? = null,
     val mdbListRatings: MDBListRatings? = null,
     val mdbListRatingOrder: List<String> = MDBListSettings.DEFAULT_RATING_ORDER,
-    val metadataSource: MetadataSource? = null
+    val metadataSource: MetadataSource? = null,
+    val addedAtEpochMs: Long? = null
 ) {
     val apiType: String
         get() = type.toApiString(rawType)

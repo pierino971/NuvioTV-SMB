@@ -1,6 +1,7 @@
 package com.nuvio.tv.data.mediaserver.tailscale
 
 import android.util.Log
+import com.nuvio.tv.data.mediaserver.smb.SmbPlatformBackend
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -103,6 +104,7 @@ object TailscaleRepository {
     suspend fun disconnect(): TailscaleUiState = lifecycleMutex.withLock {
         TailscaleStorage.writeAutoConnect(false)
         stopPolling()
+        SmbPlatformBackend.clearBridgePreferredHosts()
         val bridgeClient = client ?: return@withLock stoppedState().also { _uiState.value = it }
         try {
             val dto = bridgeClient.stop()
@@ -119,6 +121,7 @@ object TailscaleRepository {
         TailscaleStorage.writeAutoConnect(false)
         TailscaleStorage.writeSavedAuthKey("")
         stopPolling()
+        SmbPlatformBackend.clearBridgePreferredHosts()
         val bridgeClient = ensureClientOrNull() ?: return@withLock stoppedState().also { _uiState.value = it }
         try {
             val dto = bridgeClient.logout()
@@ -136,6 +139,7 @@ object TailscaleRepository {
         stopPolling()
         client = null
         activeEndpoint = null
+        SmbPlatformBackend.clearBridgePreferredHosts()
         TailscalePlatformBridge.shutdown()
     }
 
@@ -146,6 +150,35 @@ object TailscaleRepository {
         val port = current.socksPort?.takeIf { it > 0 } ?: endpoint.socksPort
         if (port <= 0 || endpoint.authToken.isBlank()) return null
         return port to endpoint.authToken
+    }
+
+    internal fun activeBridgeEndpoint(): TailscaleBridgeEndpoint? {
+        val current = _uiState.value
+        if (current.state != TailscaleConnectionState.CONNECTED) return null
+        return activeEndpoint
+    }
+
+    fun lastDialError(): String? = _uiState.value.lastDialError
+
+    suspend fun probePeer(host: String, port: Int = 445): TailscaleProbeResult {
+        val cleanHost = host.trim().removePrefix("[").removeSuffix("]")
+        val formattedHost = if (':' in cleanHost) "[$cleanHost]" else cleanHost
+        val fallbackAddr = "$formattedHost:$port"
+        val bridgeClient = client
+            ?: return TailscaleProbeResult(ok = false, resolvedAddr = fallbackAddr, error = "Tailscale is not connected")
+        return try {
+            val result = bridgeClient.probe(cleanHost, port)
+            refreshStatus()
+            result
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (err: Throwable) {
+            TailscaleProbeResult(
+                ok = false,
+                resolvedAddr = fallbackAddr,
+                error = err.message ?: "Probe failed"
+            )
+        }
     }
 
     suspend fun awaitSocksEndpoint(host: String, timeoutMs: Long = 8_000L): Pair<Int, String>? {
@@ -183,9 +216,13 @@ object TailscaleRepository {
 
     fun refreshStatus() {
         val bridgeClient = client ?: return
-        scope.launch {
-            runCatching { bridgeClient.status() }
-                .onSuccess(::applySnapshot)
+        scope.launch(Dispatchers.IO) {
+            try {
+                applySnapshot(bridgeClient.status())
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -197,16 +234,25 @@ object TailscaleRepository {
         return TailscaleBridgeClient(endpoint).also { client = it }
     }
 
-    private suspend fun ensureClientOrNull(): TailscaleBridgeClient? =
-        runCatching { ensureClient() }.getOrNull()
+    private suspend fun ensureClientOrNull(): TailscaleBridgeClient? = try {
+        ensureClient()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Throwable) {
+        null
+    }
 
     private fun ensurePolling() {
         if (pollJob?.isActive == true) return
-        pollJob = scope.launch {
+        pollJob = scope.launch(Dispatchers.IO) {
             while (isActive) {
                 val bridgeClient = client ?: break
-                runCatching { bridgeClient.status() }
-                    .onSuccess(::applySnapshot)
+                try {
+                    applySnapshot(bridgeClient.status())
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Throwable) {
+                }
                 val current = _uiState.value
                 delay(
                     if (current.state == TailscaleConnectionState.CONNECTED && current.peers.isNotEmpty()) {
@@ -234,7 +280,7 @@ object TailscaleRepository {
             else -> TailscaleConnectionState.STOPPED
         }
         _recentLogs.value = dto.recentLogs
-        val stateLogs = if (mappedState == TailscaleConnectionState.ERROR) dto.recentLogs else emptyList()
+        val stateLogs = dto.recentLogs.takeLast(40)
         val next = TailscaleUiState(
             isSupported = TailscalePlatformBridge.isSupported,
             state = mappedState,
@@ -245,10 +291,14 @@ object TailscaleRepository {
             socksPort = dto.socksPort.takeIf { it > 0 },
             peers = dto.peers,
             errorMessage = dto.error?.takeIf { it.isNotBlank() },
+            lastDialError = dto.lastDialError?.takeIf { it.isNotBlank() },
             recentLogs = stateLogs
         )
         if (_uiState.value != next) {
             _uiState.value = next
+        }
+        if (mappedState != TailscaleConnectionState.CONNECTED && previous.state == TailscaleConnectionState.CONNECTED) {
+            SmbPlatformBackend.clearBridgePreferredHosts()
         }
         if (mappedState == TailscaleConnectionState.STOPPED) {
             stopPolling()

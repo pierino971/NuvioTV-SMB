@@ -108,7 +108,10 @@ sealed class ModernPayload {
         val connectionId: String,
         val path: String,
         val title: String,
-        val serverName: String
+        val serverName: String,
+        val openAsCatalog: Boolean = false,
+        val catalogAddonId: String = "",
+        val catalogApiType: String = "movie"
     ) : ModernPayload()
 }
 
@@ -695,19 +698,25 @@ internal fun buildCollectionFolderItem(
     )
 }
 
+@Suppress("USELESS_CAST")
 internal fun buildFavoriteBrowseFolderItem(ref: FavoriteBrowseFolderRef): ModernCarouselItem {
-    val focusKey = "favorite_folder::${ref.connectionId}::${ref.libraryId}"
-    val serverLabel = ref.serverName.ifBlank { "SMB Share" }
+    val connectionId = (ref.connectionId as String?).orEmpty()
+    val effectivePath = ref.effectivePath
+    val title = (ref.title as String?).orEmpty()
+    val focusKey = "favorite_folder::$connectionId::$effectivePath"
+    val serverLabel = (ref.serverName as String?).orEmpty().ifBlank { "SMB Share" }
+    val allowCatalog = ref.openAsCatalog && (ref.libraryId as String?).orEmpty().isNotBlank() && (ref.relativePath as String?).isNullOrBlank()
+    val typeLabel = if (allowCatalog) "Library Directory" else "Browse Folder"
     return ModernCarouselItem(
-        key = "favorite_folder_${ref.connectionId}_${ref.libraryId}",
-        title = ref.title,
+        key = "favorite_folder_${connectionId}_$effectivePath",
+        title = title,
         subtitle = serverLabel,
         imageUrl = null,
         heroPreview = HeroPreview(
-            title = ref.title,
+            title = title,
             logo = null,
-            description = "Browse-Only Folder · $serverLabel",
-            contentTypeText = "Browse-Only Folder",
+            description = "$typeLabel · $serverLabel",
+            contentTypeText = typeLabel,
             yearText = null,
             imdbText = null,
             genres = emptyList<String>().asStable(),
@@ -717,10 +726,13 @@ internal fun buildFavoriteBrowseFolderItem(ref: FavoriteBrowseFolderRef): Modern
         ),
         payload = ModernPayload.FavoriteBrowseFolder(
             focusKey = focusKey,
-            connectionId = ref.connectionId,
-            path = ref.libraryId,
-            title = ref.title,
-            serverName = serverLabel
+            connectionId = connectionId,
+            path = effectivePath,
+            title = title,
+            serverName = serverLabel,
+            openAsCatalog = allowCatalog,
+            catalogAddonId = com.nuvio.tv.data.mediaserver.ServerCatalog.addonId(connectionId),
+            catalogApiType = (ref.catalogApiType as String?)?.takeIf { it.isNotBlank() } ?: "movie"
         )
     )
 }

@@ -13,13 +13,14 @@ internal class TailscaleAwareSocketFactory(
     private val socksEndpointProvider: () -> Pair<Int, String>? = { TailscaleRepository.activeSocksEndpoint() },
     private val isTailscaleHost: (String) -> Boolean = { TailscaleRepository.isTailscaleHost(it) },
     private val directConnectTimeoutMs: Int = 10_000,
-    private val socksConnectTimeoutMs: Int = 22_000,
+    private val socksConnectTimeoutMs: Int = 32_000,
     private val awaitSocksEndpoint: ((String, Long) -> Pair<Int, String>?)? = { host, timeoutMs ->
         runBlocking { TailscaleRepository.awaitSocksEndpoint(host, timeoutMs) }
     },
     private val peerIpResolver: (String) -> String? = { TailscaleRepository.resolvePeerIp(it) },
     private val startupWaitTimeoutMs: Long = 15_000L,
-    private val isOverlayHost: (String) -> Boolean = { TailscaleRepository.isTailscaleOverlayHost(it) }
+    private val isOverlayHost: (String) -> Boolean = { TailscaleRepository.isTailscaleOverlayHost(it) },
+    private val lastDialErrorProvider: () -> String? = { TailscaleRepository.lastDialError() }
 ) : SocketFactory() {
 
     override fun createSocket(): Socket = configureSocket(Socket())
@@ -50,7 +51,14 @@ internal class TailscaleAwareSocketFactory(
             }
             val effectiveHost = peerIpResolver(host) ?: host
             if (socks != null) {
-                return connectViaSocks5(socks.first, socks.second, effectiveHost, port, socksConnectTimeoutMs)
+                return connectViaSocks5(
+                    socks.first,
+                    socks.second,
+                    effectiveHost,
+                    port,
+                    socksConnectTimeoutMs,
+                    lastDialErrorProvider
+                )
             }
             val directSocket = configureSocket(Socket())
             return try {
@@ -84,7 +92,14 @@ internal class TailscaleAwareSocketFactory(
         if (socks != null) {
             val resolvedHost = peerIpResolver(host) ?: effectiveHost
             return try {
-                connectViaSocks5(socks.first, socks.second, resolvedHost, port, socksConnectTimeoutMs)
+                connectViaSocks5(
+                    socks.first,
+                    socks.second,
+                    resolvedHost,
+                    port,
+                    socksConnectTimeoutMs,
+                    lastDialErrorProvider
+                )
             } catch (socksErr: IOException) {
                 socksErr.addSuppressed(directErr)
                 throw socksErr
@@ -110,14 +125,27 @@ internal class TailscaleAwareSocketFactory(
             runCatching { receiveBufferSize = SMB_SOCKET_RECEIVE_BUFFER_BYTES }
         }
 
+        internal fun describeSocks5Status(code: Int): String = when (code) {
+            0x01 -> "general failure"
+            0x02 -> "connection not allowed by ruleset"
+            0x03 -> "network unreachable"
+            0x04 -> "host unreachable"
+            0x05 -> "connection refused"
+            0x06 -> "TTL expired / timeout"
+            0x07 -> "command not supported"
+            0x08 -> "address type not supported"
+            else -> "status $code"
+        }
+
         fun connectViaSocks5(
             proxyPort: Int,
             authToken: String,
             targetHost: String,
             targetPort: Int,
-            connectTimeoutMs: Int = 10_000
+            connectTimeoutMs: Int = 10_000,
+            lastDialErrorProvider: (() -> String?)? = null
         ): Socket {
-            val hostBytes = targetHost.trim().encodeToByteArray()
+            val hostBytes = targetHost.trim().removePrefix("[").removeSuffix("]").trim().encodeToByteArray()
             require(hostBytes.size in 1..255) { "Invalid SOCKS5 target host length" }
             val tokenBytes = authToken.encodeToByteArray()
             val userBytes = "nuvio".encodeToByteArray()
@@ -164,7 +192,10 @@ internal class TailscaleAwareSocketFactory(
 
                 val replyHeader = readExact(input, 4)
                 if (replyHeader[0] != 0x05.toByte() || replyHeader[1] != 0x00.toByte()) {
-                    throw IOException("SOCKS5 CONNECT failed with status ${replyHeader[1].toInt() and 0xFF}")
+                    val code = replyHeader[1].toInt() and 0xFF
+                    val reason = describeSocks5Status(code)
+                    val detail = lastDialErrorProvider?.invoke()?.takeIf { it.isNotBlank() }?.let { " — $it" }.orEmpty()
+                    throw IOException("Tailscale SOCKS5 CONNECT failed: $reason (code $code)$detail")
                 }
                 when (replyHeader[3].toInt() and 0xFF) {
                     0x01 -> readExact(input, 4 + 2)

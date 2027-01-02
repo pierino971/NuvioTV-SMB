@@ -317,7 +317,8 @@ class LibraryPreferences internal constructor(
                             imdbRating = incoming.imdbRating,
                             genres = incoming.genres,
                             addonBaseUrl = incoming.addonBaseUrl,
-                            logo = incoming.logo
+                            logo = incoming.logo,
+                            addedAt = incoming.addedAt.takeIf { it > 0L } ?: parsed.addedAt
                         )
                         nextRawItems.add(gson.toJson(compacted))
                         updated++
@@ -806,4 +807,5 @@ internal fun SavedLibraryItem.serverDisplayFieldsEqual(other: SavedLibraryItem):
         releaseInfo == other.releaseInfo &&
         imdbRating == other.imdbRating &&
         genres == other.genres &&
-        addonBaseUrl == other.addonBaseUrl
+        addonBaseUrl == other.addonBaseUrl &&
+        (other.addedAt <= 0L || addedAt == other.addedAt)

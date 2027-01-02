@@ -58,6 +58,33 @@ class Tx3MiniPlaybackPolicyTest {
         assertEquals("true", mpvOpts["audio-fallback-to-null"])
         assertEquals((24 * 1024 * 1024).toString(), mpvOpts["demuxer-max-bytes"])
         assertEquals((8 * 1024 * 1024).toString(), mpvOpts["demuxer-max-back-bytes"])
+        assertEquals("yes", mpvOpts["cache"])
+        assertEquals("30", mpvOpts["cache-secs"])
+        assertEquals("20", mpvOpts["demuxer-readahead-secs"])
+        assertEquals("0.2", mpvOpts["audio-buffer"])
+    }
+
+    @Test
+    fun capsCustomJavaHeapBuffersAndDetectsNativeAllocatorAvailability() {
+        assertTrue(Tx3MiniPlaybackPolicy.effectiveCustomBufferAllocatorNative(sdkInt = 28))
+        assertTrue(Tx3MiniPlaybackPolicy.effectiveCustomBufferAllocatorNative(sdkInt = 26))
+        assertFalse(Tx3MiniPlaybackPolicy.effectiveCustomBufferAllocatorNative(sdkInt = 25))
+
+        // 512 MB heap -> max 128 MB Java-heap custom buffer
+        assertEquals(
+            128 * 1024 * 1024,
+            Tx3MiniPlaybackPolicy.capJavaHeapBufferBytes(requestedBytes = 300 * 1024 * 1024, maxHeapBytes = 512L * 1024 * 1024)
+        )
+        // Smaller requested buffer passes through untouched
+        assertEquals(
+            48 * 1024 * 1024,
+            Tx3MiniPlaybackPolicy.capJavaHeapBufferBytes(requestedBytes = 48 * 1024 * 1024, maxHeapBytes = 512L * 1024 * 1024)
+        )
+        // Minimum 16 MB floor even on tiny heap
+        assertEquals(
+            16 * 1024 * 1024,
+            Tx3MiniPlaybackPolicy.capJavaHeapBufferBytes(requestedBytes = 64 * 1024 * 1024, maxHeapBytes = 40L * 1024 * 1024)
+        )
     }
 
     @Test

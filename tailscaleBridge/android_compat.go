@@ -18,7 +18,7 @@ func init() {
 // androidSafeInterfaces works around Android 11+ (API 30+) NETLINK_ROUTE restrictions
 // that cause Go's net.Interfaces() to fail with EACCES inside app sandboxes.
 func androidSafeInterfaces() ([]netmon.Interface, error) {
-	if ifs, err := net.Interfaces(); err == nil && len(ifs) > 0 {
+	if ifs, err := net.Interfaces(); err == nil && len(ifs) > 0 && interfacesHaveNonLoopbackAddr(ifs) {
 		ret := make([]netmon.Interface, len(ifs))
 		for i := range ifs {
 			ret[i].Interface = &ifs[i]

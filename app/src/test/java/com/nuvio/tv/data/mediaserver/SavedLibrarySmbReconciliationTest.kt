@@ -13,7 +13,9 @@ import com.nuvio.tv.data.mediaserver.smb.SMB_METADATA_SCHEMA_VERSION
 import com.nuvio.tv.data.mediaserver.smb.SmbArtworkInterceptor
 import com.nuvio.tv.data.mediaserver.smb.SmbArtworkLink
 import com.nuvio.tv.data.mediaserver.smb.SmbFileFingerprint
+import com.nuvio.tv.ui.screens.library.ServerSortOrder
 import com.nuvio.tv.ui.screens.library.cleanLibrary
+import com.nuvio.tv.ui.screens.library.sortServerItems
 import com.nuvio.tv.data.mediaserver.smb.SmbConnectionCheck
 import com.nuvio.tv.data.mediaserver.smb.SmbConnectionIndex
 import com.nuvio.tv.data.mediaserver.smb.SmbCredentials
@@ -740,5 +742,78 @@ class SavedLibrarySmbReconciliationTest {
         val expectedKey = SmbArtworkLink.cacheKey("c1", "Movies/Il Padrino (1972)/poster.jpg", "12345_678")
         assertEquals(expectedKey, rewritten.memoryCacheKey)
         assertEquals(expectedKey, rewritten.diskCacheKey)
+    }
+
+    @Test
+    fun `propagates disk addedAtEpochMs into SavedLibraryItem backfill and sorts newest or oldest with undated items last`() = runBlocking {
+        val (factory, prefs) = createPrefs()
+        try {
+            prefs.importItems(
+                items = listOf(
+                    SavedLibraryItem(
+                        id = "srv1:c1:m-old",
+                        type = "movie",
+                        name = "Old Disk Movie",
+                        poster = null,
+                        posterShape = PosterShape.POSTER,
+                        background = null,
+                        description = null,
+                        releaseInfo = "2020",
+                        imdbRating = null,
+                        genres = emptyList(),
+                        addonBaseUrl = "nuvio-server://c1",
+                        addedAt = 0L,
+                    ),
+                ),
+                replace = false,
+                profileId = 1,
+            )
+
+            val updatedCount = prefs.upsertServerDisplayItems(
+                items = listOf(
+                    SavedLibraryItem(
+                        id = "srv1:c1:m-old",
+                        type = "movie",
+                        name = "Old Disk Movie",
+                        poster = null,
+                        posterShape = PosterShape.POSTER,
+                        background = null,
+                        description = null,
+                        releaseInfo = "2020",
+                        imdbRating = null,
+                        genres = emptyList(),
+                        addonBaseUrl = "nuvio-server://c1",
+                        addedAt = 1_700_000_100_000L,
+                    ),
+                ),
+                profileId = 1,
+            )
+            assertEquals(1, updatedCount)
+            assertEquals(1_700_000_100_000L, prefs.getAllItems(1).single().addedAt)
+
+            val pOld = MetaPreview(
+                id = "m1", type = ContentType.MOVIE, name = "Old", poster = null,
+                posterShape = PosterShape.POSTER, background = null, logo = null,
+                description = null, releaseInfo = null, imdbRating = null, genres = emptyList(),
+                addedAtEpochMs = 1_000L
+            )
+            val pNew = MetaPreview(
+                id = "m2", type = ContentType.MOVIE, name = "New", poster = null,
+                posterShape = PosterShape.POSTER, background = null, logo = null,
+                description = null, releaseInfo = null, imdbRating = null, genres = emptyList(),
+                addedAtEpochMs = 5_000L
+            )
+            val pNone = MetaPreview(
+                id = "m3", type = ContentType.MOVIE, name = "Undated", poster = null,
+                posterShape = PosterShape.POSTER, background = null, logo = null,
+                description = null, releaseInfo = null, imdbRating = null, genres = emptyList(),
+                addedAtEpochMs = null
+            )
+
+            assertEquals(listOf("m2", "m1", "m3"), sortServerItems(listOf(pOld, pNone, pNew), ServerSortOrder.ADDED_DESC).map { it.id })
+            assertEquals(listOf("m1", "m2", "m3"), sortServerItems(listOf(pNew, pNone, pOld), ServerSortOrder.ADDED_ASC).map { it.id })
+        } finally {
+            factory.clearProfile(1)
+        }
     }
 }

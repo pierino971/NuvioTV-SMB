@@ -29,7 +29,14 @@ internal data class BridgeStatusDto(
     @SerialName("socksPort") val socksPort: Int = 0,
     @SerialName("peers") val peers: List<TailscalePeer> = emptyList(),
     @SerialName("error") val error: String? = null,
+    @SerialName("lastDialError") val lastDialError: String? = null,
     @SerialName("recentLogs") val recentLogs: List<String> = emptyList()
+)
+
+@Serializable
+private data class BridgeProbeRequestDto(
+    @SerialName("host") val host: String,
+    @SerialName("port") val port: Int = 445
 )
 
 @Serializable
@@ -129,6 +136,9 @@ internal class TailscaleBridgeClient(
 
     suspend fun logout(): BridgeStatusDto = postEmpty("/v1/logout")
 
+    suspend fun probe(host: String, port: Int = 445): TailscaleProbeResult =
+        postJson("/v1/probe", BridgeProbeRequestDto(host = host, port = port))
+
     suspend fun smbTest(location: SmbLocation, credentials: SmbCredentials): String {
         val res: BridgeSmbTestDto = postJson("/v1/smb/test", targetRequest(location, credentials))
         return res.serverName
@@ -165,6 +175,36 @@ internal class TailscaleBridgeClient(
             targetRequest(location, credentials, relativePath = relativePath, maxBytes = maxBytes)
         )
         return if (res.found) res.content else null
+    }
+
+    private val binaryHttp: OkHttpClient by lazy {
+        http.newBuilder()
+            .callTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
+
+    suspend fun smbReadBinary(
+        location: SmbLocation,
+        credentials: SmbCredentials,
+        relativePath: String,
+        maxBytes: Int
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        val payload = json.encodeToString(
+            targetRequest(location, credentials, relativePath = relativePath, maxBytes = maxBytes)
+        ).toRequestBody(JSON_MEDIA_TYPE)
+        val request = Request.Builder()
+            .url("${endpoint.controlBaseUrl}/v1/smb/read-binary")
+            .header("X-Nuvio-Bridge-Token", endpoint.authToken)
+            .post(payload)
+            .build()
+        binaryHttp.newCall(request).execute().use { response ->
+            if (response.code == 404) return@withContext null
+            if (!response.isSuccessful) {
+                throw mapBridgeHttpError(response.body?.string().orEmpty())
+            }
+            response.body?.bytes()
+        }
     }
 
     suspend fun smbListShares(

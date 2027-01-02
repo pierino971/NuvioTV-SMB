@@ -101,7 +101,10 @@ data class MetaDetailsUiState(
     val commentsEpisodeTarget: Video? = null,
     val selectedComment: TraktCommentReview? = null,
     val userMessage: String? = null,
-    val userMessageIsError: Boolean = false
+    val userMessageIsError: Boolean = false,
+    val isSmbServerItem: Boolean = false,
+    val isSearchingLocalMetadata: Boolean = false,
+    val pendingSmbLibraryRemoval: Boolean = false
 )
 
 sealed class MetaDetailsEvent {
@@ -141,6 +144,8 @@ sealed class MetaDetailsEvent {
     data object OnPickerDismiss : MetaDetailsEvent()
     data object OnRemovalConfirmed : MetaDetailsEvent()
     data object OnRemovalCancelled : MetaDetailsEvent()
+    data object OnDismissSmbLibraryRemoval : MetaDetailsEvent()
+    data class OnSmbLibraryRemovalCompleted(val removed: Boolean) : MetaDetailsEvent()
     data class OnShowMessage(val message: String, val isError: Boolean) : MetaDetailsEvent()
     data object OnClearMessage : MetaDetailsEvent()
     data object OnLifecyclePause : MetaDetailsEvent()

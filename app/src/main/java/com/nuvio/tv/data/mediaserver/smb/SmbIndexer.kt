@@ -44,6 +44,7 @@ internal class SmbIndexer(
         previousNfoCacheOverride: Map<String, ParsedNfoMetadata>? = null,
         retryNegativeCache: Boolean = false,
         forceRebuildMetadata: Boolean = false,
+        excludedFilePaths: Set<String> = emptySet(),
     ): SmbIndexedLibrary {
         AppMemoryPressure.trimIfPressured(excludeConnectionId = connectionId)
         val metadataSettings = metadataSettingsProvider()
@@ -58,6 +59,10 @@ internal class SmbIndexer(
 
         val libraryRoot = normalizeSmbRelativePath(library.id)
         val normalizedExcluded = excludedPaths
+            .map { normalizeSmbRelativePath(it).lowercase() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        val normalizedExcludedFiles = excludedFilePaths
             .map { normalizeSmbRelativePath(it).lowercase() }
             .filter { it.isNotEmpty() }
             .toSet()
@@ -265,6 +270,7 @@ internal class SmbIndexer(
             val localScannedVideos = mutableListOf<ScannedVideo>()
             for (video in videos) {
                 val videoPathKey = normalizeSmbRelativePath(video.relativePath).lowercase()
+                if (videoPathKey in normalizedExcludedFiles) continue
                 val added = synchronized(walkStateLock) { seenVideoPaths.add(videoPathKey) }
                 if (!added) continue
                 val rawVideoStem = video.name.substringBeforeLast('.')
@@ -1529,6 +1535,408 @@ internal class SmbIndexer(
                 logo = resolvedLogo,
             )
         }
+    }
+
+    internal data class SingleMovieRefreshOutcome(
+        val movie: SmbIndexedMovie,
+        val result: SmbSingleItemMetadataRefreshResult,
+        val updatedNfoEntries: Map<String, ParsedNfoMetadata>,
+        val updatedFingerprints: Map<String, SmbFileFingerprint>,
+    )
+
+    internal data class SingleSeriesRefreshOutcome(
+        val series: SmbIndexedSeries,
+        val result: SmbSingleItemMetadataRefreshResult,
+        val updatedNfoEntries: Map<String, ParsedNfoMetadata>,
+        val updatedFingerprints: Map<String, SmbFileFingerprint>,
+    )
+
+    internal suspend fun refreshSingleMovieLocalMetadata(
+        location: SmbLocation,
+        credentials: SmbCredentials,
+        libraryRoot: String,
+        movie: SmbIndexedMovie,
+    ): SingleMovieRefreshOutcome {
+        val normRoot = normalizeSmbRelativePath(libraryRoot)
+        val maxNfoBytes = maxNfoFileBytes()
+        val primaryFile = movie.files.firstOrNull()
+        val fileDir = primaryFile?.let { normalizeSmbRelativePath(it.relativePath).substringBeforeLast('/', "") } ?: normRoot
+        val effectiveDir = effectiveMovieDirPath(fileDir)
+        val searchedDirs = buildList {
+            add(fileDir)
+            if (!effectiveDir.equals(fileDir, ignoreCase = true)) {
+                add(effectiveDir)
+            }
+            val parentDir = if ('/' in effectiveDir) effectiveDir.substringBeforeLast('/') else ""
+            if (effectiveDir.isNotEmpty() &&
+                !effectiveDir.equals(normRoot, ignoreCase = true) &&
+                !parentDir.equals(normRoot, ignoreCase = true) &&
+                (normRoot.isEmpty() || parentDir.startsWith("$normRoot/", ignoreCase = true))
+            ) {
+                add(parentDir)
+            }
+        }.distinctBy { it.lowercase() }
+
+        val updatedNfoEntries = linkedMapOf<String, ParsedNfoMetadata>()
+        val updatedFingerprints = linkedMapOf<String, SmbFileFingerprint>()
+        val nfoCandidates = mutableListOf<NfoWithPath?>()
+        var mergedArt = LocalArt()
+        var mergedFallbackPoster: String? = null
+        var updatedFiles = movie.files
+
+        suspend fun readFreshNfo(entry: SmbFileEntry): NfoWithPath? {
+            val raw = runCatching {
+                transport.readTextFile(location, credentials, entry.relativePath, maxBytes = maxNfoBytes)
+            }.onFailure { if (it is CancellationException) throw it }.getOrNull() ?: return null
+            val parsed = SmbNfoParser.parse(raw).compactForCache()
+            updatedNfoEntries[entry.relativePath] = parsed
+            updatedFingerprints[entry.relativePath] = SmbFileFingerprint(entry.sizeBytes, entry.lastModifiedEpochMs)
+            return NfoWithPath(path = entry.relativePath, nfo = parsed)
+        }
+
+        val targetFileStemKeys = movie.files.mapNotNull { file ->
+            val rawStem = file.fileName.substringBeforeLast('.')
+            SmbFilenameParser.normalizeLookupKey(rawStem).takeIf { it.isNotEmpty() }
+        }.toSet()
+        val targetStackedBaseKeys = movie.files.mapNotNull { file ->
+            val rawStem = file.fileName.substringBeforeLast('.')
+            val stemKey = SmbFilenameParser.normalizeLookupKey(rawStem)
+            val base = SmbFilenameParser.normalizeLookupKey(
+                SmbFilenameParser.stripStackedStemSuffix(rawStem, includePartSuffix = true)
+            )
+            base.takeIf { it.isNotEmpty() && it != stemKey }
+        }.toSet()
+
+        for (dir in searchedDirs) {
+            val entries = try {
+                transport.listDirectory(location, credentials, dir)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                continue
+            }
+            val files = entries.filterNot { it.isDirectory }
+            val imageFiles = files.filter { it.name.substringAfterLast('.', "").lowercase() in IMAGE_EXTENSIONS }
+            val nfoFiles = files.filter { it.name.endsWith(".nfo", ignoreCase = true) }
+
+            val entryByLowerPath = files.associateBy { normalizeSmbRelativePath(it.relativePath).lowercase() }
+            updatedFiles = updatedFiles.map { existing ->
+                val disk = entryByLowerPath[normalizeSmbRelativePath(existing.relativePath).lowercase()]
+                if (disk != null) {
+                    updatedFingerprints[disk.relativePath] = SmbFileFingerprint(disk.sizeBytes, disk.lastModifiedEpochMs)
+                    if (disk.lastModifiedEpochMs > 0L || disk.sizeBytes > 0L) {
+                        existing.copy(
+                            sizeBytes = disk.sizeBytes.takeIf { it > 0L } ?: existing.sizeBytes,
+                            lastModifiedEpochMs = disk.lastModifiedEpochMs.takeIf { it > 0L } ?: existing.lastModifiedEpochMs,
+                        )
+                    } else existing
+                } else existing
+            }
+            imageFiles.forEach { img ->
+                updatedFingerprints[img.relativePath] = SmbFileFingerprint(img.sizeBytes, img.lastModifiedEpochMs)
+            }
+
+            val sortedImages = imageFiles.sortedWith(IMAGE_FILE_PRIORITY_ORDER)
+            val imageByStem = HashMap<String, SmbFileEntry>(sortedImages.size).apply {
+                for (img in sortedImages) {
+                    val key = SmbFilenameParser.normalizeLookupKey(img.name.substringBeforeLast('.'))
+                    if (key !in this) this[key] = img
+                }
+            }
+            val imageByFileName = HashMap<String, SmbFileEntry>(sortedImages.size).apply {
+                for (img in sortedImages) {
+                    val key = SmbFilenameParser.normalizeLookupKey(img.name)
+                    if (key !in this) this[key] = img
+                }
+            }
+            val nfoByStem = HashMap<String, SmbFileEntry>(nfoFiles.size).apply {
+                for (nfo in nfoFiles.sortedBy { it.name.lowercase() }) {
+                    val key = SmbFilenameParser.normalizeLookupKey(nfo.name.substringBeforeLast('.'))
+                    if (key !in this) this[key] = nfo
+                }
+            }
+
+            val isItemOwnDir = !dir.equals(normRoot, ignoreCase = true) &&
+                (dir.equals(fileDir, ignoreCase = true) || dir.equals(effectiveDir, ignoreCase = true))
+            val dirNfoCandidates = mutableListOf<NfoWithPath>()
+            for (stem in targetFileStemKeys + targetStackedBaseKeys) {
+                nfoByStem[stem]?.let { entry -> readFreshNfo(entry)?.let { found ->
+                    nfoCandidates.add(found)
+                    dirNfoCandidates.add(found)
+                } }
+                val fileArt = detectFileLocalArt(stem, null, imageByStem)
+                mergedArt = mergedArt.mergeMissing(fileArt)
+                if (mergedFallbackPoster == null) mergedFallbackPoster = fileArt.fallbackPoster
+            }
+
+            if (isItemOwnDir) {
+                val dirName = dir.substringAfterLast('/')
+                val dirArt = detectDirectoryLocalArt(dirName, imageFiles, includeBannerAsPoster = false)
+                mergedArt = mergedArt.mergeMissing(dirArt)
+                if (mergedFallbackPoster == null) {
+                    val bannerArt = detectDirectoryLocalArt(dirName, imageFiles, includeBannerAsPoster = true)
+                    mergedFallbackPoster = bannerArt.poster
+                }
+
+                nfoByStem["movie"]?.let { entry -> readFreshNfo(entry)?.let { found ->
+                    nfoCandidates.add(found)
+                    dirNfoCandidates.add(found)
+                } }
+                val dirStemKey = dirName.trim().takeIf { it.isNotEmpty() }?.let(SmbFilenameParser::normalizeLookupKey)
+                val dirTitleKey = SmbFilenameParser.parseTitleAndYear(dirName).first
+                    .takeIf { it.isNotBlank() }
+                    ?.let(SmbFilenameParser::normalizeLookupKey)
+                listOfNotNull(dirStemKey, dirTitleKey)
+                    .distinct()
+                    .filter { it != "tvshow" && it != "movie" }
+                    .firstNotNullOfOrNull { nfoByStem[it] }
+                    ?.let { entry -> readFreshNfo(entry)?.let { found ->
+                        nfoCandidates.add(found)
+                        dirNfoCandidates.add(found)
+                    } }
+                val nonShowNfos = nfoFiles.filterNot { it.name.equals("tvshow.nfo", ignoreCase = true) }
+                if (nonShowNfos.size == 1 && dirNfoCandidates.isEmpty()) {
+                    readFreshNfo(nonShowNfos.single())?.let { found ->
+                        nfoCandidates.add(found)
+                        dirNfoCandidates.add(found)
+                    }
+                }
+            }
+
+            dirNfoCandidates.forEach { candidate ->
+                val nfoArt = resolveNfoLocalArt(candidate.nfo, imageByFileName, imageByStem)
+                mergedArt = mergedArt.mergeMissing(nfoArt)
+            }
+        }
+
+        val bestNfo = selectBestMovieNfo(nfoCandidates)
+        val nfoMeta = bestNfo?.nfo?.toRichMetadata()
+        val updatedMetadata = when {
+            nfoMeta != null -> nfoMeta.mergeMissingMetadata(movie.metadata, preferLocal = true).copy(
+                hasLocalNfo = nfoMeta.hasLocalNfo || movie.metadata.hasLocalNfo,
+                metadataSource = if (nfoMeta.hasLocalNfo) {
+                    if (movie.metadata.tmdbEnriched && !hasSubstantialLocalMetadata(nfoMeta)) {
+                        SmbMetadataSource.LOCAL_TMDB
+                    } else {
+                        SmbMetadataSource.LOCAL
+                    }
+                } else {
+                    movie.metadata.effectiveMetadataSource
+                },
+            )
+            else -> movie.metadata
+        }
+        val finalPoster = mergedArt.poster ?: movie.localPosterPath ?: mergedFallbackPoster
+        val finalBackdrop = mergedArt.backdrop ?: movie.localBackdropPath
+        val finalLogo = mergedArt.logo ?: movie.localLogoPath
+        val updatedMovie = movie.copy(
+            externalIds = bestNfo?.nfo?.externalIds?.mergeMissing(movie.externalIds) ?: movie.externalIds,
+            metadata = updatedMetadata,
+            files = updatedFiles,
+            localPosterPath = finalPoster,
+            localBackdropPath = finalBackdrop,
+            localLogoPath = finalLogo,
+            nfoPath = bestNfo?.path ?: movie.nfoPath,
+        )
+        return SingleMovieRefreshOutcome(
+            movie = updatedMovie,
+            result = SmbSingleItemMetadataRefreshResult(
+                itemId = updatedMovie.id,
+                title = updatedMovie.displayTitle,
+                foundLocalNfo = bestNfo != null && bestNfo.nfo.hasRichMetadata,
+                foundLocalPoster = finalPoster != null && (mergedArt.poster != null || mergedFallbackPoster != null),
+                foundLocalBackdrop = mergedArt.backdrop != null,
+                foundLocalLogo = mergedArt.logo != null,
+                metadataSource = updatedMovie.metadata.effectiveMetadataSource.toDomain(),
+                searchedFolders = searchedDirs,
+            ),
+            updatedNfoEntries = updatedNfoEntries,
+            updatedFingerprints = updatedFingerprints,
+        )
+    }
+
+    internal suspend fun refreshSingleSeriesLocalMetadata(
+        location: SmbLocation,
+        credentials: SmbCredentials,
+        libraryRoot: String,
+        series: SmbIndexedSeries,
+    ): SingleSeriesRefreshOutcome {
+        val normRoot = normalizeSmbRelativePath(libraryRoot)
+        val maxNfoBytes = maxNfoFileBytes()
+        val episodeDirs = series.episodes.flatMap { it.files }
+            .map { normalizeSmbRelativePath(it.relativePath).substringBeforeLast('/', "") }
+            .distinctBy { it.lowercase() }
+        val seriesEpisodeFileKeys = series.episodes.flatMap { it.files }
+            .mapTo(mutableSetOf()) { normalizeSmbRelativePath(it.relativePath).lowercase() }
+        val dirsToSearch = linkedSetOf<String>()
+        episodeDirs.forEach { epDir ->
+            ancestorDirsToRoot(epDir, normRoot).forEach(dirsToSearch::add)
+        }
+        if (dirsToSearch.isEmpty()) dirsToSearch += normRoot
+
+        val updatedNfoEntries = linkedMapOf<String, ParsedNfoMetadata>()
+        val updatedFingerprints = linkedMapOf<String, SmbFileFingerprint>()
+        val showNfoCache = linkedMapOf<String, NfoWithPath>()
+        val epNfoByPath = linkedMapOf<String, NfoWithPath>()
+        val fileArtByPath = linkedMapOf<String, LocalArt>()
+        var mergedShowArt = LocalArt()
+        var mergedFallbackPoster: String? = null
+        val mergedSeasonPosters = series.localSeasonPosterPaths.toMutableMap()
+        val diskByLowerPath = linkedMapOf<String, SmbFileEntry>()
+
+        suspend fun readFreshNfo(entry: SmbFileEntry): NfoWithPath? {
+            val raw = runCatching {
+                transport.readTextFile(location, credentials, entry.relativePath, maxBytes = maxNfoBytes)
+            }.onFailure { if (it is CancellationException) throw it }.getOrNull() ?: return null
+            val parsed = SmbNfoParser.parse(raw).compactForCache()
+            updatedNfoEntries[entry.relativePath] = parsed
+            updatedFingerprints[entry.relativePath] = SmbFileFingerprint(entry.sizeBytes, entry.lastModifiedEpochMs)
+            return NfoWithPath(path = entry.relativePath, nfo = parsed)
+        }
+
+        for (dir in dirsToSearch) {
+            val entries = try {
+                transport.listDirectory(location, credentials, dir)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                continue
+            }
+            val files = entries.filterNot { it.isDirectory }
+            val imageFiles = files.filter { it.name.substringAfterLast('.', "").lowercase() in IMAGE_EXTENSIONS }
+            val nfoFiles = files.filter { it.name.endsWith(".nfo", ignoreCase = true) }
+
+            files.forEach { f ->
+                diskByLowerPath[normalizeSmbRelativePath(f.relativePath).lowercase()] = f
+            }
+            imageFiles.forEach { img ->
+                updatedFingerprints[img.relativePath] = SmbFileFingerprint(img.sizeBytes, img.lastModifiedEpochMs)
+            }
+
+            val sortedImages = imageFiles.sortedWith(IMAGE_FILE_PRIORITY_ORDER)
+            val imageByStem = HashMap<String, SmbFileEntry>(sortedImages.size).apply {
+                for (img in sortedImages) {
+                    val key = SmbFilenameParser.normalizeLookupKey(img.name.substringBeforeLast('.'))
+                    if (key !in this) this[key] = img
+                }
+            }
+            val imageByFileName = HashMap<String, SmbFileEntry>(sortedImages.size).apply {
+                for (img in sortedImages) {
+                    val key = SmbFilenameParser.normalizeLookupKey(img.name)
+                    if (key !in this) this[key] = img
+                }
+            }
+            val nfoByStem = HashMap<String, SmbFileEntry>(nfoFiles.size).apply {
+                for (nfo in nfoFiles.sortedBy { it.name.lowercase() }) {
+                    val key = SmbFilenameParser.normalizeLookupKey(nfo.name.substringBeforeLast('.'))
+                    if (key !in this) this[key] = nfo
+                }
+            }
+
+            val isLibraryRoot = dir.equals(normRoot, ignoreCase = true)
+            if (!isLibraryRoot) {
+                val dirName = dir.substringAfterLast('/')
+                val dirArt = detectDirectoryLocalArt(dirName, imageFiles, includeBannerAsPoster = false)
+                mergedShowArt = mergedShowArt.mergeMissing(dirArt)
+                if (mergedFallbackPoster == null) {
+                    val bannerArt = detectDirectoryLocalArt(dirName, imageFiles, includeBannerAsPoster = true)
+                    mergedFallbackPoster = bannerArt.poster
+                }
+                detectDirectorySeasonPosters(imageFiles).forEach { (seasonNum, path) ->
+                    mergedSeasonPosters[seasonNum] = path
+                }
+                nfoByStem["tvshow"]?.let { entry ->
+                    readFreshNfo(entry)?.let { found ->
+                        showNfoCache["show:$dir"] = found
+                        mergedShowArt = mergedShowArt.mergeMissing(resolveNfoLocalArt(found.nfo, imageByFileName, imageByStem))
+                    }
+                }
+            }
+            files.filter { file ->
+                SmbFilenameParser.isVideoFile(file.name) &&
+                    normalizeSmbRelativePath(file.relativePath).lowercase() in seriesEpisodeFileKeys
+            }.forEach { video ->
+                val stemKey = SmbFilenameParser.normalizeLookupKey(video.name.substringBeforeLast('.'))
+                val key = normalizeSmbRelativePath(video.relativePath).lowercase()
+                val epNfo = nfoByStem[stemKey]?.let { readFreshNfo(it) }
+                if (epNfo != null) epNfoByPath[key] = epNfo
+                val epArt = detectFileLocalArt(stemKey, null, imageByStem)
+                    .mergeMissing(resolveNfoLocalArt(epNfo?.nfo, imageByFileName, imageByStem))
+                fileArtByPath[key] = epArt
+            }
+        }
+
+        val bestShowNfo = episodeDirs.firstNotNullOfOrNull { epDir ->
+            findAncestorShowNfo(epDir, normRoot, showNfoCache)?.second
+        } ?: showNfoCache.values.firstOrNull()
+        val nfoMeta = bestShowNfo?.nfo?.toRichMetadata()
+        val updatedMetadata = when {
+            nfoMeta != null -> nfoMeta.mergeMissingMetadata(series.metadata, preferLocal = true).copy(
+                hasLocalNfo = nfoMeta.hasLocalNfo || series.metadata.hasLocalNfo,
+                metadataSource = if (nfoMeta.hasLocalNfo) {
+                    if (series.metadata.tmdbEnriched && !hasSubstantialLocalMetadata(nfoMeta)) {
+                        SmbMetadataSource.LOCAL_TMDB
+                    } else {
+                        SmbMetadataSource.LOCAL
+                    }
+                } else {
+                    series.metadata.effectiveMetadataSource
+                },
+            )
+            else -> series.metadata
+        }
+        val updatedEpisodes = series.episodes.map { ep ->
+            val updatedEpFiles = ep.files.map { f ->
+                val disk = diskByLowerPath[normalizeSmbRelativePath(f.relativePath).lowercase()]
+                if (disk != null) {
+                    updatedFingerprints[disk.relativePath] = SmbFileFingerprint(disk.sizeBytes, disk.lastModifiedEpochMs)
+                    f.copy(
+                        sizeBytes = disk.sizeBytes.takeIf { it > 0L } ?: f.sizeBytes,
+                        lastModifiedEpochMs = disk.lastModifiedEpochMs.takeIf { it > 0L } ?: f.lastModifiedEpochMs,
+                    )
+                } else f
+            }
+            val firstKey = updatedEpFiles.firstOrNull()?.let { normalizeSmbRelativePath(it.relativePath).lowercase() }
+            val epNfo = firstKey?.let(epNfoByPath::get)
+            val epArt = firstKey?.let(fileArtByPath::get)
+            ep.copy(
+                title = epNfo?.nfo?.title?.takeIf { it.isNotBlank() } ?: ep.title,
+                overview = epNfo?.nfo?.overview?.takeIf { it.isNotBlank() } ?: ep.overview,
+                airDate = epNfo?.nfo?.releaseDate?.takeIf { it.isNotBlank() } ?: ep.airDate,
+                localThumbnailPath = epArt?.episodeThumb ?: ep.localThumbnailPath,
+                nfoPath = epNfo?.path ?: ep.nfoPath,
+                hasLocalNfo = epNfo?.nfo?.hasRichMetadata == true || ep.hasLocalNfo,
+                files = updatedEpFiles,
+            )
+        }
+        val finalPoster = mergedShowArt.poster ?: series.localPosterPath ?: mergedFallbackPoster
+        val finalBackdrop = mergedShowArt.backdrop ?: series.localBackdropPath
+        val finalLogo = mergedShowArt.logo ?: series.localLogoPath
+        val updatedSeries = series.copy(
+            externalIds = bestShowNfo?.nfo?.externalIds?.mergeMissing(series.externalIds) ?: series.externalIds,
+            metadata = updatedMetadata,
+            episodes = updatedEpisodes,
+            localPosterPath = finalPoster,
+            localBackdropPath = finalBackdrop,
+            localLogoPath = finalLogo,
+            localSeasonPosterPaths = mergedSeasonPosters,
+            nfoPath = bestShowNfo?.path ?: series.nfoPath,
+        )
+        return SingleSeriesRefreshOutcome(
+            series = updatedSeries,
+            result = SmbSingleItemMetadataRefreshResult(
+                itemId = updatedSeries.id,
+                title = updatedSeries.displayTitle,
+                foundLocalNfo = bestShowNfo != null && bestShowNfo.nfo.hasRichMetadata,
+                foundLocalPoster = finalPoster != null && (mergedShowArt.poster != null || mergedFallbackPoster != null),
+                foundLocalBackdrop = mergedShowArt.backdrop != null,
+                foundLocalLogo = mergedShowArt.logo != null,
+                metadataSource = updatedSeries.metadata.effectiveMetadataSource.toDomain(),
+                searchedFolders = dirsToSearch.toList(),
+            ),
+            updatedNfoEntries = updatedNfoEntries,
+            updatedFingerprints = updatedFingerprints,
+        )
     }
 
     internal fun hasStaleSeasonTitledItem(library: SmbIndexedLibrary): Boolean =

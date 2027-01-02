@@ -283,7 +283,7 @@ class PosterOptionsControllerSeriesRollbackTest {
             every { membershipListTabs } returns flowOf(emptyList())
             every { isInLibrary(any(), any()) } returns flowOf(false)
         }
-        val controller = PosterOptionsController(mockk(relaxed = true), libraryRepository, watch, metaRepository, holder, tmdb)
+        val controller = PosterOptionsController(mockk(relaxed = true), libraryRepository, watch, metaRepository, holder, tmdb, mockk(relaxed = true))
         val screenScope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
         controller.bind(screenScope)
         controller.show(item, null)

@@ -696,6 +696,25 @@ object AppDiagnostics {
                     append(formatEntryForLog(entry))
                 }
             }
+            val tsState = runCatching {
+                com.nuvio.tv.data.mediaserver.tailscale.TailscaleRepository.uiState.value
+            }.getOrNull()
+            if (tsState != null) {
+                appendLine()
+                appendLine("--- Tailscale Status ---")
+                appendLine("State: ${tsState.state.name}, supported=${tsState.isSupported}, selfIp=${tsState.selfIp ?: "none"}, onlinePeers=${tsState.onlinePeersCount}/${tsState.peers.size}")
+                tsState.lastDialError?.takeIf { it.isNotBlank() }?.let {
+                    appendLine("Last dial error: ${redactSensitive(it)}")
+                }
+                tsState.errorMessage?.takeIf { it.isNotBlank() }?.let {
+                    appendLine("Last error: ${redactSensitive(it)}")
+                }
+                val tailLogs = tsState.recentLogs.takeLast(15)
+                if (tailLogs.isNotEmpty()) {
+                    appendLine("Recent logs:")
+                    tailLogs.forEach { line -> appendLine(redactSensitive(line)) }
+                }
+            }
         }
     }
 
